@@ -1,0 +1,176 @@
+use super::table::SetCmd;
+use super::{Context, Error, Result, bulks, parse_int, scan_reply, typed, typed_or_insert};
+use std::collections::HashSet;
+
+use crate::db::{Bytes, Value};
+use crate::resp::Reply;
+
+fn combine(
+    ctx: &mut Context,
+    command: SetCmd,
+    keys: &[Bytes],
+) -> std::result::Result<HashSet<Bytes>, Error> {
+    let mut result: Option<HashSet<Bytes>> = None;
+
+    for key in keys {
+        let set = typed!(ctx, key, Set);
+        let has = |m: &Bytes| set.as_ref().is_some_and(|s| s.contains(m));
+
+        match &mut result {
+            None => result = Some(set.map(|s| s.clone()).unwrap_or_default()),
+            Some(r) => match command {
+                SetCmd::Sinter | SetCmd::Sinterstore => r.retain(has),
+                SetCmd::Sdiff | SetCmd::Sdiffstore => r.retain(|m| !has(m)),
+                _ => r.extend(set.iter().flat_map(|s| s.iter().cloned())),
+            },
+        }
+    }
+
+    Ok(result.unwrap_or_default())
+}
+
+fn store(ctx: &mut Context, command: SetCmd, to: &Bytes, args: &[Bytes]) -> Result {
+    let result = combine(ctx, command, &args[2..])?;
+    let size = result.len();
+    ctx.db.remove(to);
+
+    if size > 0 {
+        ctx.db.set(to.clone(), Value::Set(result), ctx.now);
+    }
+
+    ctx.record(args);
+    Ok(Reply::Int(size as i64))
+}
+
+fn move_member(ctx: &mut Context, from: &Bytes, to: &Bytes, args: &[Bytes]) -> Result {
+    let member = &args[3];
+    let found = typed!(ctx, from, Set).map(|s| s.contains(member));
+
+    if found.is_none() {
+        return Ok(Reply::Int(0));
+    }
+
+    // Before anything is taken, so that a wrong type loses nothing.
+    typed!(ctx, to, Set);
+
+    if found != Some(true) {
+        return Ok(Reply::Int(0));
+    }
+
+    if from != to {
+        if let Some(set) = typed!(ctx, from, Set) {
+            set.remove(member);
+        }
+
+        typed_or_insert!(ctx, to, Set).insert(member.clone());
+        ctx.remove_if_empty(from);
+        ctx.record(args);
+    }
+
+    Ok(Reply::Int(1))
+}
+
+/// `SPOP key [count]`. Which members go is random, so the log names them.
+fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
+    let wanted = match count {
+        [] => None,
+        [n] => Some(
+            usize::try_from(parse_int(n)?)
+                .map_err(|_| Error::Other("ERR value is out of range"))?,
+        ),
+        _ => return Err(Error::Syntax),
+    };
+
+    let start = ctx.db.rng.draw();
+    let mut popped = Vec::new();
+
+    if let Some(set) = typed!(ctx, key, Set) {
+        let take = wanted.unwrap_or(1).min(set.len());
+
+        if take > 0 {
+            // O(n): a run from a random place.
+            let skip = start as usize % set.len();
+            popped = set.iter().cycle().skip(skip).take(take).cloned().collect();
+
+            for member in &popped {
+                set.remove(member);
+            }
+        }
+    }
+
+    if !popped.is_empty() {
+        ctx.log.srem(key, &popped);
+        ctx.remove_if_empty(key);
+    }
+
+    Ok(match wanted {
+        Some(_) => bulks(&popped),
+        None => popped.pop().map_or(Reply::Null, Reply::Bulk),
+    })
+}
+
+/// Runs one command of this group.
+pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Result {
+    use SetCmd as C;
+
+    match (command, args) {
+        (C::Sadd, [_, key, members @ ..]) => {
+            let set = typed_or_insert!(ctx, key, Set);
+            let added = members.iter().filter(|m| set.insert((*m).clone())).count();
+
+            if added > 0 {
+                ctx.record(args);
+            }
+
+            Ok(Reply::Int(added as i64))
+        }
+        (C::Srem, [_, key, members @ ..]) => {
+            let removed = match typed!(ctx, key, Set) {
+                Some(s) => members.iter().filter(|m| s.remove(*m)).count(),
+                None => 0,
+            };
+
+            if removed > 0 {
+                ctx.remove_if_empty(key);
+                ctx.record(args);
+            }
+
+            Ok(Reply::Int(removed as i64))
+        }
+        (C::Smembers, [_, key]) => {
+            Ok(typed!(ctx, key, Set).map_or(Reply::Array(Vec::new()), |s| bulks(s.iter())))
+        }
+        (C::Sismember, [_, key, member]) => Ok(Reply::Int(
+            typed!(ctx, key, Set)
+                .is_some_and(|s| s.contains(member))
+                .into(),
+        )),
+        (C::Scard, [_, key]) => Ok(Reply::Int(
+            typed!(ctx, key, Set).map_or(0, |s| s.len() as i64),
+        )),
+        (C::Spop, [_, key, count @ ..]) => pop(ctx, key, count),
+        (C::Sinter | C::Sunion | C::Sdiff, [_, keys @ ..]) => {
+            Ok(bulks(&combine(ctx, command, keys)?))
+        }
+        (C::Sinterstore | C::Sunionstore | C::Sdiffstore, [_, to, _, ..]) => {
+            store(ctx, command, to, args)
+        }
+        (C::Smove, [_, from, to, _]) => move_member(ctx, from, to, args),
+        (C::Smismember, [_, key, members @ ..]) => {
+            let set = typed!(ctx, key, Set);
+            let found = |m: &Bytes| set.as_ref().is_some_and(|s| s.contains(m));
+            Ok(Reply::Array(
+                members
+                    .iter()
+                    .map(|m| Reply::Int(found(m).into()))
+                    .collect(),
+            ))
+        }
+        (C::Sscan, [_, key, cursor, options @ ..]) => {
+            let set = typed!(ctx, key, Set);
+            let items = set.iter().flat_map(|s| s.iter());
+            scan_reply(cursor, options, items.map(|m| (m, None)))
+        }
+        _ => Err(Error::Arity),
+    }
+}

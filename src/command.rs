@@ -1,0 +1,316 @@
+//! Commands on the data. Writes are reported as deterministic commands, for the
+//! AOF and the replicas.
+
+mod connection;
+mod hash;
+mod keys;
+mod list;
+mod log;
+mod markdown;
+mod recall;
+
+/// The commands that recreate a memory.
+pub(crate) use recall::dump as dump_memory;
+mod set;
+mod string;
+pub mod table;
+mod zset;
+
+use std::time::Duration;
+
+use crate::db::{Bytes, Db, Value};
+use crate::resp::Reply;
+pub use list::Side;
+pub use log::Log;
+use table::{Command, Spec};
+
+/// What a command produces.
+pub type Result = std::result::Result<Reply, Error>;
+
+/// Why a command failed; each maps to an error reply.
+#[derive(Debug)]
+pub enum Error {
+    /// Wrong number of arguments.
+    Arity,
+    /// The key holds another type.
+    WrongType,
+    /// An argument is not an integer.
+    NotInteger,
+    /// An argument is not a number.
+    NotFloat,
+    /// The arguments make no sense together.
+    Syntax,
+    /// Any other error, with its full text.
+    Other(&'static str),
+}
+
+impl Error {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Arity => "ERR wrong number of arguments",
+            Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
+            Self::NotInteger => "ERR value is not an integer or out of range",
+            Self::NotFloat => "ERR value is not a valid float",
+            Self::Syntax => "ERR syntax error",
+            Self::Other(message) => message,
+        }
+    }
+}
+
+/// What a command on the data works with.
+pub struct Context<'a> {
+    /// The keyspace.
+    pub db: &'a mut Db,
+    /// Current time in ms; `REPLAY_TIME` while replaying.
+    pub now: u64,
+    /// Where changes are recorded.
+    pub log: &'a mut Log,
+}
+
+/// The time while replaying, so that nothing expires.
+pub const REPLAY_TIME: u64 = 0;
+
+impl<'a> Context<'a> {
+    /// A context for commands run at `now`.
+    pub fn new(db: &'a mut Db, now: u64, log: &'a mut Log) -> Self {
+        Self { db, now, log }
+    }
+
+    /// A context for re-running logged commands, which records nothing.
+    pub fn replaying(db: &'a mut Db, log: &'a mut Log) -> Self {
+        Self::new(db, REPLAY_TIME, log)
+    }
+    /// Removes `key` if its time has passed.
+    pub fn expire_if_due(&mut self, key: &[u8]) {
+        if self.db.is_expired(key, self.now) {
+            self.db.expired += 1;
+            self.db.remove(key);
+            self.log.del(key);
+        }
+    }
+
+    /// The value of a live key, counting this as a use.
+    pub fn value(&mut self, key: &[u8]) -> Option<&mut Value> {
+        self.expire_if_due(key);
+        let object = self.db.dict.get_mut(key)?;
+        object.access.touch(self.now, &mut self.db.rng);
+        Some(&mut object.value)
+    }
+
+    /// Logs a command as it was received.
+    pub fn record(&mut self, args: &[Bytes]) {
+        self.log.verbatim(args);
+    }
+
+    /// Deletes `key` if it holds an empty collection.
+    pub fn remove_if_empty(&mut self, key: &[u8]) {
+        if self.db.value(key).is_some_and(Value::is_empty_collection) {
+            self.db.remove(key);
+        }
+    }
+}
+
+/// Borrows the value of a collection type, or `None` if the key is missing.
+macro_rules! typed {
+    ($ctx:expr, $key:expr, $variant:ident) => {
+        match $ctx.value($key) {
+            None => None,
+            Some(crate::db::Value::$variant(v)) => Some(v),
+            Some(_) => return Err(crate::command::Error::WrongType),
+        }
+    };
+}
+
+/// Like `typed!`, creating an empty value first.
+macro_rules! typed_or_insert {
+    ($ctx:expr, $key:expr, $variant:ident) => {{
+        if $ctx.value($key).is_none() {
+            $ctx.db.set(
+                $key.to_vec(),
+                crate::db::Value::$variant(Default::default()),
+                $ctx.now,
+            );
+        }
+
+        match $ctx.value($key) {
+            Some(crate::db::Value::$variant(v)) => v,
+            _ => return Err(crate::command::Error::WrongType),
+        }
+    }};
+}
+/// Typed access to a key.
+pub(crate) use {typed, typed_or_insert};
+
+/// Parses a whole number.
+pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
+    std::str::from_utf8(arg)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::NotInteger)
+}
+
+/// Parses a number; NaN is refused.
+pub fn parse_float(arg: &[u8]) -> std::result::Result<f64, Error> {
+    std::str::from_utf8(arg)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|f| !f.is_nan())
+        .ok_or(Error::NotFloat)
+}
+
+/// An array reply of strings.
+pub fn bulks<'a>(items: impl IntoIterator<Item = &'a Bytes>) -> Reply {
+    Reply::Array(items.into_iter().cloned().map(Reply::Bulk).collect())
+}
+
+/// `[MATCH pattern] [COUNT n]` over the fields or members of one key. All of
+/// them come back at once, so the cursor returned is always 0.
+pub fn scan_reply<'a>(
+    cursor: &[u8],
+    options: &[Bytes],
+    items: impl Iterator<Item = (&'a Bytes, Option<Bytes>)>,
+) -> Result {
+    if std::str::from_utf8(cursor)
+        .ok()
+        .and_then(|c| c.parse::<u64>().ok())
+        .is_none()
+    {
+        return Err(Error::Other("ERR invalid cursor"));
+    }
+    let mut pattern = None;
+
+    for option in options.chunks(2) {
+        let [name, value] = option else {
+            return Err(Error::Syntax);
+        };
+
+        if name.eq_ignore_ascii_case(b"MATCH") {
+            pattern = Some(value.as_slice());
+        } else if !name.eq_ignore_ascii_case(b"COUNT") || parse_int(value)? < 1 {
+            return Err(Error::Syntax);
+        }
+    }
+
+    let mut found = Vec::new();
+
+    for (item, value) in items {
+        if pattern.is_none_or(|p| crate::glob::matches(p, item)) {
+            found.push(Reply::Bulk(item.clone()));
+            found.extend(value.map(Reply::Bulk));
+        }
+    }
+
+    Ok(Reply::Array(vec![
+        Reply::Bulk(b"0".to_vec()),
+        Reply::Array(found),
+    ]))
+}
+
+/// Clamps Redis-style inclusive indexes, where negatives count from the end.
+pub fn range(start: i64, stop: i64, len: usize) -> (usize, usize) {
+    let len = len as i64;
+    let at = |i: i64| if i < 0 { i.saturating_add(len) } else { i };
+    let start = at(start).clamp(0, len);
+    let end = at(stop).saturating_add(1).clamp(start, len);
+    (start as usize, (end - start) as usize)
+}
+
+/// The unit of a time argument.
+#[derive(Debug, Clone, Copy)]
+pub enum TimeUnit {
+    /// Whole seconds.
+    Seconds,
+    /// Milliseconds.
+    Millis,
+}
+
+impl TimeUnit {
+    /// One unit in ms.
+    pub fn millis(self) -> u64 {
+        match self {
+            Self::Seconds => 1000,
+            Self::Millis => 1,
+        }
+    }
+}
+
+/// What a time argument counts from.
+#[derive(Debug, Clone, Copy)]
+pub enum TimeBase {
+    /// A duration from the current time.
+    Now,
+    /// A point in time since the Unix epoch.
+    Epoch,
+}
+
+impl TimeBase {
+    /// The base in ms, when the current time is `now`.
+    pub fn millis(self, now: u64) -> u64 {
+        match self {
+            Self::Now => now,
+            Self::Epoch => 0,
+        }
+    }
+}
+
+/// The timeout of a blocking command, its last argument; `None` waits for ever.
+pub fn block_timeout(args: &[Bytes]) -> std::result::Result<Option<Duration>, Error> {
+    const INVALID: Error = Error::Other("ERR timeout is not a float or out of range");
+    let last = args.last().ok_or(Error::Arity)?;
+    let seconds = parse_float(last).map_err(|_| INVALID)?;
+
+    if seconds < 0.0 {
+        return Err(Error::Other("ERR timeout is negative"));
+    }
+
+    // Bounded, so that adding it to the clock cannot overflow.
+    if seconds > 1e12 {
+        return Err(INVALID);
+    }
+
+    Ok((seconds > 0.0).then(|| Duration::from_secs_f64(seconds)))
+}
+
+/// The reply to a command that does not exist.
+pub fn unknown(name: &[u8]) -> Reply {
+    let name = String::from_utf8_lossy(name);
+    Reply::Error(format!("ERR unknown command '{name}'"))
+}
+
+/// The reply to a wrong number of arguments.
+pub fn wrong_arity(spec: &Spec) -> Reply {
+    let name = spec.name.to_lowercase();
+    Reply::Error(format!(
+        "ERR wrong number of arguments for '{name}' command"
+    ))
+}
+
+/// Looks up, checks and runs one non-empty command.
+pub fn execute(ctx: &mut Context, args: &[Bytes]) -> Reply {
+    match table::lookup(&args[0]) {
+        None => unknown(&args[0]),
+        Some(spec) if !spec.accepts(args.len()) => wrong_arity(spec),
+        Some(spec) => run(ctx, spec.command, args),
+    }
+}
+
+/// Runs a command whose number of arguments has been checked.
+pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
+    let result = match command {
+        Command::Connection(c) => connection::execute(c, args),
+        Command::Keys(c) => keys::execute(ctx, c, args),
+        Command::String(c) => string::execute(ctx, c, args),
+        Command::Hash(c) => hash::execute(ctx, c, args),
+        Command::List(c) => list::execute(ctx, c, args),
+        Command::Set(c) => set::execute(ctx, c, args),
+        Command::ZSet(c) => zset::execute(ctx, c, args),
+        Command::Markdown(c) => markdown::execute(ctx, c, args),
+        Command::Memory(c) => recall::execute(ctx, c, args),
+        // These need the server.
+        Command::Server(_) | Command::PubSub(_) | Command::Transaction(_) => {
+            Err(Error::Other("ERR command is not allowed here"))
+        }
+    };
+
+    result.unwrap_or_else(|e| Reply::Error(e.message().into()))
+}

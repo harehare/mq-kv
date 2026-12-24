@@ -1,0 +1,171 @@
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use mq_kv::acl::Acl;
+use mq_kv::aof::{Aof, AutoRewrite, Fsync};
+use mq_kv::eviction::Policy;
+use mq_kv::server::{self, Config, Store, parse_bytes};
+use mq_kv::transport::{tls_client_config, tls_config};
+
+const USAGE: &str = "usage: mq-kv [options] [ADDR]
+persistence  --aof PATH  --appendfsync always|everysec|no
+             --aof-rewrite-min-size BYTES  --aof-rewrite-percentage N
+backup       --backup-dir DIR  --backup-every SECONDS  --backup-keep N
+limits       --maxmemory BYTES[kb|mb|gb]  --maxmemory-policy NAME
+             --maxclients N  --timeout SECONDS
+             --slowlog-log-slower-than MICROS  --slowlog-max-len N
+access       --requirepass PASSWORD  --aclfile PATH
+             --tls-cert FILE  --tls-key FILE  --tls-ca-cert FILE
+replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
+             --repl-tls-ca FILE
+Passwords can also be set with MQKV_PASSWORD and MQKV_PRIMARY_PASSWORD, which
+other users cannot see in `ps`.";
+
+fn bytes(text: &str) -> io::Result<usize> {
+    parse_bytes(text).ok_or_else(|| io::Error::other(format!("invalid size '{text}'")))
+}
+
+fn number<T: std::str::FromStr>(text: &str) -> io::Result<T> {
+    text.parse()
+        .map_err(|_| io::Error::other(format!("invalid number '{text}'")))
+}
+
+fn run() -> io::Result<()> {
+    let mut addr = "127.0.0.1:6380".to_string();
+    let mut path = None;
+    let mut policy = Fsync::default();
+    let mut auto = AutoRewrite::default();
+    let mut config = Config {
+        password: std::env::var("MQKV_PASSWORD")
+            .ok()
+            .filter(|p| !p.is_empty()),
+        ..Config::default()
+    };
+    config.primary.password = std::env::var("MQKV_PRIMARY_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty());
+    let (mut backup_dir, mut backup_every, mut backup_keep) = (None, 0, 7);
+    let (mut primary, mut repl_ca) = (None, None);
+    let mut args = std::env::args().skip(1);
+    let usage = || io::Error::other(USAGE);
+    let (mut cert, mut key, mut client_ca) = (None, None, None);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--aof" => path = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "--appendfsync" => {
+                let value = args.next().ok_or_else(usage)?;
+                policy = value.parse().map_err(io::Error::other)?;
+            }
+            "--aof-rewrite-min-size" => {
+                let value = args.next().ok_or_else(usage)?;
+                auto.min_size = value.parse().map_err(io::Error::other)?;
+            }
+            "--aof-rewrite-percentage" => {
+                let value = args.next().ok_or_else(usage)?;
+                auto.percentage = value.parse().map_err(io::Error::other)?;
+            }
+            "--maxmemory" => config.max_memory = bytes(&args.next().ok_or_else(usage)?)?,
+            "--maxmemory-policy" => {
+                let value = args.next().ok_or_else(usage)?;
+                config.policy = value.parse::<Policy>().map_err(io::Error::other)?;
+            }
+            "--requirepass" => config.password = Some(args.next().ok_or_else(usage)?),
+            "--maxclients" => config.max_clients = number(&args.next().ok_or_else(usage)?)?,
+            "--timeout" => config.idle_timeout = number(&args.next().ok_or_else(usage)?)?,
+            "--slowlog-log-slower-than" => {
+                config.slower_than = number(&args.next().ok_or_else(usage)?)?;
+            }
+            "--slowlog-max-len" => {
+                config.slowlog_max = number(&args.next().ok_or_else(usage)?)?;
+            }
+            "--aclfile" => config.acl_file = Some(args.next().ok_or_else(usage)?.into()),
+            "--backup-dir" => backup_dir = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "--backup-every" => backup_every = number(&args.next().ok_or_else(usage)?)?,
+            "--backup-keep" => backup_keep = number(&args.next().ok_or_else(usage)?)?,
+            "--replicaof" => {
+                let host = args.next().ok_or_else(usage)?;
+                primary = Some((host, number(&args.next().ok_or_else(usage)?)?));
+            }
+            "--primaryuser" => config.primary.user = Some(args.next().ok_or_else(usage)?),
+            "--primaryauth" => config.primary.password = Some(args.next().ok_or_else(usage)?),
+            "--repl-tls-ca" => repl_ca = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "--tls-cert" => cert = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "--tls-key" => key = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "--tls-ca-cert" => client_ca = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            a if a.starts_with('-') => return Err(usage()),
+            _ => addr = arg,
+        }
+    }
+
+    if backup_every > 0 && backup_dir.is_none() {
+        return Err(io::Error::other("--backup-every needs --backup-dir"));
+    }
+
+    if let Some(ca) = repl_ca {
+        let identity = cert.as_deref().zip(key.as_deref());
+        config.primary.tls = Some(tls_client_config(&ca, identity)?);
+    }
+
+    config.tls = match (cert, key) {
+        (Some(cert), Some(key)) => Some(tls_config(&cert, &key, client_ca.as_deref())?),
+        (None, None) if client_ca.is_none() => None,
+        _ => return Err(io::Error::other("TLS needs both --tls-cert and --tls-key")),
+    };
+
+    let acl = match config.acl_file.as_deref().map(std::fs::read_to_string) {
+        Some(Ok(text)) => Some(Acl::from_file(&text).map_err(io::Error::other)?),
+        // Created by `ACL SAVE`.
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => None,
+    };
+
+    let mut store = Store::new(config);
+
+    if let Some(acl) = acl {
+        store.acl = acl;
+
+        if let Some(password) = &store.config.password {
+            store.acl.set_default_password(password);
+        }
+    }
+
+    store.backups.dir = backup_dir;
+    store.backups.every = backup_every;
+    store.backups.keep = backup_keep;
+
+    if let Some(path) = path {
+        let mut aof = Aof::open(&path, policy, &mut store.db)?;
+        aof.auto = auto;
+        store.aof = Some(aof);
+    }
+
+    let listener = mio::net::TcpListener::bind(addr.parse().map_err(io::Error::other)?)?;
+
+    if store.acl.anonymous().is_some() && !listener.local_addr()?.ip().is_loopback() {
+        eprintln!("mq-kv: warning: listening beyond loopback without a password");
+    }
+
+    eprintln!("mq-kv listening on {addr}");
+
+    if let Some((host, port)) = primary {
+        store.follow(host, port);
+    }
+
+    server::run(listener, store)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mq-kv: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

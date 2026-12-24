@@ -1,0 +1,447 @@
+//! Every command, as a type, with what the server needs to know before running
+//! it. Modules match their commands exhaustively, so none can be forgotten.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+/// What a command does, as access control sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Category {
+    /// Only reads data.
+    Read,
+    /// May change data.
+    Write,
+    /// Manages the server.
+    Admin,
+    /// Publishes or subscribes.
+    PubSub,
+    /// Allowed to any authenticated user.
+    Connection,
+}
+
+/// Which arguments are keys.
+#[derive(Debug, Clone, Copy)]
+pub enum Keys {
+    /// No argument is a key.
+    None,
+    /// The first argument.
+    First,
+    /// The first two arguments.
+    Two,
+    /// Every argument.
+    All,
+    /// Every argument but the last.
+    AllButLast,
+    /// Key, value, key, value...
+    Pairs,
+}
+
+/// Which arguments are Pub/Sub channels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Channels {
+    /// No argument is a channel.
+    None,
+    /// The first argument.
+    First,
+    /// Every argument.
+    All,
+    /// All, as patterns.
+    Patterns,
+}
+
+/// What is known about a command before running it.
+#[derive(Debug, Clone, Copy)]
+pub struct Spec {
+    /// Position in `COMMANDS`.
+    pub index: usize,
+    /// The command this describes.
+    pub command: Command,
+    /// Its name, in upper case.
+    pub name: &'static str,
+    /// Arguments including the name: exactly this many, or if negative, at least.
+    arity: i8,
+    /// What it does, for access control.
+    pub category: Category,
+    keys: Keys,
+    /// Which arguments are channels.
+    pub channels: Channels,
+    /// Refused while memory is full.
+    pub grows: bool,
+    /// Whether it is in `@dangerous`.
+    pub dangerous: bool,
+    /// Whether it waits when it finds nothing. The last argument is the timeout.
+    pub blocks: bool,
+}
+
+impl Spec {
+    /// Whether `count` arguments, the name included, are acceptable.
+    pub fn accepts(&self, count: usize) -> bool {
+        let wanted = usize::from(self.arity.unsigned_abs());
+
+        if self.arity < 0 {
+            count >= wanted
+        } else {
+            count == wanted
+        }
+    }
+
+    /// The arguments that are keys.
+    pub fn keys<'a>(&self, args: &'a [Vec<u8>]) -> impl Iterator<Item = &'a [u8]> {
+        let (count, step) = match self.keys {
+            Keys::None => (0, 1),
+            Keys::First => (1, 1),
+            Keys::Two => (2, 1),
+            Keys::All => (usize::MAX, 1),
+            Keys::AllButLast => (args.len().saturating_sub(2), 1),
+            Keys::Pairs => (usize::MAX, 2),
+        };
+
+        args.iter()
+            .skip(1)
+            .map(Vec::as_slice)
+            .step_by(step)
+            .take(count)
+    }
+}
+
+/// A `Spec` before it has a name.
+#[derive(Clone, Copy)]
+struct Shape {
+    arity: i8,
+    category: Category,
+    keys: Keys,
+    channels: Channels,
+    grows: bool,
+    dangerous: bool,
+    blocks: bool,
+}
+
+impl Shape {
+    const fn new(arity: i8, category: Category, keys: Keys) -> Self {
+        Self {
+            arity,
+            category,
+            keys,
+            channels: Channels::None,
+            grows: false,
+            dangerous: matches!(category, Category::Admin),
+            blocks: false,
+        }
+    }
+
+    const fn keys(mut self, keys: Keys) -> Self {
+        self.keys = keys;
+        self
+    }
+
+    const fn channels(mut self, channels: Channels) -> Self {
+        self.channels = channels;
+        self
+    }
+
+    const fn grows(mut self) -> Self {
+        self.grows = true;
+        self
+    }
+
+    const fn dangerous(mut self) -> Self {
+        self.dangerous = true;
+        self
+    }
+
+    const fn blocks(mut self) -> Self {
+        self.blocks = true;
+        self
+    }
+
+    const fn named(self, command: Command, name: &'static str) -> Spec {
+        Spec {
+            index: 0,
+            command,
+            name,
+            arity: self.arity,
+            category: self.category,
+            keys: self.keys,
+            channels: self.channels,
+            grows: self.grows,
+            dangerous: self.dangerous,
+            blocks: self.blocks,
+        }
+    }
+}
+
+const fn read(arity: i8) -> Shape {
+    Shape::new(arity, Category::Read, Keys::First)
+}
+
+const fn write(arity: i8) -> Shape {
+    Shape::new(arity, Category::Write, Keys::First)
+}
+
+const fn admin(arity: i8) -> Shape {
+    Shape::new(arity, Category::Admin, Keys::None)
+}
+
+const fn connection(arity: i8) -> Shape {
+    Shape::new(arity, Category::Connection, Keys::None)
+}
+
+const fn pubsub(arity: i8) -> Shape {
+    Shape::new(arity, Category::PubSub, Keys::None)
+}
+
+macro_rules! commands {
+    ($($group:ident($kind:ident) { $($variant:ident = $name:literal: $shape:expr,)* })*) => {
+        $(
+            #[derive(Debug, Clone, Copy, PartialEq)]
+            /// The commands of one group.
+        pub enum $kind {
+                $(
+                #[doc = $name]
+                $variant,
+            )*
+            }
+        )*
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        /// Every command, grouped by the module that runs it.
+        pub enum Command {
+            $(
+                /// A command of this group.
+                $group($kind),
+            )*
+        }
+
+        /// Every command.
+        pub const COMMANDS: &[Spec] = &{
+            let mut specs = [$($($shape.named(Command::$group($kind::$variant), $name),)*)*];
+            let mut index = 0;
+
+            while index < specs.len() {
+                specs[index].index = index;
+                index += 1;
+            }
+
+            specs
+        };
+    };
+}
+
+commands! {
+    Connection(ConnectionCmd) {
+        Ping = "PING": connection(-1),
+        Echo = "ECHO": connection(2),
+        Hello = "HELLO": connection(-1),
+        Auth = "AUTH": connection(-2),
+        Quit = "QUIT": connection(-1),
+        Reset = "RESET": connection(1),
+        Select = "SELECT": connection(2),
+        Command = "COMMAND": connection(-1),
+        Cluster = "CLUSTER": connection(-2),
+    }
+    Server(ServerCmd) {
+        Client = "CLIENT": connection(-2),
+        Acl = "ACL": admin(-2),
+        Config = "CONFIG": admin(-2),
+        Info = "INFO": admin(-1),
+        Time = "TIME": connection(1),
+        Slowlog = "SLOWLOG": admin(-2),
+        Save = "SAVE": admin(1),
+        Bgsave = "BGSAVE": admin(1),
+        Lastsave = "LASTSAVE": admin(1),
+        Bgrewriteaof = "BGREWRITEAOF": admin(1),
+        Replicaof = "REPLICAOF": admin(3),
+        Sync = "SYNC": admin(1),
+    }
+    PubSub(PubSubCmd) {
+        Subscribe = "SUBSCRIBE": pubsub(-2).channels(Channels::All),
+        Unsubscribe = "UNSUBSCRIBE": pubsub(-1),
+        Psubscribe = "PSUBSCRIBE": pubsub(-2).channels(Channels::Patterns),
+        Punsubscribe = "PUNSUBSCRIBE": pubsub(-1),
+        Publish = "PUBLISH": pubsub(3).channels(Channels::First),
+        Pubsub = "PUBSUB": pubsub(-2),
+    }
+    Transaction(TransactionCmd) {
+        Multi = "MULTI": connection(1),
+        Exec = "EXEC": connection(1),
+        Discard = "DISCARD": connection(1),
+        // Checked against the user's keys, unlike other connection commands.
+        Watch = "WATCH": read(-2).keys(Keys::All),
+        Unwatch = "UNWATCH": connection(1),
+    }
+    Keys(KeyCmd) {
+        Del = "DEL": write(-2).keys(Keys::All),
+        Unlink = "UNLINK": write(-2).keys(Keys::All),
+        Exists = "EXISTS": read(-2).keys(Keys::All),
+        Touch = "TOUCH": read(-2).keys(Keys::All),
+        Type = "TYPE": read(2),
+        Dbsize = "DBSIZE": read(1).keys(Keys::None),
+        Flushdb = "FLUSHDB": write(-1).keys(Keys::None).dangerous(),
+        Flushall = "FLUSHALL": write(-1).keys(Keys::None).dangerous(),
+        Keys = "KEYS": read(2).keys(Keys::None).dangerous(),
+        Scan = "SCAN": read(-2).keys(Keys::None),
+        Rename = "RENAME": write(3).keys(Keys::Two),
+        Renamenx = "RENAMENX": write(3).keys(Keys::Two),
+        Expire = "EXPIRE": write(-3),
+        Pexpire = "PEXPIRE": write(-3),
+        Expireat = "EXPIREAT": write(-3),
+        Pexpireat = "PEXPIREAT": write(-3),
+        Persist = "PERSIST": write(2),
+        Ttl = "TTL": read(2),
+        Pttl = "PTTL": read(2),
+        Expiretime = "EXPIRETIME": read(2),
+        Pexpiretime = "PEXPIRETIME": read(2),
+        Randomkey = "RANDOMKEY": read(1).keys(Keys::None),
+    }
+    String(StringCmd) {
+        Get = "GET": read(2),
+        Set = "SET": write(-3).grows(),
+        Setnx = "SETNX": write(3).grows(),
+        Setex = "SETEX": write(4).grows(),
+        Psetex = "PSETEX": write(4).grows(),
+        Getset = "GETSET": write(3).grows(),
+        Getdel = "GETDEL": write(2),
+        Getrange = "GETRANGE": read(4),
+        Setrange = "SETRANGE": write(4).grows(),
+        Mget = "MGET": read(-2).keys(Keys::All),
+        Mset = "MSET": write(-3).keys(Keys::Pairs).grows(),
+        Incr = "INCR": write(2).grows(),
+        Decr = "DECR": write(2).grows(),
+        Incrby = "INCRBY": write(3).grows(),
+        Decrby = "DECRBY": write(3).grows(),
+        Append = "APPEND": write(3).grows(),
+        Strlen = "STRLEN": read(2),
+        Msetnx = "MSETNX": write(-3).keys(Keys::Pairs).grows(),
+    }
+    Hash(HashCmd) {
+        Hset = "HSET": write(-4).grows(),
+        Hsetnx = "HSETNX": write(4).grows(),
+        Hget = "HGET": read(3),
+        Hmget = "HMGET": read(-3),
+        Hdel = "HDEL": write(-3),
+        Hgetall = "HGETALL": read(2),
+        Hlen = "HLEN": read(2),
+        Hstrlen = "HSTRLEN": read(3),
+        Hexists = "HEXISTS": read(3),
+        Hkeys = "HKEYS": read(2),
+        Hvals = "HVALS": read(2),
+        Hincrby = "HINCRBY": write(4).grows(),
+        Hscan = "HSCAN": read(-3),
+    }
+    List(ListCmd) {
+        Lpush = "LPUSH": write(-3).grows(),
+        Rpush = "RPUSH": write(-3).grows(),
+        Lpop = "LPOP": write(-2),
+        Rpop = "RPOP": write(-2),
+        Llen = "LLEN": read(2),
+        Lrange = "LRANGE": read(4),
+        Lindex = "LINDEX": read(3),
+        Lset = "LSET": write(4).grows(),
+        Lrem = "LREM": write(4),
+        Ltrim = "LTRIM": write(4),
+        Lpushx = "LPUSHX": write(-3).grows(),
+        Rpushx = "RPUSHX": write(-3).grows(),
+        Linsert = "LINSERT": write(5).grows(),
+        Lmove = "LMOVE": write(5).keys(Keys::Two).grows(),
+        Rpoplpush = "RPOPLPUSH": write(3).keys(Keys::Two).grows(),
+        Blpop = "BLPOP": write(-3).keys(Keys::AllButLast).blocks(),
+        Brpop = "BRPOP": write(-3).keys(Keys::AllButLast).blocks(),
+        Blmove = "BLMOVE": write(6).keys(Keys::Two).grows().blocks(),
+        Brpoplpush = "BRPOPLPUSH": write(4).keys(Keys::Two).grows().blocks(),
+    }
+    Set(SetCmd) {
+        Sadd = "SADD": write(-3).grows(),
+        Srem = "SREM": write(-3),
+        Spop = "SPOP": write(-2),
+        Smembers = "SMEMBERS": read(2),
+        Sismember = "SISMEMBER": read(3),
+        Scard = "SCARD": read(2),
+        Sinter = "SINTER": read(-2).keys(Keys::All),
+        Sunion = "SUNION": read(-2).keys(Keys::All),
+        Sdiff = "SDIFF": read(-2).keys(Keys::All),
+        Sscan = "SSCAN": read(-3),
+        Smismember = "SMISMEMBER": read(-3),
+        Smove = "SMOVE": write(4).keys(Keys::Two),
+        Sinterstore = "SINTERSTORE": write(-3).keys(Keys::All).grows(),
+        Sunionstore = "SUNIONSTORE": write(-3).keys(Keys::All).grows(),
+        Sdiffstore = "SDIFFSTORE": write(-3).keys(Keys::All).grows(),
+    }
+    ZSet(ZSetCmd) {
+        Zadd = "ZADD": write(-4).grows(),
+        Zrem = "ZREM": write(-3),
+        Zscore = "ZSCORE": read(3),
+        Zmscore = "ZMSCORE": read(-3),
+        Zcard = "ZCARD": read(2),
+        Zcount = "ZCOUNT": read(4),
+        Zrange = "ZRANGE": read(-4),
+        Zrangebyscore = "ZRANGEBYSCORE": read(-4),
+        Zrank = "ZRANK": read(3),
+        Zincrby = "ZINCRBY": write(4).grows(),
+        Zpopmin = "ZPOPMIN": write(-2),
+        Zpopmax = "ZPOPMAX": write(-2),
+        Zscan = "ZSCAN": read(-3),
+        Zrevrange = "ZREVRANGE": read(-4),
+        Zrevrank = "ZREVRANK": read(3),
+        Zremrangebyrank = "ZREMRANGEBYRANK": write(4),
+        Zremrangebyscore = "ZREMRANGEBYSCORE": write(4),
+        Bzpopmin = "BZPOPMIN": write(-3).keys(Keys::AllButLast).blocks(),
+        Bzpopmax = "BZPOPMAX": write(-3).keys(Keys::AllButLast).blocks(),
+    }
+    Markdown(MarkdownCmd) {
+        Set = "MD.SET": write(3).grows(),
+        Get = "MD.GET": read(2),
+        Toc = "MD.TOC": read(2),
+        Section = "MD.SECTION": read(3),
+        Append = "MD.APPEND": write(4).grows(),
+        Query = "MD.QUERY": read(3),
+    }
+    Memory(MemoryCmd) {
+        Add = "MEM.ADD": write(-3).grows(),
+        // Records that a note was used, which a reader is allowed to do.
+        Search = "MEM.SEARCH": read(-3),
+        Get = "MEM.GET": read(3),
+        Del = "MEM.DEL": write(-3),
+        Len = "MEM.LEN": read(2),
+        Restore = "MEM.RESTORE": write(-9).grows(),
+        Touch = "MEM.TOUCH": write(-3),
+        Seq = "MEM.SEQ": write(3),
+    }
+}
+
+/// Longer than any command name.
+const MAX_NAME: usize = 16;
+
+/// Finds a command by name, in any case.
+pub fn lookup(name: &[u8]) -> Option<&'static Spec> {
+    static BY_NAME: LazyLock<HashMap<&'static [u8], &'static Spec>> =
+        LazyLock::new(|| COMMANDS.iter().map(|c| (c.name.as_bytes(), c)).collect());
+    let mut upper = [0; MAX_NAME];
+    let upper = upper.get_mut(..name.len())?;
+    upper.copy_from_slice(name);
+    upper.make_ascii_uppercase();
+    BY_NAME.get(&*upper).copied()
+}
+
+/// Like `lookup`, but `CLIENT LIST` and `CLIENT KILL` are for administrators,
+/// and `ACL WHOAMI` is for everyone.
+pub fn classify(args: &[Vec<u8>]) -> Option<Spec> {
+    let mut spec = *lookup(args.first()?)?;
+    let sub = |name: &str| {
+        args.get(1)
+            .is_some_and(|a| a.eq_ignore_ascii_case(name.as_bytes()))
+    };
+
+    match spec.command {
+        Command::Server(ServerCmd::Client) if sub("LIST") || sub("KILL") => {
+            spec.category = Category::Admin;
+            spec.dangerous = true;
+        }
+        Command::Server(ServerCmd::Acl) if sub("WHOAMI") => {
+            spec.category = Category::Connection;
+            spec.dangerous = false;
+        }
+        _ => {}
+    }
+
+    Some(spec)
+}

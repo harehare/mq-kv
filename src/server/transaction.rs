@@ -1,0 +1,257 @@
+//! `MULTI`, `EXEC` and `WATCH`. Queued commands run back to back on the one
+//! thread, and their changes are logged between `MULTI` and `EXEC`, so that a
+//! restart or a replica sees all of them or none.
+
+use std::io;
+
+use super::session::Transaction;
+use super::{ClientId, Store};
+use crate::command::table::{
+    self, Command, ConnectionCmd, KeyCmd, MemoryCmd, PubSubCmd, ServerCmd, Spec, TransactionCmd,
+};
+use crate::db::{Bytes, now_ms};
+use crate::resp::{Args, Reply};
+
+fn error(message: &str) -> Reply {
+    Reply::Error(message.into())
+}
+
+fn queueable(command: Command) -> bool {
+    match command {
+        Command::Connection(c) => !matches!(c, ConnectionCmd::Hello | ConnectionCmd::Auth),
+        // These block, change the server's role, or would log half a transaction.
+        Command::Server(c) => !matches!(
+            c,
+            ServerCmd::Sync | ServerCmd::Save | ServerCmd::Replicaof | ServerCmd::Bgrewriteaof
+        ),
+        Command::PubSub(c) => matches!(c, PubSubCmd::Publish | PubSubCmd::Pubsub),
+        Command::Transaction(c) => c == TransactionCmd::Unwatch,
+        Command::Keys(_)
+        | Command::String(_)
+        | Command::Hash(_)
+        | Command::List(_)
+        | Command::Set(_)
+        | Command::ZSet(_)
+        | Command::Markdown(_)
+        | Command::Memory(_) => true,
+    }
+}
+
+impl Store {
+    /// Whether `command` should be queued rather than run now.
+    pub(super) fn queues(&self, id: ClientId, command: Command) -> bool {
+        let open = self
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.transaction.is_some());
+        let immediate = matches!(
+            command,
+            Command::Transaction(
+                TransactionCmd::Multi
+                    | TransactionCmd::Exec
+                    | TransactionCmd::Discard
+                    | TransactionCmd::Watch
+            ) | Command::Connection(ConnectionCmd::Quit | ConnectionCmd::Reset)
+        );
+        open && !immediate
+    }
+
+    /// Adds a command to the open transaction.
+    pub(super) fn queue(&mut self, id: ClientId, spec: Spec, args: Args) -> Reply {
+        if !queueable(spec.command) {
+            self.fail_transaction(id);
+            return error("ERR Command not allowed inside a transaction");
+        }
+
+        match self.transaction(id) {
+            Some(transaction) => {
+                transaction.queued.push((spec, args));
+                Reply::Simple("QUEUED")
+            }
+            None => error("ERR no transaction"),
+        }
+    }
+
+    fn transaction(&mut self, id: ClientId) -> Option<&mut Transaction> {
+        self.sessions.get_mut(&id)?.transaction.as_mut()
+    }
+
+    /// Makes the coming `EXEC` abort.
+    pub(super) fn fail_transaction(&mut self, id: ClientId) {
+        if let Some(transaction) = self.transaction(id) {
+            transaction.failed = true;
+        }
+    }
+
+    /// `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`.
+    pub(super) fn transaction_command(
+        &mut self,
+        id: ClientId,
+        command: TransactionCmd,
+        args: &[Bytes],
+    ) -> io::Result<Option<Reply>> {
+        let open = self.transaction(id).is_some();
+
+        let reply = match command {
+            // As Valkey does, these also abort the transaction.
+            TransactionCmd::Multi | TransactionCmd::Watch if open => {
+                self.fail_transaction(id);
+                error("ERR Command not allowed inside a transaction")
+            }
+            TransactionCmd::Multi => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.transaction = Some(Transaction::default());
+                }
+
+                Reply::ok()
+            }
+            TransactionCmd::Watch => {
+                self.watch(id, &args[1..]);
+                Reply::ok()
+            }
+            TransactionCmd::Unwatch => {
+                self.unwatch(id);
+                Reply::ok()
+            }
+            TransactionCmd::Discard if !open => error("ERR DISCARD without MULTI"),
+            TransactionCmd::Discard => {
+                self.unwatch(id);
+
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.transaction = None;
+                }
+
+                Reply::ok()
+            }
+            TransactionCmd::Exec => return self.exec(id).map(Some),
+        };
+
+        Ok(Some(reply))
+    }
+
+    fn exec(&mut self, id: ClientId) -> io::Result<Reply> {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Ok(error("ERR no session"));
+        };
+
+        let Some(transaction) = session.transaction.take() else {
+            return Ok(error("ERR EXEC without MULTI"));
+        };
+
+        if transaction.failed {
+            self.unwatch(id);
+            return Ok(error(
+                "EXECABORT Transaction discarded because of previous errors.",
+            ));
+        }
+
+        // A watched key that expired counts as changed.
+        let watched = self
+            .sessions
+            .get(&id)
+            .map_or_else(Vec::new, |s| s.watch.keys.clone());
+        self.expire_now(&watched);
+        let changed = self.sessions.get(&id).is_some_and(|s| s.watch.changed);
+        self.unwatch(id);
+
+        if changed {
+            return Ok(Reply::NullArray);
+        }
+
+        self.in_exec = true;
+        let mut replies = Vec::with_capacity(transaction.queued.len());
+
+        for (spec, args) in transaction.queued {
+            // Permissions and the server's role may have changed since queueing.
+            let reply = match self.check_access(id, &spec, &args) {
+                Ok(()) => self.run(id, &spec, &args)?,
+                Err(refused) => Some(refused),
+            };
+
+            replies.push(reply.unwrap_or(Reply::Null));
+        }
+
+        self.in_exec = false;
+        self.log.wrap_in_transaction();
+        self.drain_log();
+        Ok(Reply::Array(replies))
+    }
+
+    fn expire_now(&mut self, keys: &[Bytes]) {
+        let mut ctx = self.context(now_ms());
+
+        for key in keys {
+            ctx.expire_if_due(key);
+        }
+
+        self.drain_log();
+    }
+
+    fn watch(&mut self, id: ClientId, keys: &[Bytes]) {
+        // So that a key already expired is not a change later.
+        self.expire_now(keys);
+
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+
+        for key in keys {
+            if !session.watch.keys.contains(key) {
+                session.watch.keys.push(key.clone());
+                self.watchers.entry(key.clone()).or_default().push(id);
+            }
+        }
+    }
+
+    /// Forgets the keys a client watches.
+    pub(super) fn unwatch(&mut self, id: ClientId) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+
+        session.watch.changed = false;
+
+        for key in session.watch.keys.drain(..) {
+            if let Some(ids) = self.watchers.get_mut(&key) {
+                ids.retain(|&other| other != id);
+
+                if ids.is_empty() {
+                    self.watchers.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Flags whoever watches a key that `command`, a logged change, touches.
+    pub(super) fn mark_watched(&mut self, command: &[Bytes]) {
+        if self.watchers.is_empty() {
+            return;
+        }
+
+        let Some(spec) = command.first().and_then(|name| table::lookup(name)) else {
+            return;
+        };
+
+        match spec.command {
+            Command::Keys(KeyCmd::Flushdb | KeyCmd::Flushall) => self.mark_all_watched(),
+            // Recording that a note was read changes nothing a client can see.
+            Command::Memory(MemoryCmd::Touch) => {}
+            _ => {
+                for key in spec.keys(command) {
+                    for id in self.watchers.get(key).into_iter().flatten() {
+                        if let Some(session) = self.sessions.get_mut(id) {
+                            session.watch.changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Counts every watched key as changed.
+    pub(super) fn mark_all_watched(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.watch.changed |= !session.watch.keys.is_empty();
+        }
+    }
+}

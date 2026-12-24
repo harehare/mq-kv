@@ -1,0 +1,116 @@
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{Client, serve, start, temp};
+use mq_kv::aof::{Aof, Fsync};
+use mq_kv::db::Db;
+use mq_kv::server::{Config, Store};
+
+/// Waits until `count` commands of this name have run.
+fn ran(c: &mut Client, name: &str, count: usize) {
+    let wanted = format!("cmdstat_{name}:calls={count},");
+    c.until("INFO commandstats", |stats| stats.contains(&wanted));
+}
+
+#[test]
+fn a_push_wakes_the_longest_waiting_client() {
+    let addr = start(Config::default);
+    let (mut first, mut second) = (Client::new(addr), Client::new(addr));
+    let mut pusher = Client::new(addr);
+    first.send("BLPOP q other 0");
+    ran(&mut pusher, "blpop", 1);
+    second.send("BLPOP q 0");
+    // Sent while blocked: runs after the reply.
+    second.send("PING");
+    ran(&mut pusher, "blpop", 2);
+
+    assert_eq!(pusher.run("RPUSH q a b c"), ":3");
+    assert_eq!(first.read(), "[q a]");
+    assert_eq!(second.read(), "[q b]");
+    assert_eq!(second.read(), "+PONG");
+    assert_eq!(pusher.run("LRANGE q 0 -1"), "[c]");
+    assert_eq!(first.run("BRPOP q 0"), "[q c]");
+}
+
+#[test]
+fn waiting_ends_at_the_timeout() {
+    let mut c = Client::new(start(Config::default));
+    let started = Instant::now();
+    assert_eq!(c.run("BLPOP q 0.05"), "*-1");
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert!(c.run("BZPOPMIN z 0.01").starts_with("*-1"));
+    assert!(c.run("BLPOP q -1").starts_with("-ERR timeout is negative"));
+    assert!(c.run("BLPOP q x").starts_with("-ERR timeout is not"));
+    // Inside a transaction nothing waits.
+    c.run("MULTI");
+    c.run("BLPOP q 0");
+    assert_eq!(c.run("EXEC"), "[*-1]");
+}
+
+#[test]
+fn moves_wake_each_other_and_wrong_types_do_not() {
+    let addr = start(Config::default);
+    let (mut mover, mut popper) = (Client::new(addr), Client::new(addr));
+    let mut pusher = Client::new(addr);
+    mover.send("BLMOVE a b LEFT RIGHT 0");
+    ran(&mut pusher, "blmove", 1);
+    popper.send("BLPOP b 0");
+    ran(&mut pusher, "blpop", 1);
+
+    // Not a list: both go on waiting.
+    pusher.run("SET a x");
+    pusher.run("DEL a");
+    pusher.run("LPUSH a item");
+    assert_eq!(mover.read(), "item");
+    assert_eq!(popper.read(), "[b item]");
+    assert_eq!(pusher.run("EXISTS a b"), ":0");
+
+    let mut z = Client::new(addr);
+    z.send("BZPOPMAX z 0");
+    ran(&mut pusher, "bzpopmax", 1);
+    pusher.run("ZADD z 1 low 2 high");
+    assert_eq!(z.read(), "[z high 2]");
+}
+
+#[test]
+fn a_disconnected_waiter_takes_nothing() {
+    let addr = start(Config::default);
+    let mut pusher = Client::new(addr);
+    let mut gone = Client::new(addr);
+    gone.send("BLPOP q 0");
+    ran(&mut pusher, "blpop", 1);
+    drop(gone);
+    pusher.until("INFO clients", |info| info.contains("connected_clients:1"));
+    pusher.run("LPUSH q kept");
+    assert_eq!(pusher.run("LLEN q"), ":1");
+}
+
+#[test]
+fn pops_made_for_waiters_are_logged() {
+    let dir = temp("blocking");
+    let path = dir.join("data.aof");
+    let file = path.clone();
+    let addr = serve(move || {
+        let mut store = Store::new(Config::default());
+        store.aof = Some(Aof::open(&file, Fsync::Always, &mut store.db).unwrap());
+        store
+    });
+    let (mut waiter, mut pusher) = (Client::new(addr), Client::new(addr));
+    waiter.send("BLPOP q 0");
+    ran(&mut pusher, "blpop", 1);
+    pusher.run("RPUSH q a b");
+    assert_eq!(waiter.read(), "[q a]");
+
+    // The server still holds the lock, so replay a copy.
+    let copy = dir.join("copy.aof");
+    std::fs::copy(&path, &copy).unwrap();
+    let mut db = Db::new();
+    Aof::open(&copy, Fsync::No, &mut db).unwrap();
+
+    let Some(mq_kv::db::Value::List(list)) = db.value(b"q") else {
+        panic!("no list");
+    };
+
+    assert_eq!(list.iter().collect::<Vec<_>>(), [b"b"]);
+}

@@ -1,0 +1,111 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use mq_kv::server::{Config, Store};
+
+fn start() -> SocketAddr {
+    let listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || mq_kv::server::run(listener, Default::default()));
+    addr
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+}
+
+fn expect(stream: &mut TcpStream, want: &[u8]) {
+    let mut got = vec![0; want.len()];
+    stream.read_exact(&mut got).unwrap();
+    assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(want));
+}
+
+#[test]
+fn pipelined_commands() {
+    let mut c = connect(start());
+    c.write_all(
+        b"PING\r\nSET k v\r\nGET k\r\nSCAN 0 MATCH k*\r\nDEL k x\r\nGET k\r\nDBSIZE\r\nNOPE\r\n",
+    )
+    .unwrap();
+    expect(&mut c, b"+PONG\r\n+OK\r\n$1\r\nv\r\n*2\r\n$1\r\n0\r\n*1\r\n$1\r\nk\r\n:1\r\n$-1\r\n:0\r\n-ERR unknown command 'NOPE'\r\n");
+}
+
+#[test]
+fn large_value_and_second_client() {
+    let addr = start();
+    let value = vec![b'x'; 8 * 1024 * 1024];
+    let mut a = connect(addr);
+    write!(a, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n", value.len()).unwrap();
+    a.write_all(&value).unwrap();
+    a.write_all(b"\r\n").unwrap();
+    expect(&mut a, b"+OK\r\n");
+
+    let mut b = connect(addr);
+    b.write_all(b"GET k\r\n").unwrap();
+    expect(&mut b, format!("${}\r\n", value.len()).as_bytes());
+    expect(&mut b, &value);
+}
+
+#[test]
+fn protocol_error_closes_connection() {
+    let mut c = connect(start());
+    c.write_all(b"*x\r\n").unwrap();
+    let mut reply = String::new();
+    c.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply, "-ERR Protocol error: invalid multibulk length\r\n");
+}
+
+fn start_store(config: Config) -> SocketAddr {
+    let listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || mq_kv::server::run(listener, Store::new(config)));
+    addr
+}
+
+fn line(reader: &mut BufReader<TcpStream>, command: &str) -> String {
+    write!(reader.get_mut(), "{command}\r\n").unwrap();
+    let mut reply = String::new();
+    reader.read_line(&mut reply).unwrap();
+    reply.trim_end().to_string()
+}
+
+#[test]
+fn requires_the_password() {
+    let addr = start_store(Config {
+        password: Some("secret".into()),
+        ..Config::default()
+    });
+    let mut c = BufReader::new(connect(addr));
+
+    for command in ["GET k", "PING", "HELLO 2", "BGREWRITEAOF", "INFO"] {
+        assert!(line(&mut c, command).starts_with("-NOAUTH"), "{command}");
+    }
+
+    assert!(line(&mut c, "AUTH nope").starts_with("-WRONGPASS"));
+    assert!(line(&mut c, "AUTH admin secret").starts_with("-WRONGPASS"));
+    assert_eq!(line(&mut c, "AUTH secret"), "+OK");
+    assert_eq!(line(&mut c, "PING"), "+PONG");
+
+    // One client's login does not carry over to another.
+    let mut other = BufReader::new(connect(addr));
+    assert!(line(&mut other, "PING").starts_with("-NOAUTH"));
+    assert_eq!(line(&mut other, "HELLO 2 AUTH default secret"), "*10");
+}
+
+#[test]
+fn a_full_server_refuses_writes_but_still_deletes() {
+    // The test process's own memory already exceeds one byte.
+    let addr = start_store(Config {
+        max_memory: 1,
+        ..Config::default()
+    });
+    let mut c = BufReader::new(connect(addr));
+    assert!(line(&mut c, "SET k v").starts_with("-OOM"));
+    assert_eq!(line(&mut c, "DEL k"), ":0");
+    assert_eq!(line(&mut c, "PING"), "+PONG");
+}

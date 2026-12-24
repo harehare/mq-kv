@@ -1,0 +1,28 @@
+# Options
+
+`mq-kv [options] [ADDR]`, where `ADDR` defaults to `127.0.0.1:6380`.
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--aof PATH` | Append-only file | off |
+| `--appendfsync always\|everysec\|no` | When writes reach the disk | `everysec` |
+| `--aof-rewrite-min-size BYTES` | No automatic rewrite below this | 64 MiB |
+| `--aof-rewrite-percentage N` | Growth that triggers a rewrite; 0 disables | 100 |
+| `--backup-dir DIR` | Where backups go | off |
+| `--backup-every SECONDS` | Automatic backups | off |
+| `--backup-keep N` | Backups kept | 7 |
+| `--maxmemory BYTES[kb\|mb\|gb]` | Memory limit | none |
+| `--maxmemory-policy NAME` | What to evict at the limit | `noeviction` |
+| `--maxclients N` | Connections at once | 10000 |
+| `--timeout SECONDS` | Close idle connections | off |
+| `--slowlog-log-slower-than MICROS` | Slow log threshold; -1 disables | 10000 |
+| `--slowlog-max-len N` | Slow commands kept | 128 |
+| `--requirepass PASSWORD` | Password of the default user | none |
+| `--aclfile PATH` | Users and rules | none |
+| `--tls-cert FILE`, `--tls-key FILE` | Serve TLS only | off |
+| `--tls-ca-cert FILE` | Require client certificates | off |
+| `--replicaof HOST PORT` | Copy a primary | |
+| `--primaryuser NAME`, `--primaryauth PASSWORD` | Log in to the primary | |
+| `--repl-tls-ca FILE` | Verify the primary over TLS | |
+
+`MQKV_PASSWORD` and `MQKV_PRIMARY_PASSWORD` set the passwords without showing them in `ps`.

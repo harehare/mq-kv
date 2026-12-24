@@ -1,0 +1,205 @@
+//! A client's byte stream, plain or TLS, over a non-blocking socket.
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use mio::event::Source;
+use mio::net::TcpStream;
+use mio::{Interest, Registry, Token};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
+
+/// Loads the server's certificate and key. With `client_ca`, clients must show
+/// a certificate signed by it.
+pub fn tls_config(
+    cert: &Path,
+    key: &Path,
+    client_ca: Option<&Path>,
+) -> io::Result<Arc<ServerConfig>> {
+    let fail = |what: &Path, e: &dyn std::fmt::Display| {
+        io::Error::other(format!("{}: {e}", what.display()))
+    };
+    let certificates = |path: &Path| {
+        CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|e| fail(path, &e))
+    };
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?;
+    let builder = match client_ca {
+        Some(path) => {
+            let mut roots = RootCertStore::empty();
+
+            for certificate in certificates(path)? {
+                roots.add(certificate).map_err(|e| fail(path, &e))?;
+            }
+
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| fail(path, &e))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+
+    let private_key = PrivateKeyDer::from_pem_file(key).map_err(|e| fail(key, &e))?;
+    builder
+        .with_single_cert(certificates(cert)?, private_key)
+        .map(Arc::new)
+        .map_err(|e| fail(cert, &e))
+}
+
+/// For reaching a primary whose certificate `ca` signed. `identity` is shown if
+/// the primary asks for a client certificate.
+pub fn tls_client_config(
+    ca: &Path,
+    identity: Option<(&Path, &Path)>,
+) -> io::Result<Arc<ClientConfig>> {
+    let fail = |what: &Path, e: &dyn std::fmt::Display| {
+        io::Error::other(format!("{}: {e}", what.display()))
+    };
+    let certificates = |path: &Path| {
+        CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|e| fail(path, &e))
+    };
+    let mut roots = RootCertStore::empty();
+
+    for certificate in certificates(ca)? {
+        roots.add(certificate).map_err(|e| fail(ca, &e))?;
+    }
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots);
+    let config = match identity {
+        Some((cert, key)) => builder
+            .with_client_auth_cert(
+                certificates(cert)?,
+                PrivateKeyDer::from_pem_file(key).map_err(|e| fail(key, &e))?,
+            )
+            .map_err(|e| fail(cert, &e))?,
+        None => builder.with_no_client_auth(),
+    };
+
+    Ok(Arc::new(config))
+}
+
+/// A client socket, with or without TLS.
+pub struct Transport {
+    stream: TcpStream,
+    tls: Option<Box<ServerConnection>>,
+}
+
+impl Transport {
+    /// Wraps a socket, with TLS if configured.
+    pub fn new(stream: TcpStream, tls: Option<&Arc<ServerConfig>>) -> io::Result<Self> {
+        let tls = tls
+            .map(|config| ServerConnection::new(config.clone()).map(Box::new))
+            .transpose()
+            .map_err(io::Error::other)?;
+        Ok(Self { stream, tls })
+    }
+
+    /// Starts watching the socket.
+    pub fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
+        let interest = Interest::READABLE | Interest::WRITABLE;
+        self.stream.register(registry, token, interest)
+    }
+
+    /// Whether encrypted bytes are still waiting for the socket.
+    pub fn has_pending(&self) -> bool {
+        self.tls.as_ref().is_some_and(|tls| tls.wants_write())
+    }
+
+    /// Sends as much pending TLS data as the socket takes.
+    pub fn pump(&mut self) -> io::Result<()> {
+        let Some(tls) = &mut self.tls else {
+            return Ok(());
+        };
+
+        while tls.wants_write() {
+            match tls.write_tls(&mut self.stream) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.tls.is_none() {
+            return self.stream.read(buf);
+        }
+
+        loop {
+            // Also drives the handshake.
+            self.pump()?;
+
+            let Some(tls) = &mut self.tls else {
+                return Ok(0);
+            };
+
+            // Decrypted data is drained before more is taken from the socket.
+            match tls.reader().read(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+
+            if tls.read_tls(&mut self.stream)? == 0 {
+                return Ok(0);
+            }
+
+            if let Err(e) = tls.process_new_packets() {
+                // Tell the peer why before giving up.
+                let _ = self.pump();
+                return Err(io::Error::new(ErrorKind::InvalidData, e));
+            }
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.tls.is_none() {
+            return self.stream.write(buf);
+        }
+
+        self.pump()?;
+
+        let Some(tls) = &mut self.tls else {
+            return Ok(0);
+        };
+
+        // Takes no more until the socket has caught up.
+        if tls.wants_write() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+
+        let n = tls.writer().write(buf)?;
+        self.pump()?;
+
+        if n == 0 {
+            // Not ready for data until the handshake is done.
+            return Err(ErrorKind::WouldBlock.into());
+        }
+
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pump()
+    }
+}

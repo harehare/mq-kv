@@ -1,0 +1,28 @@
+# Commands
+
+| Group | Commands |
+| --- | --- |
+| Server | `AUTH` `ACL` `PING` `ECHO` `HELLO` `INFO` `TIME` `SELECT` `CLIENT` `CONFIG` `SLOWLOG` `QUIT` `RESET` `CLUSTER KEYSLOT` |
+| Persistence | `BGREWRITEAOF` `SAVE` `BGSAVE` `LASTSAVE` `REPLICAOF` |
+| Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB` |
+| Transaction | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
+| Keys | `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `KEYS` `SCAN` `DBSIZE` `RENAME` `RENAMENX` `RANDOMKEY` `FLUSHDB` `FLUSHALL` |
+| Expiry | `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` |
+| String | `GET` `SET` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETRANGE` `SETRANGE` `MGET` `MSET` `INCR` `DECR` `INCRBY` `DECRBY` `APPEND` `STRLEN` `MSETNX` |
+| Hash | `HSET` `HSETNX` `HGET` `HMGET` `HDEL` `HGETALL` `HKEYS` `HVALS` `HLEN` `HSTRLEN` `HEXISTS` `HINCRBY` `HSCAN` |
+| List | `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `LINDEX` `LSET` `LREM` `LTRIM` `LPUSHX` `RPUSHX` `LINSERT` `LMOVE` `RPOPLPUSH` `BLPOP` `BRPOP` `BLMOVE` `BRPOPLPUSH` |
+| Set | `SADD` `SREM` `SPOP` `SMEMBERS` `SISMEMBER` `SCARD` `SINTER` `SUNION` `SDIFF` `SSCAN` `SMISMEMBER` `SMOVE` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` |
+| Sorted set | `ZADD` `ZREM` `ZSCORE` `ZMSCORE` `ZCARD` `ZCOUNT` `ZRANGE` `ZRANGEBYSCORE` `ZRANK` `ZINCRBY` `ZPOPMIN` `ZPOPMAX` `ZSCAN` `ZREVRANGE` `ZREVRANK` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `BZPOPMIN` `BZPOPMAX` |
+| Markdown | `MD.SET` `MD.GET` `MD.TOC` `MD.SECTION` `MD.APPEND` `MD.QUERY` |
+| Memory | `MEM.ADD` `MEM.SEARCH` `MEM.GET` `MEM.DEL` `MEM.LEN` |
+
+`EXPIRE` and its variants take `NX`, `XX`, `GT` and `LT`. `HSCAN`, `SSCAN` and `ZSCAN`
+return the whole key in one reply.
+
+## Blocking
+
+`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BZPOPMIN` and `BZPOPMAX` wait until there is
+something to take, or the timeout in seconds passes (0 waits for ever). Those waiting
+longest are served first. Inside `MULTI` they do not wait.
+
+Not every option of each Redis command is supported.

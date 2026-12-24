@@ -1,0 +1,15 @@
+# Operations
+
+| Need | How |
+| --- | --- |
+| Find slow commands | `SLOWLOG GET`, `INFO commandstats` |
+| Change settings | `CONFIG SET`; lasts until restart, and paths cannot be changed |
+| Limit memory | `--maxmemory` with `--maxmemory-policy` |
+| Limit connections | `--maxclients`, `--timeout` |
+
+Eviction policies: `noeviction`, `allkeys-lru`, `allkeys-lfu`, `allkeys-random`,
+`volatile-lru`, `volatile-lfu`, `volatile-random` and `volatile-ttl`.
+
+Timing each command costs about a tenth of pipelined read throughput on Apple silicon.
+`--slowlog-log-slower-than -1` turns off both the slow log and the times in
+`INFO commandstats`.

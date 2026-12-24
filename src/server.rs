@@ -1,0 +1,313 @@
+//! Single-threaded server: one thread does I/O and runs every command.
+//!
+//! - `event_loop`: sockets and buffers
+//! - `dispatch`: the checks every command passes, and where it goes
+//! - `admin`, `pubsub`, `transaction`, `replica`: commands about the server
+
+mod admin;
+mod blocking;
+mod clock;
+mod dispatch;
+mod event_loop;
+mod pubsub;
+mod replica;
+mod session;
+mod transaction;
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mio::Waker;
+
+pub use admin::config::parse_bytes;
+pub use event_loop::run;
+
+use crate::acl::Acl;
+use crate::aof::Aof;
+use crate::backup::Backups;
+use crate::command::table::{self, Command, PubSubCmd};
+use crate::command::{Context, Log};
+use crate::db::{Db, now_ms};
+use crate::eviction::{self, Policy};
+use crate::memory;
+use crate::replication::Credentials;
+use crate::resp;
+use crate::stats::Stats;
+use blocking::Blocking;
+use clock::Clock;
+use pubsub::PubSub;
+use session::{ClientId, Close, Session};
+
+const CRON_EXPIRE_BUDGET: Duration = Duration::from_millis(1);
+const CRON_REHASH_BUDGET: Duration = Duration::from_millis(1);
+const REPLICA_PING_MS: u64 = 1000;
+
+/// Settings of a server.
+pub struct Config {
+    /// Password of the `default` user.
+    pub password: Option<String>,
+    /// Bytes; 0 means no limit.
+    pub max_memory: usize,
+    /// What to evict at `maxmemory`.
+    pub policy: Policy,
+    /// Set to serve TLS only.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Most clients connected at once.
+    pub max_clients: usize,
+    /// Seconds before an idle client is closed; 0 means never.
+    pub idle_timeout: u64,
+    /// Microseconds that make a command slow; negative turns the log off.
+    pub slower_than: i64,
+    /// Slow commands remembered.
+    pub slowlog_max: usize,
+    /// Where `ACL SAVE` writes.
+    pub acl_file: Option<PathBuf>,
+    /// How to authenticate to a primary.
+    pub primary: Credentials,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            password: None,
+            max_memory: 0,
+            policy: Policy::default(),
+            tls: None,
+            max_clients: 10_000,
+            idle_timeout: 0,
+            slower_than: 10_000,
+            slowlog_max: 128,
+            acl_file: None,
+            primary: Credentials::default(),
+        }
+    }
+}
+
+struct Replica {
+    stream: Vec<u8>,
+    /// Size of the initial copy, until it has been handed over.
+    copy: Option<usize>,
+}
+
+/// The data, its log and everything shared between connections.
+pub struct Store {
+    /// The data set.
+    pub db: Db,
+    /// The append-only file, if persistence is on.
+    pub aof: Option<Aof>,
+    /// Current settings.
+    pub config: Config,
+    /// Users and their rules.
+    pub acl: Acl,
+    /// Backup state.
+    pub backups: Backups,
+    stats: Stats,
+    sessions: BTreeMap<ClientId, Session>,
+    pubsub: PubSub,
+    blocking: Blocking,
+    watchers: HashMap<Vec<u8>, Vec<ClientId>>,
+    replicas: HashMap<ClientId, Replica>,
+    primary: Option<(String, u16)>,
+    upstream: Option<replica::Upstream>,
+    waker: Option<Arc<Waker>>,
+    log: Log,
+    /// Set while `EXEC` runs, so that its changes are sent as one.
+    in_exec: bool,
+    /// Held by client buffers, which `maxmemory` leaves out.
+    client_bytes: usize,
+    pinged: u64,
+    clock: Clock,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
+}
+
+impl Store {
+    /// A server with no data.
+    pub fn new(config: Config) -> Self {
+        let mut acl = Acl::default();
+
+        if let Some(password) = &config.password {
+            acl.set_default_password(password);
+        }
+
+        Self {
+            db: Db::default(),
+            aof: None,
+            config,
+            acl,
+            backups: Backups::default(),
+            stats: Stats::new(),
+            sessions: BTreeMap::new(),
+            pubsub: PubSub::default(),
+            blocking: Blocking::default(),
+            watchers: HashMap::new(),
+            replicas: HashMap::new(),
+            primary: None,
+            upstream: None,
+            waker: None,
+            log: Log::default(),
+            in_exec: false,
+            client_bytes: 0,
+            pinged: 0,
+            clock: Clock::new(),
+        }
+    }
+
+    fn used_memory(&self) -> usize {
+        let buffers = self.client_bytes
+            + self.pubsub.pending_bytes()
+            + self.aof.as_ref().map_or(0, Aof::buffered)
+            + self
+                .replicas
+                .values()
+                .map(|r| r.stream.capacity())
+                .sum::<usize>();
+        memory::used().saturating_sub(buffers)
+    }
+
+    /// Evicts until under the limit. `false` if that was not possible.
+    fn free_memory(&mut self) -> bool {
+        while self.config.max_memory > 0 && self.used_memory() > self.config.max_memory {
+            let now = now_ms();
+
+            let Some(key) = eviction::victim(&mut self.db, self.config.policy, now) else {
+                return false;
+            };
+
+            self.db.remove(&key);
+            self.stats.evicted += 1;
+            self.record_deletion(&key);
+            self.drain_log();
+        }
+
+        true
+    }
+
+    fn context(&mut self, now: u64) -> Context<'_> {
+        self.log.set_enabled(self.logging());
+        Context::new(&mut self.db, now, &mut self.log)
+    }
+
+    fn logging(&self) -> bool {
+        self.aof.is_some()
+            || !self.replicas.is_empty()
+            || !self.watchers.is_empty()
+            || !self.blocking.is_idle()
+    }
+
+    fn record_deletion(&mut self, key: &[u8]) {
+        self.log.set_enabled(self.logging());
+        self.log.del(key);
+    }
+
+    /// Passes changes on: to watchers, the AOF and the replicas. A replica's own
+    /// changes, such as expiring a key, stay local.
+    fn drain_log(&mut self) {
+        if self.in_exec || self.log.is_empty() {
+            return;
+        }
+
+        let commands = self.log.take();
+        let replica = self.is_replica();
+
+        for command in &commands {
+            self.mark_watched(command);
+            self.blocking.notice(command);
+
+            if replica {
+                continue;
+            }
+
+            // Messages reach replicas' subscribers but are not kept.
+            let publish = Command::PubSub(PubSubCmd::Publish);
+            let kept = table::lookup(&command[0]).is_none_or(|s| s.command != publish);
+
+            if let Some(aof) = &mut self.aof
+                && kept
+            {
+                aof.append(command);
+            }
+
+            for replica in self.replicas.values_mut() {
+                resp::encode_command(command, &mut replica.stream);
+            }
+        }
+
+        self.log.reuse(commands);
+    }
+
+    fn commit(&mut self) -> io::Result<()> {
+        self.aof.as_mut().map_or(Ok(()), Aof::commit)
+    }
+
+    fn disconnect(&mut self, id: ClientId) {
+        self.unwatch(id);
+        self.unsubscribe_all(id);
+        self.unblock(id);
+        self.sessions.remove(&id);
+        self.replicas.remove(&id);
+    }
+
+    /// Periodic work, about every 100 ms.
+    fn cron(&mut self) -> io::Result<()> {
+        let now = now_ms();
+
+        if !self.is_replica() {
+            for key in self.db.expire_cycle(now, CRON_EXPIRE_BUDGET) {
+                self.record_deletion(&key);
+            }
+
+            self.drain_log();
+        }
+
+        self.db.rehash_for(CRON_REHASH_BUDGET);
+        self.commit()?;
+
+        if let Some(aof) = &mut self.aof {
+            aof.finish_rewrite()?;
+
+            if aof.wants_rewrite() {
+                aof.start_rewrite(&self.db, now)?;
+            }
+        }
+
+        self.backups.tick(&self.db, now);
+
+        if now.saturating_sub(self.pinged) >= REPLICA_PING_MS {
+            self.pinged = now;
+
+            for replica in self.replicas.values_mut() {
+                resp::encode_command(&[b"PING".to_vec()], &mut replica.stream);
+            }
+        }
+
+        self.close_idle(now);
+        Ok(())
+    }
+
+    fn close_idle(&mut self, now: u64) {
+        let timeout = self.config.idle_timeout.saturating_mul(1000);
+
+        if timeout == 0 {
+            return;
+        }
+
+        for (id, session) in &mut self.sessions {
+            // Replicas, subscribers and blocked clients are quiet by design.
+            let listening = self.replicas.contains_key(id)
+                || session.subscriptions.count() > 0
+                || session.blocked.is_some();
+
+            if !listening && now.saturating_sub(session.active) >= timeout {
+                session.close = Some(Close::Now);
+            }
+        }
+    }
+}

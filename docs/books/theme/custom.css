@@ -1,0 +1,25 @@
+/* mq-kv theme: one amber accent, matching docs/index.html */
+
+:root {
+    --links: #806400;
+    --sidebar-active: #806400;
+    --sidebar-header-border-color: #F8C200;
+    --quote-border: #F8C200;
+    --icons-hover: #806400;
+}
+
+.coal {
+    --bg: #14110a;
+    --fg: #f5f2ea;
+    --sidebar-bg: #1d1910;
+    --sidebar-fg: #bdb4a0;
+    --sidebar-active: #F8C200;
+    --links: #F8C200;
+    --icons-hover: #F8C200;
+    --inline-code-color: #F8C200;
+    --quote-bg: #1d1910;
+    --quote-border: #F8C200;
+    --table-border-color: #3a3322;
+    --table-header-bg: #262014;
+    --table-alternate-bg: #1a160e;
+}

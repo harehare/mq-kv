@@ -1,0 +1,70 @@
+//! Commands about the server itself rather than the data.
+
+mod acl;
+mod client;
+pub mod config;
+mod info;
+mod persistence;
+mod slowlog;
+
+use std::io;
+
+use super::{ClientId, Store};
+use crate::backup::SaveMode;
+use crate::command::table::ServerCmd;
+use crate::db::{Bytes, now_ms};
+use crate::resp::Reply;
+
+fn error(message: impl Into<String>) -> Reply {
+    Reply::Error(message.into())
+}
+
+fn bulk(s: impl AsRef<str>) -> Reply {
+    Reply::Bulk(s.as_ref().as_bytes().to_vec())
+}
+
+fn text(arg: &[u8]) -> String {
+    String::from_utf8_lossy(arg).into_owned()
+}
+
+/// The upper-cased subcommand and what follows it.
+fn subcommand(args: &[Bytes]) -> (Vec<u8>, &[Bytes]) {
+    let sub = args
+        .get(1)
+        .map(|a| a.to_ascii_uppercase())
+        .unwrap_or_default();
+    (sub, args.get(2..).unwrap_or_default())
+}
+
+impl Store {
+    /// Runs a command about the server.
+    pub(super) fn server_command(
+        &mut self,
+        id: ClientId,
+        command: ServerCmd,
+        args: &[Bytes],
+    ) -> io::Result<Option<Reply>> {
+        let reply = match command {
+            ServerCmd::Client => self.client(id, args),
+            ServerCmd::Acl => self.acl_command(id, args),
+            ServerCmd::Config => self.config_command(args),
+            ServerCmd::Info => bulk(self.info(args.get(1).map(|a| text(a)))),
+            ServerCmd::Time => {
+                let now = now_ms();
+                Reply::Array(vec![
+                    bulk((now / 1000).to_string()),
+                    bulk((now % 1000 * 1000).to_string()),
+                ])
+            }
+            ServerCmd::Slowlog => self.slowlog(args),
+            ServerCmd::Save => self.save(SaveMode::Blocking),
+            ServerCmd::Bgsave => self.save(SaveMode::Background),
+            ServerCmd::Lastsave => Reply::Int((self.backups.last_saved() / 1000) as i64),
+            ServerCmd::Bgrewriteaof => self.rewrite()?,
+            ServerCmd::Replicaof => self.replicaof(args),
+            ServerCmd::Sync => return Ok(self.sync(id)),
+        };
+
+        Ok(Some(reply))
+    }
+}

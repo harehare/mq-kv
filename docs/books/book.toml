@@ -1,0 +1,18 @@
+[book]
+authors = ["Takahiro Sato"]
+description = "mq-kv documentation: an in-memory key-value store for Markdown, prompts and agent memory."
+language = "en"
+src = "src"
+title = "mq-kv"
+
+[build]
+build-dir = "../book"
+
+[output.html]
+additional-css = ["theme/custom.css"]
+default-theme = "coal"
+git-repository-url = "https://github.com/harehare/mq-kv"
+no-section-label = true
+preferred-dark-theme = "coal"
+site-url = "/book"
+smart-punctuation = false

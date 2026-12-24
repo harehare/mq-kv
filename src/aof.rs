@@ -1,0 +1,441 @@
+//! Append-only file: every change as a RESP command, replayed at startup.
+
+mod rewrite;
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub use rewrite::snapshot;
+
+use crate::command::table::{self, Command, TransactionCmd};
+use crate::command::{self, Context, Log};
+use crate::db::Db;
+use crate::resp::{self, Args, Reply};
+
+/// When appended commands reach the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Fsync {
+    /// Before replying.
+    Always,
+    /// About once a second, on another thread.
+    #[default]
+    EverySec,
+    /// Left to the OS.
+    No,
+}
+
+impl Fsync {
+    /// The name used by `CONFIG`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::EverySec => "everysec",
+            Self::No => "no",
+        }
+    }
+}
+
+impl std::str::FromStr for Fsync {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "always" => Ok(Self::Always),
+            "everysec" => Ok(Self::EverySec),
+            "no" => Ok(Self::No),
+            _ => Err(format!("unknown fsync policy '{s}'")),
+        }
+    }
+}
+
+/// When to rewrite without being asked.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoRewrite {
+    /// Size in bytes below which the file is not rewritten.
+    pub min_size: u64,
+    /// Growth over the size after the last rewrite. 0 turns it off.
+    pub percentage: u64,
+}
+
+impl Default for AutoRewrite {
+    fn default() -> Self {
+        Self {
+            min_size: 64 * 1024 * 1024,
+            percentage: 100,
+        }
+    }
+}
+
+/// Wait after a failed rewrite before trying again unasked.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+struct Rewriting {
+    done: Receiver<io::Result<File>>,
+    snapshot_len: usize,
+    /// Commands logged since the snapshot was taken.
+    since: Vec<u8>,
+}
+
+/// The append-only file.
+pub struct Aof {
+    path: PathBuf,
+    /// Shared with the syncing thread, which must follow a rewrite.
+    file: Arc<Mutex<Arc<File>>>,
+    /// Held for as long as the AOF is open; the AOF itself gets replaced.
+    _lock: File,
+    policy: Fsync,
+    /// When to rewrite without being asked.
+    pub auto: AutoRewrite,
+    pending: Vec<u8>,
+    size: u64,
+    base_size: u64,
+    rewriting: Option<Rewriting>,
+    failed_at: Option<Instant>,
+    dirty: Arc<AtomicBool>,
+    syncing: bool,
+    failed: Arc<AtomicBool>,
+}
+
+fn options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Makes a creation or rename in `path`'s directory durable.
+fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        File::open(dir)?.sync_all()?;
+    }
+
+    Ok(())
+}
+
+fn corrupt(what: &str, offset: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("corrupt AOF at byte {offset}: {what}"),
+    )
+}
+
+fn apply(db: &mut Db, args: &Args, offset: usize) -> io::Result<()> {
+    let mut log = Log::default();
+    let mut ctx = Context::replaying(db, &mut log);
+
+    match command::execute(&mut ctx, args) {
+        Reply::Error(e) => Err(corrupt(&e, offset)),
+        _ => Ok(()),
+    }
+}
+
+/// A transaction read so far, waiting for its `EXEC`.
+struct Open {
+    start: usize,
+    commands: Vec<(usize, Args)>,
+}
+
+/// Applies `data` to `db`, returning the length of its whole commands and
+/// transactions.
+fn replay(db: &mut Db, data: &[u8]) -> io::Result<usize> {
+    let mut used = 0;
+    let mut open: Option<Open> = None;
+
+    while used < data.len() {
+        if data[used] != b'*' {
+            return Err(corrupt("expected a command", used));
+        }
+
+        let (args, n) = match resp::parse(&data[used..]) {
+            Ok(Some((args, n))) if !args.is_empty() => (args, n),
+            Ok(Some(_)) => return Err(corrupt("empty command", used)),
+            // Cut short by a crash mid-write.
+            Ok(None) => break,
+            Err(resp::ProtocolError(e)) => return Err(corrupt(e, used)),
+        };
+
+        match table::lookup(&args[0]).map(|spec| spec.command) {
+            Some(Command::Transaction(TransactionCmd::Multi)) => {
+                if open.is_some() {
+                    return Err(corrupt("nested MULTI", used));
+                }
+
+                open = Some(Open {
+                    start: used,
+                    commands: Vec::new(),
+                });
+            }
+            Some(Command::Transaction(TransactionCmd::Exec)) => {
+                let Some(transaction) = open.take() else {
+                    return Err(corrupt("EXEC without MULTI", used));
+                };
+
+                for (offset, command) in &transaction.commands {
+                    apply(db, command, *offset)?;
+                }
+            }
+            _ => match &mut open {
+                Some(transaction) => transaction.commands.push((used, args)),
+                None => apply(db, &args, used)?,
+            },
+        }
+
+        used += n;
+    }
+
+    // An unfinished transaction is dropped as a whole.
+    Ok(open.map_or(used, |transaction| transaction.start))
+}
+
+impl Aof {
+    /// Loads `path` into `db`, drops a truncated tail and opens it for appending.
+    pub fn open(path: &Path, policy: Fsync, db: &mut Db) -> io::Result<Self> {
+        let lock = options().open(sibling(path, ".lock"))?;
+        lock.try_lock()
+            .map_err(|e| io::Error::other(format!("cannot lock AOF: {e}")))?;
+        let mut file = options().open(path)?;
+        // A rewrite renames over the file, not over a link to it.
+        let path = path.canonicalize()?;
+
+        // Left by a rewrite that never finished.
+        match std::fs::remove_file(sibling(&path, ".rewrite")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        let good = replay(db, &data)?;
+
+        if good < data.len() {
+            eprintln!(
+                "mq-kv: dropping {} bytes of an unfinished command",
+                data.len() - good
+            );
+            file.set_len(good as u64)?;
+            file.sync_all()?;
+        }
+
+        file.seek(io::SeekFrom::Start(good as u64))?;
+        sync_dir(&path)?;
+
+        let mut aof = Self {
+            path,
+            file: Arc::new(Mutex::new(Arc::new(file))),
+            _lock: lock,
+            policy,
+            auto: AutoRewrite::default(),
+            pending: Vec::new(),
+            size: good as u64,
+            base_size: good as u64,
+            rewriting: None,
+            failed_at: None,
+            dirty: Arc::default(),
+            syncing: false,
+            failed: Arc::default(),
+        };
+        aof.set_policy(policy);
+        Ok(aof)
+    }
+
+    fn current(&self) -> Arc<File> {
+        self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The fsync policy in use.
+    pub fn policy(&self) -> Fsync {
+        self.policy
+    }
+
+    /// Changes the fsync policy.
+    pub fn set_policy(&mut self, policy: Fsync) {
+        self.policy = policy;
+
+        if policy == Fsync::EverySec && !self.syncing {
+            self.syncing = true;
+            self.spawn_syncer();
+        }
+    }
+
+    fn spawn_syncer(&self) {
+        let file = Arc::downgrade(&self.file);
+        let (dirty, failed) = (self.dirty.clone(), self.failed.clone());
+        std::thread::spawn(move || {
+            while let Some(shared) = file.upgrade() {
+                if dirty.swap(false, Ordering::AcqRel) {
+                    let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+                    if let Err(e) = current.sync_data() {
+                        eprintln!("mq-kv: AOF fsync: {e}");
+                        failed.store(true, Ordering::Release);
+                    }
+                }
+
+                drop(shared);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+
+    /// Queues a command to be written.
+    pub fn append(&mut self, command: &Args) {
+        let start = self.pending.len();
+        resp::encode_command(command, &mut self.pending);
+
+        if let Some(rewriting) = &mut self.rewriting {
+            rewriting.since.extend_from_slice(&self.pending[start..]);
+        }
+    }
+
+    /// Appends commands that are already encoded.
+    pub fn append_raw(&mut self, commands: &[u8]) {
+        self.pending.extend_from_slice(commands);
+
+        if let Some(rewriting) = &mut self.rewriting {
+            rewriting.since.extend_from_slice(commands);
+        }
+    }
+
+    /// Writes appended commands. An error means durability is lost.
+    pub fn commit(&mut self) -> io::Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("an earlier fsync failed"));
+        }
+
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+
+        let file = self.current();
+        (&*file).write_all(&self.pending)?;
+        self.size += self.pending.len() as u64;
+        self.pending.clear();
+
+        match self.policy {
+            Fsync::Always => file.sync_data()?,
+            Fsync::EverySec => self.dirty.store(true, Ordering::Release),
+            Fsync::No => {}
+        }
+
+        Ok(())
+    }
+
+    /// Bytes buffered for the log, which `maxmemory` leaves out.
+    pub fn buffered(&self) -> usize {
+        self.pending.capacity()
+            + self
+                .rewriting
+                .as_ref()
+                .map_or(0, |r| r.snapshot_len + r.since.capacity())
+    }
+
+    /// Bytes in the file.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Bytes in the file after the last rewrite.
+    pub fn base_size(&self) -> u64 {
+        self.base_size
+    }
+
+    /// Whether a rewrite is in progress.
+    pub fn is_rewriting(&self) -> bool {
+        self.rewriting.is_some()
+    }
+
+    /// Whether the file has grown enough to be rewritten.
+    pub fn wants_rewrite(&self) -> bool {
+        let AutoRewrite {
+            min_size,
+            percentage,
+        } = self.auto;
+        let growth = self.base_size.saturating_mul(percentage) / 100;
+        percentage > 0
+            && self.rewriting.is_none()
+            && self.size >= min_size
+            && self.size >= self.base_size.saturating_add(growth)
+            && self.failed_at.is_none_or(|t| t.elapsed() >= RETRY_AFTER)
+    }
+
+    /// Serializes `db` now and writes it out on another thread.
+    /// The caller has checked that no rewrite is running.
+    pub fn start_rewrite(&mut self, db: &Db, now: u64) -> io::Result<()> {
+        // What is pending is already part of the snapshot.
+        self.commit()?;
+        let data = snapshot(db, now);
+        let snapshot_len = data.len();
+        let temp = sibling(&self.path, ".rewrite");
+        let (send, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let written = options().truncate(true).open(temp).and_then(|mut file| {
+                file.write_all(&data)?;
+                file.sync_all()?;
+                Ok(file)
+            });
+            let _ = send.send(written);
+        });
+        self.rewriting = Some(Rewriting {
+            done,
+            snapshot_len,
+            since: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Switches to the new file once it is written. A failure before the
+    /// switch keeps the old file; an error here means durability is lost.
+    pub fn finish_rewrite(&mut self) -> io::Result<()> {
+        let Some(rewriting) = &self.rewriting else {
+            return Ok(());
+        };
+
+        let written = match rewriting.done.try_recv() {
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("rewrite thread died")),
+            Ok(written) => written,
+        };
+
+        // `since` is the tail of what the old file holds once this is done.
+        self.commit()?;
+        let since = self.rewriting.take().map(|r| r.since).unwrap_or_default();
+        let temp = sibling(&self.path, ".rewrite");
+        let switched = written.and_then(|mut file| {
+            file.write_all(&since)?;
+            file.sync_all()?;
+            let size = file.stream_position()?;
+            std::fs::rename(&temp, &self.path)?;
+            Ok((file, size))
+        });
+
+        match switched {
+            Ok((file, size)) => {
+                sync_dir(&self.path)?;
+                *self.file.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(file);
+                self.size = size;
+                self.base_size = size;
+                self.failed_at = None;
+            }
+            Err(e) => {
+                eprintln!("mq-kv: AOF rewrite failed: {e}");
+                let _ = std::fs::remove_file(temp);
+                self.failed_at = Some(Instant::now());
+            }
+        }
+
+        Ok(())
+    }
+}

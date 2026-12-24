@@ -1,0 +1,299 @@
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use mq_kv::aof::{Aof, Fsync};
+use mq_kv::command::{self, Context, Log};
+use mq_kv::db::{Db, Value};
+use mq_kv::resp::Reply;
+
+fn temp(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("mq-kv-{}-{name}.aof", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+fn load(path: &Path) -> std::io::Result<Db> {
+    let mut db = Db::new();
+    Aof::open(path, Fsync::No, &mut db)?;
+    Ok(db)
+}
+
+fn string(db: &mut Db, key: &str) -> Option<String> {
+    match db.value(key.as_bytes()) {
+        Some(Value::Str(v)) => Some(String::from_utf8_lossy(v).into_owned()),
+        _ => None,
+    }
+}
+
+#[test]
+fn drops_an_unfinished_tail() {
+    let path = temp("tail");
+    let whole = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(whole).unwrap();
+    file.write_all(b"*3\r\n$3\r\nSET\r\n$1\r").unwrap();
+    let mut db = load(&path).unwrap();
+    assert_eq!(string(&mut db, "k").as_deref(), Some("v"));
+    assert_eq!(std::fs::read(&path).unwrap(), whole);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn refuses_corruption() {
+    let path = temp("corrupt");
+    std::fs::write(&path, b"*1\r\n$4\r\nNOPE\r\n").unwrap();
+    assert!(load(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap().len(), 14);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A key that had not expired when it was written keeps its history.
+#[test]
+fn replay_does_not_expire_midway() {
+    let path = temp("replay");
+    std::fs::write(
+        &path,
+        b"*5\r\n$3\r\nSET\r\n$1\r\nn\r\n$1\r\n5\r\n$4\r\nPXAT\r\n$1\r\n1\r\n*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n",
+    )
+    .unwrap();
+    let mut db = load(&path).unwrap();
+    assert_eq!(string(&mut db, "n").as_deref(), Some("6"));
+    assert!(db.is_expired(b"n", 2));
+    std::fs::remove_file(path).unwrap();
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(path: &Path) -> (Server, TcpStream) {
+    start_with(path, &[])
+}
+
+fn start_with(path: &Path, extra: &[&str]) -> (Server, TcpStream) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+        .args(["--aof", path.to_str().unwrap(), "--appendfsync", "always"])
+        .args(extra)
+        .arg(addr.to_string())
+        .spawn()
+        .unwrap();
+    let server = Server(child);
+    let started = Instant::now();
+
+    loop {
+        if let Ok(stream) = TcpStream::connect(addr) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            return (server, stream);
+        }
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "server did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn expect(stream: &mut TcpStream, send: &str, want: &str) {
+    use std::io::Read;
+    stream.write_all(send.as_bytes()).unwrap();
+    let mut got = vec![0; want.len()];
+    stream.read_exact(&mut got).unwrap();
+    assert_eq!(String::from_utf8_lossy(&got), want);
+}
+
+#[test]
+fn acknowledged_writes_survive_a_kill() {
+    let path = temp("kill");
+    let (server, mut c) = start(&path);
+    expect(
+        &mut c,
+        "SET k v EX 1000\r\nRPUSH l a b\r\nINCR n\r\n",
+        "+OK\r\n:2\r\n:1\r\n",
+    );
+    drop(server);
+    let (_server, mut c) = start(&path);
+    expect(
+        &mut c,
+        "GET k\r\nTTL k\r\nLRANGE l 0 -1\r\nGET n\r\n",
+        "$1\r\nv\r\n:1000\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\n1\r\n",
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+fn aof_of(db: &mut Db, path: &Path) -> Aof {
+    Aof::open(path, Fsync::No, db).unwrap()
+}
+
+fn run(db: &mut Db, aof: &mut Aof, line: &str) {
+    let args: Vec<Vec<u8>> = line.split(' ').map(|a| a.as_bytes().to_vec()).collect();
+    let mut log = Log::recording();
+    let mut ctx = Context::new(db, 1000, &mut log);
+    let reply = command::execute(&mut ctx, &args);
+    assert!(!matches!(reply, Reply::Error(_)), "{line}: {reply:?}");
+
+    for command in log.commands() {
+        aof.append(command);
+    }
+}
+
+fn finish(aof: &mut Aof) {
+    let started = Instant::now();
+
+    while aof.is_rewriting() {
+        aof.finish_rewrite().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Every key, value and expiry, in a comparable order.
+fn dump(db: &Db) -> Vec<String> {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let mut out: Vec<String> = db
+        .dict
+        .iter()
+        .map(|(key, object)| {
+            let value = &object.value;
+
+            let mut items: Vec<String> = match value {
+                Value::Str(v) => vec![text(v)],
+                Value::Markdown(d) => vec![d.source().to_string()],
+                Value::Memory(m) => {
+                    let mut notes: Vec<String> =
+                        m.entries().map(|(id, e)| format!("{id} {e:?}")).collect();
+                    notes.push(format!("next {}", m.next_id()));
+                    notes
+                }
+                Value::Hash(h) => h.iter().map(|(f, v)| text(f) + "=" + &text(v)).collect(),
+                Value::List(l) => l.iter().map(|v| text(v)).collect(),
+                Value::Set(s) => s.iter().map(|v| text(v)).collect(),
+                Value::ZSet(z) => z.iter().map(|(m, s)| format!("{}={s}", text(m))).collect(),
+            };
+
+            if matches!(value, Value::Hash(_) | Value::Set(_)) {
+                items.sort();
+            }
+
+            let expiry = db.expires.peek(key);
+            format!("{} {} {items:?} {expiry:?}", text(key), value.type_name())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn rewrite_keeps_the_data_and_what_came_after() {
+    let path = temp("rewrite");
+    let mut db = Db::new();
+    let mut aof = aof_of(&mut db, &path);
+
+    for i in 0..200 {
+        for line in [
+            "INCR n".to_string(),
+            format!("RPUSH l {i}"),
+            format!("HSET h f{i} {i}"),
+            format!("SADD s {i}"),
+            format!("ZADD z {i}.5 m{i}"),
+            format!("SET k{} v", i % 3),
+        ] {
+            run(&mut db, &mut aof, &line);
+        }
+    }
+
+    run(&mut db, &mut aof, "MD.APPEND doc log first");
+    run(&mut db, &mut aof, "MD.APPEND doc log second");
+
+    for line in [
+        "MEM.ADD mem commit-style IMPORTANCE 9 TAG rule",
+        "MEM.ADD mem working-on-wal TTL 1d",
+        "MEM.ADD mem doomed",
+        "MEM.SEARCH mem commit",
+        "MEM.DEL mem 3",
+    ] {
+        run(&mut db, &mut aof, line);
+    }
+
+    for line in ["ZADD z inf top", "PEXPIREAT l 9000", "SET e v PXAT 8000"] {
+        run(&mut db, &mut aof, line);
+    }
+
+    run(&mut db, &mut aof, "SET gone v PXAT 500");
+    aof.commit().unwrap();
+    let before = aof.size();
+
+    // Not yet committed: it must not be applied twice.
+    run(&mut db, &mut aof, "INCR n");
+    aof.start_rewrite(&db, 1000).unwrap();
+    run(&mut db, &mut aof, "INCR n");
+    run(&mut db, &mut aof, "RPUSH l tail");
+    finish(&mut aof);
+    run(&mut db, &mut aof, "INCR n");
+    aof.commit().unwrap();
+    assert!(aof.size() < before, "{} !< {before}", aof.size());
+    assert_eq!(aof.size(), std::fs::metadata(&path).unwrap().len());
+    drop(aof);
+
+    db.remove(b"gone");
+    let loaded = load(&path).unwrap();
+    assert_eq!(dump(&loaded), dump(&db));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_failed_rewrite_keeps_the_old_file() {
+    let path = temp("failed");
+    let mut db = Db::new();
+    let mut aof = aof_of(&mut db, &path);
+    run(&mut db, &mut aof, "SET k v");
+    // A directory in the way of the temporary file.
+    let blocker = path.canonicalize().unwrap().with_extension("aof.rewrite");
+    std::fs::create_dir(&blocker).unwrap();
+    aof.start_rewrite(&db, 1000).unwrap();
+    finish(&mut aof);
+    run(&mut db, &mut aof, "SET j w");
+    aof.commit().unwrap();
+    drop(aof);
+    std::fs::remove_dir(blocker).unwrap();
+    assert_eq!(dump(&load(&path).unwrap()), dump(&db));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn server_rewrites_by_itself_and_survives_a_kill() {
+    let path = temp("auto");
+    let (server, mut c) = start_with(&path, &["--aof-rewrite-min-size", "2000"]);
+
+    for i in 1..=500 {
+        expect(&mut c, "INCR n\r\n", &format!(":{i}\r\n"));
+    }
+
+    let started = Instant::now();
+
+    while std::fs::metadata(&path).unwrap().len() > 4000 {
+        assert!(started.elapsed() < Duration::from_secs(10), "not rewritten");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(server);
+    let (_server, mut c) = start_with(&path, &[]);
+    expect(&mut c, "GET n\r\n", "$3\r\n500\r\n");
+    std::fs::remove_file(path).unwrap();
+}

@@ -1,0 +1,177 @@
+//! The replica's side of replication: a thread that reads the primary's stream
+//! and hands the commands to the event loop.
+
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::Duration;
+
+use mio::Waker;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+
+use crate::resp::{self, Args};
+
+/// Ends the initial copy in the stream.
+pub const SNAPSHOT_END: &[u8] = b"*1\r\n$12\r\nSNAPSHOT-END\r\n";
+
+/// The primary pings every second, so silence means the link is gone.
+const TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY: Duration = Duration::from_secs(1);
+/// Batches waiting to be applied before the thread stops reading.
+const QUEUE: usize = 64;
+
+/// How to log in to a primary.
+#[derive(Clone, Default)]
+pub struct Credentials {
+    /// The ACL user, if not the default one.
+    pub user: Option<String>,
+    /// The password, if the primary wants one.
+    pub password: Option<String>,
+    /// Set to reach the primary over TLS.
+    pub tls: Option<Arc<ClientConfig>>,
+}
+
+/// What the replication thread reports.
+pub enum Event {
+    /// A new copy of the data follows.
+    Connected,
+    /// Commands received from the primary.
+    Commands(Vec<Args>),
+    /// The connection ended, and why.
+    Disconnected(String),
+}
+
+/// A connection to a primary.
+pub struct Link {
+    /// The primary's host.
+    pub host: String,
+    /// The primary's port.
+    pub port: u16,
+    /// What arrives from the primary.
+    pub events: Receiver<Event>,
+}
+
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+fn connect(host: &str, port: u16, credentials: &Credentials) -> io::Result<Box<dyn Stream>> {
+    let addr = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::other("host has no address"))?;
+    let socket = TcpStream::connect_timeout(&addr, TIMEOUT)?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    Ok(match &credentials.tls {
+        Some(config) => {
+            let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
+            let tls = ClientConnection::new(config.clone(), name).map_err(io::Error::other)?;
+            Box::new(StreamOwned::new(tls, socket))
+        }
+        None => Box::new(socket),
+    })
+}
+
+/// Reads until the link fails, returning `Ok` once the event loop lets go.
+fn follow(
+    host: &str,
+    port: u16,
+    credentials: &Credentials,
+    send: &SyncSender<Event>,
+    waker: &Waker,
+) -> io::Result<()> {
+    let mut stream = connect(host, port, credentials)?;
+    let emit = |event| send.send(event).is_ok() && waker.wake().is_ok();
+    let mut hello = Vec::new();
+
+    if let Some(password) = &credentials.password {
+        let user = credentials.user.as_deref().unwrap_or("default");
+        let auth = ["AUTH", user, password].map(|s| s.as_bytes().to_vec());
+        resp::encode_command(&auth, &mut hello);
+    }
+
+    resp::encode_command(&[b"SYNC".to_vec()], &mut hello);
+    stream.write_all(&hello)?;
+    stream.flush()?;
+
+    let mut input = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    let mut replies = usize::from(credentials.password.is_some());
+    let mut connected = false;
+
+    loop {
+        let n = stream.read(&mut chunk)?;
+
+        if n == 0 {
+            return Err(io::Error::other("primary closed the connection"));
+        }
+
+        input.extend_from_slice(&chunk[..n]);
+
+        // Replies to AUTH come first, and errors in place of the stream.
+        while !connected && !input.is_empty() {
+            if input[0] == b'*' {
+                connected = true;
+
+                if !emit(Event::Connected) {
+                    return Ok(());
+                }
+
+                break;
+            }
+
+            let Some(end) = input.iter().position(|&b| b == b'\n') else {
+                break;
+            };
+
+            let line = String::from_utf8_lossy(&input[..end])
+                .trim_end()
+                .to_string();
+            if replies == 0 || !line.starts_with('+') {
+                return Err(io::Error::other(format!("primary replied {line}")));
+            }
+
+            replies -= 1;
+            input.drain(..=end);
+        }
+
+        if !connected {
+            continue;
+        }
+
+        let mut used = 0;
+        let mut commands = Vec::new();
+
+        while let Some((args, n)) =
+            resp::parse(&input[used..]).map_err(|e| io::Error::other(e.0))?
+        {
+            used += n;
+            commands.push(args);
+        }
+        input.drain(..used);
+
+        if !commands.is_empty() && !emit(Event::Commands(commands)) {
+            return Ok(());
+        }
+    }
+}
+
+impl Link {
+    /// Follows `host:port`, reconnecting until the `Link` is dropped.
+    pub fn start(host: String, port: u16, credentials: Credentials, waker: Arc<Waker>) -> Self {
+        let (send, events) = sync_channel(QUEUE);
+        let target = host.clone();
+        std::thread::spawn(move || {
+            while let Err(e) = follow(&target, port, &credentials, &send, &waker) {
+                if send.send(Event::Disconnected(e.to_string())).is_err() || waker.wake().is_err() {
+                    return;
+                }
+
+                std::thread::sleep(RETRY);
+            }
+        });
+        Self { host, port, events }
+    }
+}

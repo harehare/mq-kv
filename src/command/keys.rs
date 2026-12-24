@@ -1,0 +1,335 @@
+use super::table::KeyCmd;
+use super::{Context, Error, Result, TimeBase, TimeUnit, parse_int};
+use crate::db::Bytes;
+use crate::glob;
+use crate::resp::Reply;
+
+/// Runs one command of this group.
+pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Result {
+    match command {
+        KeyCmd::Del | KeyCmd::Unlink => del(ctx, args),
+        KeyCmd::Exists | KeyCmd::Touch => exists(ctx, args),
+        KeyCmd::Type => match args {
+            [_, key] => {
+                ctx.expire_if_due(key);
+                Ok(Reply::Simple(
+                    ctx.db.value(key).map_or("none", |v| v.type_name()),
+                ))
+            }
+            _ => Err(Error::Arity),
+        },
+        KeyCmd::Dbsize => Ok(Reply::Int(ctx.db.dict.len() as i64)),
+        KeyCmd::Flushdb | KeyCmd::Flushall => {
+            ctx.db.clear();
+            ctx.record(args);
+            Ok(Reply::ok())
+        }
+        KeyCmd::Keys => match args {
+            [_, pattern] => Ok(all_keys(ctx, pattern)),
+            _ => Err(Error::Arity),
+        },
+        KeyCmd::Scan => scan(ctx, args),
+        KeyCmd::Rename => rename(ctx, args, Target::Replace),
+        KeyCmd::Renamenx => rename(ctx, args, Target::MustBeFree),
+        KeyCmd::Expire => expire(ctx, args, TimeUnit::Seconds, TimeBase::Now),
+        KeyCmd::Pexpire => expire(ctx, args, TimeUnit::Millis, TimeBase::Now),
+        KeyCmd::Expireat => expire(ctx, args, TimeUnit::Seconds, TimeBase::Epoch),
+        KeyCmd::Pexpireat => expire(ctx, args, TimeUnit::Millis, TimeBase::Epoch),
+        KeyCmd::Ttl => ttl(ctx, args, TimeUnit::Seconds),
+        KeyCmd::Pttl => ttl(ctx, args, TimeUnit::Millis),
+        KeyCmd::Expiretime => expire_time(ctx, args, TimeUnit::Seconds),
+        KeyCmd::Pexpiretime => expire_time(ctx, args, TimeUnit::Millis),
+        KeyCmd::Randomkey => Ok(random_key(ctx)),
+        KeyCmd::Persist => match args {
+            [_, key] => {
+                ctx.expire_if_due(key);
+                let had = ctx.db.expires.remove(key.as_slice()).is_some();
+
+                if had {
+                    ctx.record(args);
+                }
+
+                Ok(Reply::Int(had.into()))
+            }
+            _ => Err(Error::Arity),
+        },
+    }
+}
+
+fn expire_time(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
+    let unit = unit.millis();
+
+    let [_, key] = args else {
+        return Err(Error::Arity);
+    };
+
+    ctx.expire_if_due(key);
+
+    if ctx.db.value(key).is_none() {
+        return Ok(Reply::Int(-2));
+    }
+
+    let at = ctx.db.expires.peek(key.as_slice());
+    Ok(Reply::Int(at.map_or(-1, |&at| {
+        (at.saturating_add(unit / 2) / unit) as i64
+    })))
+}
+
+fn random_key(ctx: &mut Context) -> Reply {
+    loop {
+        let draw = ctx.db.rng.draw();
+
+        let Some(key) = ctx.db.dict.random(draw).cloned() else {
+            return Reply::Null;
+        };
+
+        // Each expired key found is removed, so this ends.
+        ctx.expire_if_due(&key);
+
+        if ctx.db.value(&key).is_some() {
+            return Reply::Bulk(key);
+        }
+    }
+}
+
+fn del(ctx: &mut Context, args: &[Bytes]) -> Result {
+    if args.len() < 2 {
+        return Err(Error::Arity);
+    }
+
+    let mut removed = 0;
+
+    for key in &args[1..] {
+        ctx.expire_if_due(key);
+        removed += i64::from(ctx.db.remove(key).is_some());
+    }
+
+    if removed > 0 {
+        ctx.record(args);
+    }
+
+    Ok(Reply::Int(removed))
+}
+
+fn exists(ctx: &mut Context, args: &[Bytes]) -> Result {
+    if args.len() < 2 {
+        return Err(Error::Arity);
+    }
+
+    let found = args[1..].iter().filter(|k| ctx.value(k).is_some()).count();
+    Ok(Reply::Int(found as i64))
+}
+
+fn all_keys(ctx: &Context, pattern: &[u8]) -> Reply {
+    let mut keys = Vec::new();
+    let mut cursor = 0;
+
+    loop {
+        cursor = ctx.db.dict.scan(cursor, |k, _| {
+            if glob::matches(pattern, k) && !ctx.db.is_expired(k, ctx.now) {
+                keys.push(k.clone());
+            }
+        });
+
+        if cursor == 0 {
+            break;
+        }
+    }
+
+    // A scan during a resize may repeat keys.
+    keys.sort_unstable();
+    keys.dedup();
+    Reply::Array(keys.into_iter().map(Reply::Bulk).collect())
+}
+
+/// `SCAN cursor [MATCH pattern] [COUNT count]`
+fn scan(ctx: &Context, args: &[Bytes]) -> Result {
+    let Some(cursor) = args.get(1) else {
+        return Err(Error::Arity);
+    };
+
+    let mut cursor: u64 = std::str::from_utf8(cursor)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Other("ERR invalid cursor"))?;
+    let mut pattern = None;
+    let mut count = 10;
+
+    for option in args[2..].chunks(2) {
+        let [name, value] = option else {
+            return Err(Error::Syntax);
+        };
+
+        if name.eq_ignore_ascii_case(b"MATCH") {
+            pattern = Some(value.as_slice());
+        } else if name.eq_ignore_ascii_case(b"COUNT") {
+            count = match parse_int(value)? {
+                n if n > 0 => n as usize,
+                _ => return Err(Error::Syntax),
+            };
+        } else {
+            return Err(Error::Syntax);
+        }
+    }
+
+    let mut keys = Vec::new();
+    let mut seen = 0;
+
+    // Bounds the work on a sparse table.
+    for _ in 0..count.saturating_mul(10) {
+        cursor = ctx.db.dict.scan(cursor, |k, _| {
+            seen += 1;
+
+            if pattern.is_none_or(|p| glob::matches(p, k)) && !ctx.db.is_expired(k, ctx.now) {
+                keys.push(Reply::Bulk(k.clone()));
+            }
+        });
+
+        if cursor == 0 || seen >= count {
+            break;
+        }
+    }
+
+    Ok(Reply::Array(vec![
+        Reply::Bulk(cursor.to_string().into_bytes()),
+        Reply::Array(keys),
+    ]))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Replace,
+    MustBeFree,
+}
+
+fn rename(ctx: &mut Context, args: &[Bytes], target: Target) -> Result {
+    let [_, from, to] = args else {
+        return Err(Error::Arity);
+    };
+
+    ctx.expire_if_due(from);
+    ctx.expire_if_due(to);
+
+    if ctx.db.value(from).is_none() {
+        return Err(Error::Other("ERR no such key"));
+    }
+
+    let done = match target {
+        Target::Replace => Reply::ok(),
+        Target::MustBeFree if ctx.db.value(to).is_some() => return Ok(Reply::Int(0)),
+        Target::MustBeFree => Reply::Int(1),
+    };
+
+    if from != to {
+        let at = ctx.db.expires.peek(from.as_slice()).copied();
+
+        if let Some(value) = ctx.db.remove(from) {
+            ctx.db.set(to.clone(), value, ctx.now);
+
+            if let Some(at) = at {
+                ctx.db.expires.insert(to.clone(), at);
+            }
+        }
+
+        ctx.record(args);
+    }
+
+    Ok(done)
+}
+
+#[derive(Default)]
+struct ExpireIf {
+    missing: bool,
+    present: bool,
+    later: bool,
+    earlier: bool,
+}
+
+impl ExpireIf {
+    fn parse(options: &[Bytes]) -> std::result::Result<Self, Error> {
+        let mut wanted = Self::default();
+
+        for option in options {
+            match option.to_ascii_uppercase().as_slice() {
+                b"NX" => wanted.missing = true,
+                b"XX" => wanted.present = true,
+                b"GT" => wanted.later = true,
+                b"LT" => wanted.earlier = true,
+                _ => return Err(Error::Other("ERR Unsupported option")),
+            }
+        }
+
+        let with_missing = wanted.present || wanted.later || wanted.earlier;
+
+        if (wanted.missing && with_missing) || (wanted.later && wanted.earlier) {
+            return Err(Error::Other(
+                "ERR NX and XX, GT or LT options at the same time are not compatible",
+            ));
+        }
+
+        Ok(wanted)
+    }
+
+    /// No expiry counts as later than any time.
+    fn allows(&self, old: Option<u64>, new: u64) -> bool {
+        !(self.missing && old.is_some()
+            || self.present && old.is_none()
+            || self.later && old.is_none_or(|old| new <= old)
+            || self.earlier && old.is_some_and(|old| new >= old))
+    }
+}
+
+/// `EXPIRE key time [NX|XX|GT|LT]`. The AOF always gets an absolute time.
+fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> Result {
+    let [_, key, time, options @ ..] = args else {
+        return Err(Error::Arity);
+    };
+
+    let at = parse_int(time)?
+        .checked_mul(unit.millis() as i64)
+        .and_then(|t| t.checked_add(base.millis(ctx.now) as i64))
+        .ok_or(Error::NotInteger)?;
+    let condition = ExpireIf::parse(options)?;
+
+    if ctx.value(key).is_none() {
+        return Ok(Reply::Int(0));
+    }
+
+    let at = at.max(0) as u64;
+    let old = ctx.db.expires.peek(key.as_slice()).copied();
+
+    if !condition.allows(old, at) {
+        return Ok(Reply::Int(0));
+    }
+
+    if at <= ctx.now {
+        ctx.db.remove(key);
+        ctx.log.del(key);
+    } else {
+        ctx.db.expires.insert(key.clone(), at);
+        ctx.log.expire_at(key, at);
+    }
+
+    Ok(Reply::Int(1))
+}
+
+/// -2 for a missing key, -1 for no expiry.
+fn ttl(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
+    let unit = unit.millis();
+
+    let [_, key] = args else {
+        return Err(Error::Arity);
+    };
+
+    ctx.expire_if_due(key);
+
+    if ctx.db.value(key).is_none() {
+        return Ok(Reply::Int(-2));
+    }
+
+    Ok(Reply::Int(
+        ctx.db.expires.peek(key.as_slice()).map_or(-1, |&at| {
+            (at.saturating_sub(ctx.now).saturating_add(unit / 2) / unit) as i64
+        }),
+    ))
+}

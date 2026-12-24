@@ -1,0 +1,400 @@
+//! Sockets and their buffers.
+
+use std::collections::HashMap;
+use std::io::{self, ErrorKind, Read, Write};
+use std::time::{Duration, Instant};
+
+use mio::net::TcpListener;
+use mio::{Events, Interest, Poll, Token, Waker};
+
+use super::{ClientId, Close, Session, Store};
+use crate::replication::SNAPSHOT_END;
+use crate::resp::{self, Reply};
+use crate::transport::Transport;
+
+const LISTENER: Token = Token(0);
+const WAKER: Token = Token(1);
+const CRON_PERIOD: Duration = Duration::from_millis(100);
+/// A client this far behind on reading replies is dropped.
+const MAX_PENDING_OUTPUT: usize = 256 * 1024 * 1024;
+/// The same, for messages a subscriber did not ask for one by one.
+const MAX_PENDING_MESSAGES: usize = 32 * 1024 * 1024;
+const LARGE_REPLY: usize = 64 * 1024;
+const MAX_QUERY_BUFFER: usize = 2 * resp::MAX_BULK;
+/// Input a client may buffer before authenticating.
+const MAX_UNAUTHENTICATED_BUFFER: usize = 64 * 1024;
+
+struct Connection {
+    id: ClientId,
+    /// Buffer bytes last reported to the store.
+    counted: usize,
+    stream: Transport,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    /// Bytes of `output` already written.
+    sent: usize,
+    /// Unsent output past which the client is dropped.
+    limit: usize,
+    closing: bool,
+}
+
+impl Connection {
+    fn new(id: ClientId, stream: Transport) -> Self {
+        Self {
+            id,
+            counted: 0,
+            stream,
+            input: Vec::new(),
+            output: Vec::new(),
+            sent: 0,
+            limit: MAX_PENDING_OUTPUT,
+            closing: false,
+        }
+    }
+
+    fn unsent(&self) -> usize {
+        self.output.len() - self.sent
+    }
+
+    /// Returns `false` once the connection should be dropped. An error is fatal
+    /// to the server: the changes could not be logged.
+    fn drive(&mut self, store: &mut Store) -> io::Result<bool> {
+        let mut chunk = [0; 16 * 1024];
+
+        while !self.closing {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => self.closing = true,
+                Ok(n) => {
+                    self.input.extend_from_slice(&chunk[..n]);
+                    self.account(store);
+                    self.process(store)?;
+                    // Logged before the client can see the reply.
+                    store.commit()?;
+
+                    if self.flush().is_err() || self.unsent() > self.limit {
+                        return Ok(false);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Ok(false),
+            }
+        }
+
+        if self.flush().is_err() {
+            return Ok(false);
+        }
+
+        let done = self.unsent() == 0 && !self.stream.has_pending();
+        Ok(!(self.closing && done))
+    }
+
+    fn account(&mut self, store: &mut Store) {
+        let now = self.input.capacity() + self.output.capacity();
+        store.client_bytes = store.client_bytes + now - self.counted;
+        self.counted = now;
+    }
+
+    /// Runs the whole commands in the input.
+    fn process(&mut self, store: &mut Store) -> io::Result<()> {
+        let mut used = 0;
+        store.clock.restart();
+
+        while !self.closing && !store.is_blocked(self.id) {
+            match resp::parse(&self.input[used..]) {
+                Ok(Some((args, n))) => {
+                    used += n;
+
+                    // A replica only listens.
+                    if args.is_empty() || store.replicas.contains_key(&self.id) {
+                        continue;
+                    }
+
+                    // Messages sent before this command come before its reply.
+                    store.pubsub.take_into(self.id, &mut self.output);
+
+                    if let Some(reply) = store.execute(self.id, args)? {
+                        let before = self.output.len();
+                        reply.encode(&mut self.output);
+
+                        // Encoding this much is not the next command's time.
+                        if self.output.len() - before > LARGE_REPLY {
+                            store.clock.restart();
+                        }
+                    }
+
+                    let session = store.sessions.get(&self.id);
+                    self.closing |= session.and_then(|s| s.close) == Some(Close::AfterReply);
+
+                    if self.unsent() > self.limit {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(resp::ProtocolError(message)) => {
+                    Reply::Error(format!("ERR Protocol error: {message}")).encode(&mut self.output);
+                    self.closing = true;
+                }
+            }
+        }
+
+        self.input.drain(..used);
+        let authenticated = store
+            .sessions
+            .get(&self.id)
+            .is_some_and(|s| s.user.is_some());
+        let limit = if authenticated {
+            MAX_QUERY_BUFFER
+        } else {
+            MAX_UNAUTHENTICATED_BUFFER
+        };
+
+        if self.input.len() > limit {
+            self.closing = true;
+        }
+
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        while self.sent < self.output.len() {
+            match self.stream.write(&self.output[self.sent..]) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => self.sent += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Moving the rest down only once it is the smaller part.
+        if self.sent >= self.unsent() {
+            self.output.drain(..self.sent);
+            self.sent = 0;
+        }
+
+        // Gives back what a large reply needed.
+        if self.output.is_empty() && self.output.capacity() > 1024 * 1024 {
+            self.output.shrink_to(16 * 1024);
+        }
+
+        self.stream.pump()
+    }
+}
+
+struct Server {
+    poll: Poll,
+    store: Store,
+    connections: HashMap<Token, Connection>,
+    next_token: usize,
+}
+
+impl Server {
+    fn accept(&mut self, listener: &TcpListener) -> io::Result<()> {
+        loop {
+            let (mut socket, addr) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => {
+                    // Such as running out of file descriptors.
+                    eprintln!("mq-kv: accept: {e}");
+                    return Ok(());
+                }
+            };
+
+            let store = &mut self.store;
+            store.stats.connections += 1;
+
+            if self.connections.len() >= store.config.max_clients {
+                store.stats.rejected += 1;
+
+                if store.config.tls.is_none() {
+                    let _ = socket.write(b"-ERR max number of clients reached\r\n");
+                }
+
+                continue;
+            }
+
+            self.next_token += 1;
+            let token = Token(self.next_token);
+            let id = ClientId::from(token);
+            let mut stream = Transport::new(socket, store.config.tls.as_ref())?;
+            stream.register(self.poll.registry(), token)?;
+            self.connections.insert(token, Connection::new(id, stream));
+            let user = store.acl.anonymous().map(String::from);
+            store
+                .sessions
+                .insert(id, Session::new(addr.to_string(), user));
+        }
+    }
+
+    fn close(&mut self, id: ClientId) {
+        // Dropping the stream also deregisters it.
+        if let Some(connection) = self.connections.remove(&id.token()) {
+            self.store.client_bytes -= connection.counted;
+        }
+
+        self.store.disconnect(id);
+    }
+
+    fn ready(&mut self, token: Token) -> io::Result<()> {
+        let Some(connection) = self.connections.get_mut(&token) else {
+            return Ok(());
+        };
+
+        if connection.drive(&mut self.store)? {
+            connection.account(&mut self.store);
+        } else {
+            let id = connection.id;
+            self.close(id);
+        }
+
+        Ok(())
+    }
+
+    /// Adds `data` to a connection's output, dropping it if too far behind.
+    fn push(&mut self, id: ClientId, data: &mut Vec<u8>, limit: Option<usize>) {
+        let Some(connection) = self.connections.get_mut(&id.token()) else {
+            return;
+        };
+
+        if let Some(limit) = limit {
+            connection.limit = limit;
+        }
+
+        connection.output.append(data);
+        let failed = connection.flush().is_err() || connection.unsent() > connection.limit;
+        connection.account(&mut self.store);
+
+        if failed {
+            eprintln!("mq-kv: dropping a client that fell behind");
+            self.close(id);
+        }
+    }
+
+    /// Replies to clients that stopped waiting, and runs what they sent meanwhile.
+    fn resume(&mut self) -> io::Result<()> {
+        loop {
+            let unblocked = self.store.take_unblocked();
+
+            if unblocked.is_empty() {
+                return Ok(());
+            }
+
+            for (id, reply) in unblocked {
+                let Some(connection) = self.connections.get_mut(&id.token()) else {
+                    continue;
+                };
+
+                reply.encode(&mut connection.output);
+                connection.process(&mut self.store)?;
+                self.store.commit()?;
+                let failed = connection.flush().is_err()
+                    || connection.unsent() > connection.limit
+                    || (connection.closing && connection.unsent() == 0);
+                connection.account(&mut self.store);
+
+                if failed {
+                    self.close(id);
+                }
+            }
+        }
+    }
+
+    /// Hands out what accumulated for replicas and subscribers.
+    fn deliver(&mut self) {
+        let streams: Vec<(ClientId, Vec<u8>, Option<usize>)> = self
+            .store
+            .replicas
+            .iter_mut()
+            .filter(|(_, r)| !r.stream.is_empty())
+            .map(|(&id, r)| {
+                // The initial copy may be larger than the usual limit.
+                let limit = r.copy.take().map(|copy| {
+                    debug_assert!(r.stream.len() >= SNAPSHOT_END.len());
+                    copy + MAX_PENDING_OUTPUT
+                });
+                (id, std::mem::take(&mut r.stream), limit)
+            })
+            .collect();
+        for (id, mut stream, limit) in streams {
+            self.push(id, &mut stream, limit);
+        }
+
+        for (id, mut messages) in self.store.pubsub.take_all() {
+            self.push(id, &mut messages, Some(MAX_PENDING_MESSAGES));
+        }
+    }
+
+    fn close_requested(&mut self) {
+        let closing: Vec<ClientId> = self
+            .store
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.close == Some(Close::Now))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in closing {
+            if let Some(connection) = self.connections.get_mut(&id.token()) {
+                // A client that killed itself still gets the reply.
+                let _ = connection.flush();
+            }
+
+            self.close(id);
+        }
+    }
+}
+
+/// Serves clients on `listener` until a fatal error.
+pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
+    let poll = Poll::new()?;
+    let mut events = Events::with_capacity(1024);
+    poll.registry()
+        .register(&mut listener, LISTENER, Interest::READABLE)?;
+    store.set_waker(Waker::new(poll.registry(), WAKER)?);
+    let mut server = Server {
+        poll,
+        store,
+        connections: HashMap::new(),
+        next_token: WAKER.0,
+    };
+    let mut last_cron = Instant::now();
+
+    loop {
+        let wait = server.store.next_deadline().map_or(CRON_PERIOD, |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(CRON_PERIOD)
+        });
+
+        if let Err(e) = server.poll.poll(&mut events, Some(wait)) {
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+
+            return Err(e);
+        }
+
+        for event in &events {
+            match event.token() {
+                LISTENER => server.accept(&listener)?,
+                WAKER => {
+                    server.store.apply_upstream();
+                    server.store.commit()?;
+                }
+                token => server.ready(token)?,
+            }
+        }
+
+        if last_cron.elapsed() >= CRON_PERIOD {
+            server.store.cron()?;
+            last_cron = Instant::now();
+        }
+
+        server.store.expire_blocked(Instant::now());
+        // A pop made for a waiter is logged before it can see the reply.
+        server.store.commit()?;
+        server.resume()?;
+        server.deliver();
+        server.close_requested();
+    }
+}

@@ -1,0 +1,267 @@
+mod common;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use common::{Client, serve, start, temp};
+
+use mq_kv::acl::Acl;
+use mq_kv::aof::{Aof, Fsync};
+use mq_kv::command::table;
+use mq_kv::db::Db;
+use mq_kv::server::{Config, Store};
+
+#[test]
+fn every_command_in_the_table_exists() {
+    let admin = [
+        "ACL",
+        "CONFIG",
+        "INFO",
+        "SLOWLOG",
+        "SAVE",
+        "BGSAVE",
+        "LASTSAVE",
+        "BGREWRITEAOF",
+        "REPLICAOF",
+        "SYNC",
+        "CLIENT",
+        "AUTH",
+        "QUIT",
+    ];
+    let mut c = Client::new(start(Config::default));
+
+    for spec in table::COMMANDS {
+        if !admin.contains(&spec.name) {
+            let reply = c.run(spec.name);
+            assert!(!reply.contains("unknown command"), "{}: {reply}", spec.name);
+        }
+    }
+
+    assert!(c.run("NOPE").contains("unknown command"));
+}
+
+#[test]
+fn connection_limit_and_idle_timeout() {
+    let addr = start(|| Config {
+        max_clients: 1,
+        idle_timeout: 1,
+        ..Config::default()
+    });
+    let mut first = Client::new(addr);
+    assert_eq!(first.run("PING"), "+PONG");
+    assert_eq!(
+        Client::new(addr).read(),
+        "-ERR max number of clients reached"
+    );
+    assert!(first.closed());
+    assert_eq!(Client::new(addr).run("PING"), "+PONG");
+}
+
+#[test]
+fn settings_stats_and_clients() {
+    let addr = start(Config::default);
+    let mut c = Client::new(addr);
+    assert_eq!(c.run("CONFIG GET maxclients"), "[maxclients 10000]");
+    assert_eq!(c.run("CONFIG SET maxclients 5 timeout 9"), "+OK");
+    // Nothing is applied if any part is wrong.
+    assert!(
+        c.run("CONFIG SET timeout 3 maxclients 0")
+            .starts_with("-ERR")
+    );
+    assert_eq!(c.run("CONFIG GET timeout"), "[timeout 9]");
+    assert!(c.run("CONFIG SET dir /tmp").starts_with("-ERR"));
+
+    assert_eq!(c.run("CONFIG SET slowlog-log-slower-than 0"), "+OK");
+    assert_eq!(c.run("SLOWLOG RESET"), "+OK");
+    c.run("CONFIG SET requirepass hunter2");
+    let slow = c.run("SLOWLOG GET -1");
+    assert!(
+        slow.contains("(redacted)") && !slow.contains("hunter2"),
+        "{slow}"
+    );
+
+    c.run("SET k v PX 1");
+    c.until("EXISTS k", |r| r == ":0");
+    let info = c.run("INFO");
+
+    for line in ["connected_clients:1", "expired_keys:1", "role:master"] {
+        assert!(info.contains(line), "{info}");
+    }
+
+    assert!(c.run("INFO commandstats").contains("cmdstat_set:calls=1,"));
+    // Without the slow log, commands are counted but not timed.
+    c.run("CONFIG SET slowlog-log-slower-than -1");
+    c.run("SET k v");
+    let stats = c.run("INFO commandstats");
+    assert!(stats.contains("cmdstat_set:calls=2,"), "{stats}");
+
+    assert_eq!(c.run("CLIENT SETINFO lib-name x"), "+OK");
+    assert_eq!(c.run("CLIENT SETNAME me"), "+OK");
+    assert_eq!(c.run("CLIENT GETNAME"), "me");
+    let mut other = Client::new(addr);
+    other.run("AUTH hunter2");
+    let id = other.run("CLIENT ID");
+    assert!(c.run("CLIENT LIST").contains("name=me"));
+    assert_eq!(c.run(&format!("CLIENT KILL ID {}", &id[1..])), ":1");
+    assert!(other.closed());
+}
+
+#[test]
+fn users_are_limited_to_their_commands_and_keys() {
+    let addr = start(|| Config {
+        password: Some("root".into()),
+        ..Config::default()
+    });
+    let mut admin = Client::new(addr);
+    admin.run("AUTH root");
+    assert_eq!(
+        admin.run("ACL SETUSER bot on >pw ~bot:* +@read +set -keys"),
+        "+OK"
+    );
+    assert!(admin.run("ACL SETUSER bot +nope").starts_with("-ERR"));
+
+    let mut bot = Client::new(addr);
+    assert_eq!(bot.run("AUTH bot pw"), "+OK");
+    assert_eq!(bot.run("ACL WHOAMI"), "bot");
+    assert_eq!(bot.run("SET bot:a 1"), "+OK");
+    assert_eq!(bot.run("MGET bot:a bot:b"), "[1 $-1]");
+
+    for denied in [
+        "SET other 1",
+        "MGET bot:a other",
+        "RENAME bot:a other",
+        "DEL bot:a",
+        "KEYS *",
+        "FLUSHALL",
+        "CONFIG GET maxmemory",
+        "ACL LIST",
+        "CLIENT LIST",
+        "SYNC",
+    ] {
+        assert!(bot.run(denied).starts_with("-NOPERM"), "{denied}");
+    }
+    // Changes apply to connections already open.
+    admin.run("ACL SETUSER bot off");
+    assert!(bot.run("GET bot:a").starts_with("-NOAUTH"));
+    assert_eq!(admin.run("ACL DELUSER bot"), ":1");
+    assert!(bot.closed());
+}
+
+#[test]
+fn the_acl_file_round_trips() {
+    let mut acl = Acl::default();
+    let rules = ["on", ">pw", "~a:*", "~b:*", "+@all", "-@dangerous", "+keys"];
+    acl.set_user("u", &rules.map(String::from)).unwrap();
+    let text = acl.to_file();
+    assert!(!text.contains("pw"), "{text}");
+    let loaded = Acl::from_file(&text).unwrap();
+    assert_eq!(loaded.user("u"), acl.user("u"));
+    assert_eq!(loaded.user("default"), acl.user("default"));
+    assert!(loaded.authenticate("u", b"pw") && !loaded.authenticate("u", b"other"));
+}
+
+#[test]
+fn backups_restore_and_are_pruned() {
+    let dir = temp("backup");
+    let target = dir.clone();
+    let addr = serve(move || {
+        let mut store = Store::default();
+        store.backups.dir = Some(target);
+        store.backups.keep = 2;
+        store
+    });
+    std::fs::write(dir.join("keep.txt"), "not a backup").unwrap();
+    let mut c = Client::new(addr);
+
+    for value in ["1", "2", "3"] {
+        c.run(&format!("SET k {value}"));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(c.run("SAVE"), "+OK");
+    }
+
+    assert_ne!(c.run("LASTSAVE"), ":0");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 3, "{files:?}");
+
+    let mut db = Db::new();
+    Aof::open(&files[0], Fsync::No, &mut db).unwrap();
+    assert!(matches!(db.value(b"k"), Some(mq_kv::db::Value::Str(v)) if v == b"2"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_replica_copies_follows_and_takes_over() {
+    let dir = temp("replica");
+    let primary = start(|| Config {
+        password: Some("pw".into()),
+        ..Config::default()
+    });
+    let mut p = Client::new(primary);
+    p.run("AUTH pw");
+    p.run("SET before 1");
+    p.run("MEM.ADD mem note");
+
+    let path = dir.join("replica.aof");
+    let aof = path.clone();
+    let replica = serve(move || {
+        let mut config = Config::default();
+        config.primary.password = Some("pw".into());
+        let mut store = Store::new(config);
+        store.aof = Some(Aof::open(&aof, Fsync::Always, &mut store.db).unwrap());
+        store.follow("127.0.0.1".into(), primary.port());
+        store
+    });
+    let mut r = Client::new(replica);
+    r.until("GET before", |v| v == "1");
+    p.run("SET after 2");
+    p.run("RPUSH list a b");
+    r.until("LRANGE list 0 -1", |v| v == "[a b]");
+    assert_eq!(r.run("MEM.LEN mem"), ":1");
+    assert!(r.run("SET x 1").starts_with("-READONLY"));
+    assert!(r.run("INFO replication").contains("master_link_status:up"));
+    assert!(p.run("INFO replication").contains("connected_slaves:1"));
+    p.run("SET short 1 PX 50");
+    r.until("EXISTS short", |v| v == ":0");
+    p.run("DEL before");
+    r.until("EXISTS before", |v| v == ":0");
+
+    assert_eq!(r.run("REPLICAOF NO ONE"), "+OK");
+    assert_eq!(r.run("SET x 1"), "+OK");
+    p.until("INFO replication", |v| v.contains("connected_slaves:0"));
+
+    // The replica's own log holds what it copied.
+    let mut db = Db::new();
+    let copy = dir.join("copy.aof");
+    std::fs::copy(&path, &copy).unwrap();
+    Aof::open(&copy, Fsync::No, &mut db).unwrap();
+
+    for key in ["after", "list", "mem", "x"] {
+        assert!(db.value(key.as_bytes()).is_some(), "{key}");
+    }
+
+    assert!(db.value(b"before").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_replica_reconnects_and_resyncs() {
+    let primary = start(Config::default);
+    let mut p = Client::new(primary);
+    p.run("SET k 1");
+    let replica = start(Config::default);
+    let mut r = Client::new(replica);
+    r.run("SET stale 1");
+    r.run(&format!("REPLICAOF 127.0.0.1 {}", primary.port()));
+    r.until("GET k", |v| v == "1");
+    assert_eq!(r.run("EXISTS stale"), ":0");
+    let list = p.run("CLIENT LIST");
+    let line = list.lines().find(|l| l.contains("flags=S")).unwrap();
+    let id = line.split_whitespace().next().unwrap().replace("id=", "");
+    assert_eq!(p.run(&format!("CLIENT KILL ID {id}")), ":1");
+    p.run("SET k 2");
+    r.until("GET k", |v| v == "2");
+}

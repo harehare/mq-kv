@@ -1,0 +1,194 @@
+//! Clients waiting for a list or sorted set to get something. A blocking command
+//! first runs like any other; if it finds nothing, its client waits, and it is
+//! run again when one of its keys is written.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+use super::session::Blocked;
+use super::{ClientId, Store};
+use crate::command::table::{self, Command, ListCmd, Spec};
+use crate::command::{self};
+use crate::db::{Bytes, Value};
+use crate::resp::{Args, Reply};
+
+/// Who waits for which key, and what they are owed.
+#[derive(Default)]
+pub(super) struct Blocking {
+    /// Longest waiting first.
+    waiting: HashMap<Bytes, VecDeque<ClientId>>,
+    /// Keys written since waiters were last served.
+    ready: VecDeque<Bytes>,
+    /// Replies not yet handed to their connections.
+    replies: Vec<(ClientId, Reply)>,
+}
+
+impl Blocking {
+    /// Whether no client is waiting.
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// Notes the keys a logged command wrote.
+    pub fn notice(&mut self, command: &[Bytes]) {
+        if self.waiting.is_empty() {
+            return;
+        }
+
+        let Some(spec) = command.first().and_then(|name| table::lookup(name)) else {
+            return;
+        };
+
+        for key in spec.keys(command) {
+            if self.waiting.contains_key(key) {
+                self.ready.push_back(key.to_vec());
+            }
+        }
+    }
+}
+
+/// The keys that can wake a blocked command: for a move, only its source.
+fn sources(spec: &Spec, args: &[Bytes]) -> Vec<Bytes> {
+    let moves = matches!(
+        spec.command,
+        Command::List(ListCmd::Blmove | ListCmd::Brpoplpush)
+    );
+
+    let count = if moves { 1 } else { usize::MAX };
+    let mut keys: Vec<Bytes> = spec.keys(args).take(count).map(<[u8]>::to_vec).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+impl Store {
+    /// Whether the client is waiting, and so runs nothing else.
+    pub(super) fn is_blocked(&self, id: ClientId) -> bool {
+        self.sessions.get(&id).is_some_and(|s| s.blocked.is_some())
+    }
+
+    /// Makes a client wait. `empty` is what it gets if it times out.
+    pub(super) fn block(&mut self, id: ClientId, spec: Spec, args: Args, empty: Reply) {
+        // Already checked when the command ran.
+        let Ok(timeout) = command::block_timeout(&args) else {
+            return;
+        };
+
+        let keys = sources(&spec, &args);
+
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+
+        for key in &keys {
+            let queue = self.blocking.waiting.entry(key.clone()).or_default();
+            queue.push_back(id);
+        }
+
+        session.blocked = Some(Blocked {
+            spec,
+            args,
+            keys,
+            empty,
+            deadline: timeout.map(|t| Instant::now() + t),
+        });
+    }
+
+    /// Stops a client waiting.
+    pub(super) fn unblock(&mut self, id: ClientId) -> Option<Blocked> {
+        let blocked = self.sessions.get_mut(&id)?.blocked.take()?;
+
+        for key in &blocked.keys {
+            if let Some(queue) = self.blocking.waiting.get_mut(key) {
+                queue.retain(|&waiter| waiter != id);
+
+                if queue.is_empty() {
+                    self.blocking.waiting.remove(key);
+                }
+            }
+        }
+
+        Some(blocked)
+    }
+
+    /// Runs the commands of those waiting for keys that were written.
+    pub(super) fn serve_blocked(&mut self) {
+        // Serving a move writes another key, which is then ready in turn.
+        while let Some(key) = self.blocking.ready.pop_front() {
+            let Some(queue) = self.blocking.waiting.get(&key) else {
+                continue;
+            };
+
+            for id in queue.clone() {
+                self.try_serve(id, &key);
+            }
+        }
+    }
+
+    fn try_serve(&mut self, id: ClientId, key: &[u8]) {
+        let Some(blocked) = self.sessions.get(&id).and_then(|s| s.blocked.as_ref()) else {
+            return;
+        };
+
+        // A key of another type is not an error for a waiter: it goes on waiting.
+        let wanted = match blocked.spec.command {
+            Command::List(_) => matches!(self.db.value(key), Some(Value::List(_))),
+            _ => matches!(self.db.value(key), Some(Value::ZSet(_))),
+        };
+
+        if !wanted {
+            return;
+        }
+
+        let (spec, args) = (blocked.spec, blocked.args.clone());
+
+        let reply = match self.check_access(id, &spec, &args) {
+            Ok(()) => self.run_on_data(spec.command, &args),
+            Err(refused) => refused,
+        };
+
+        if !matches!(reply, Reply::Null | Reply::NullArray) && self.unblock(id).is_some() {
+            self.blocking.replies.push((id, reply));
+        }
+    }
+
+    /// The earliest time a waiting client gives up.
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        if self.blocking.is_idle() {
+            return None;
+        }
+
+        self.sessions
+            .values()
+            .filter_map(|s| s.blocked.as_ref()?.deadline)
+            .min()
+    }
+
+    /// Gives up for those whose time has passed.
+    pub(super) fn expire_blocked(&mut self, now: Instant) {
+        if self.blocking.is_idle() {
+            return;
+        }
+
+        let due: Vec<ClientId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                let deadline = s.blocked.as_ref().and_then(|b| b.deadline);
+                deadline.is_some_and(|at| at <= now)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+
+        for id in due {
+            if let Some(blocked) = self.unblock(id) {
+                self.blocking.replies.push((id, blocked.empty));
+            }
+        }
+    }
+
+    /// The replies owed to clients that stopped waiting.
+    pub(super) fn take_unblocked(&mut self) -> Vec<(ClientId, Reply)> {
+        std::mem::take(&mut self.blocking.replies)
+    }
+}
