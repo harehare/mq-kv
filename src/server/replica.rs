@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use mio::Waker;
 
+use super::wait::first_offset;
 use super::{ClientId, Close, Replica, Store};
 use crate::aof::snapshot;
 use crate::command::table::{self, Command, ConnectionCmd, PubSubCmd, TransactionCmd};
@@ -90,7 +91,13 @@ impl Store {
         };
 
         if host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE") {
-            // Keeps the data and starts taking writes.
+            // Keeps the data and starts taking writes, numbered on from what it
+            // had, whatever the clocks say.
+            if let Some(upstream) = &self.upstream {
+                let had = upstream.base + upstream.offset;
+                self.offset = had.max(first_offset());
+            }
+
             self.primary = None;
             self.upstream = None;
             return Reply::ok();

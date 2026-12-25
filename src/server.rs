@@ -149,7 +149,7 @@ pub struct Store {
     blocking: Blocking,
     watchers: HashMap<Vec<u8>, Vec<ClientId>>,
     replicas: HashMap<ClientId, Replica>,
-    /// Bytes sent to replicas.
+    /// Numbers the bytes sent to replicas.
     offset: u64,
     /// Someone started waiting for replicas, which should report.
     ask_acks: bool,
@@ -197,7 +197,7 @@ impl Store {
             blocking: Blocking::default(),
             watchers: HashMap::new(),
             replicas: HashMap::new(),
-            offset: 0,
+            offset: wait::first_offset(),
             ask_acks: false,
             unsynced: Default::default(),
             hold: None,

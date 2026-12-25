@@ -50,7 +50,11 @@ keep running meanwhile and replies keep their order. These are `mq-kv`'s own opt
   and may or may not survive.
 - With fewer replicas than asked for, writes are refused with `NOREPLICAS`.
 - To fail over, promote the replica with the highest `slave_repl_offset` in
-  `INFO replication`. It has every write that was answered.
+  `INFO replication`. It has every write that was answered, provided that:
+  - you compare enough replicas to include one that has them: with R replicas and
+    `--sync-replicas N`, at least R - N + 1;
+  - a replica restarted since the primary was lost is not counted among them. It reports 0
+    until it has a primary again, although its data is on its disk.
 - Replicas apply a write before the primary knows, so reading from them can see it early.
 - Pub/Sub messages and keyspace notifications are not held, nor is the nil a blocked
   command gets on timing out.

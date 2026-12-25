@@ -1,0 +1,167 @@
+//! Real servers, killed while in use. `scripts/faults.py` does the same at
+//! random; what it finds is kept here as fixed steps.
+
+mod common;
+
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::{Client, temp};
+
+/// One `mq-kv` process that keeps its port and AOF across restarts.
+struct Node {
+    addr: SocketAddr,
+    aof: PathBuf,
+    process: Option<Child>,
+}
+
+impl Node {
+    fn new(dir: &std::path::Path, name: &str) -> Self {
+        // Free when asked, and taken again at once.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        Self {
+            addr,
+            aof: dir.join(name),
+            process: None,
+        }
+    }
+
+    fn start(&mut self, primary: Option<SocketAddr>) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mq-kv"));
+        command.arg("--aof").arg(&self.aof);
+        command.args(["--sync-replicas", "1", "--sync-timeout", "5000"]);
+
+        if let Some(primary) = primary {
+            command.arg("--replicaof");
+            command.args([primary.ip().to_string(), primary.port().to_string()]);
+        }
+
+        command.arg(self.addr.to_string()).stderr(Stdio::null());
+        self.process = Some(command.spawn().unwrap());
+        wait_until(|| std::net::TcpStream::connect(self.addr).is_ok());
+    }
+
+    /// As a crash would, with no chance to tidy up.
+    fn kill(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::new(self.addr)
+    }
+
+    fn info(&self, field: &str) -> Option<String> {
+        let info = self.client().run("INFO replication");
+        let value = info.lines().find_map(|l| l.strip_prefix(field));
+        value.map(String::from)
+    }
+
+    fn offset(&self) -> u64 {
+        self.info("slave_repl_offset:").unwrap().parse().unwrap()
+    }
+
+    fn up(&self) {
+        wait_until(|| self.info("master_link_status:").is_some_and(|s| s == "up"));
+    }
+
+    fn follow(&self, primary: &Node) {
+        let command = format!("REPLICAOF 127.0.0.1 {}", primary.addr.port());
+        assert_eq!(self.client().run(&command), "+OK");
+    }
+
+    fn promote(&self) {
+        assert_eq!(self.client().run("REPLICAOF NO ONE"), "+OK");
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn wait_until(done: impl Fn() -> bool) {
+    let started = Instant::now();
+
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Writes `count` keys, each answered only once a replica has it.
+fn write(node: &Node, prefix: &str, count: usize) {
+    let mut client = node.client();
+
+    for i in 0..count {
+        // Refused until a replica is there.
+        client.until(&format!("SET {prefix}:{i} {i}"), |r| r == "+OK");
+    }
+}
+
+fn assert_has(node: &Node, prefix: &str, count: usize) {
+    let mut client = node.client();
+
+    for i in 0..count {
+        assert_eq!(
+            client.run(&format!("GET {prefix}:{i}")),
+            i.to_string(),
+            "{prefix}:{i}"
+        );
+    }
+}
+
+/// The index of the replica that has applied most, as an operator would pick.
+fn most_advanced(nodes: &[&Node]) -> usize {
+    (0..nodes.len()).max_by_key(|&i| nodes[i].offset()).unwrap()
+}
+
+#[test]
+fn a_replica_left_behind_by_a_failover_does_not_win_the_next() {
+    let dir = temp("left-behind");
+    let (mut p, mut a, mut b) = (
+        Node::new(&dir, "p"),
+        Node::new(&dir, "a"),
+        Node::new(&dir, "b"),
+    );
+    p.start(None);
+    a.start(Some(p.addr));
+    b.start(Some(p.addr));
+    a.up();
+    b.up();
+    // Far more than what follows the failover.
+    write(&p, "first", 300);
+
+    // `b` is never told of the new primary.
+    p.kill();
+    let (new, behind) = if most_advanced(&[&a, &b]) == 0 {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+    new.promote();
+    p.start(Some(new.addr));
+    p.up();
+    write(new, "second", 3);
+
+    new.kill();
+    let candidates = [&p, &*behind];
+    let chosen = candidates[most_advanced(&candidates)];
+    chosen.promote();
+
+    // Reads wait for a replica, so give it one.
+    let other = candidates.into_iter().find(|n| n.addr != chosen.addr);
+    other.unwrap().follow(chosen);
+    other.unwrap().up();
+    assert_has(chosen, "first", 300);
+    assert_has(chosen, "second", 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
