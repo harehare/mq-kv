@@ -297,3 +297,20 @@ fn server_rewrites_by_itself_and_survives_a_kill() {
     expect(&mut c, "GET n\r\n", "$3\r\n500\r\n");
     std::fs::remove_file(path).unwrap();
 }
+
+/// Older versions added to numbers spelled as Valkey refuses them.
+#[test]
+fn replay_accepts_what_clients_no_longer_may() {
+    let path = temp("spelling");
+    let mut log = Vec::new();
+
+    for line in ["SET n 007", "INCR n", "HSET h f +5", "HINCRBY h f 1"] {
+        let args: Vec<Vec<u8>> = line.split(' ').map(|a| a.as_bytes().to_vec()).collect();
+        mq_kv::resp::encode_command(&args, &mut log);
+    }
+
+    std::fs::write(&path, log).unwrap();
+    let mut db = load(&path).unwrap();
+    assert_eq!(string(&mut db, "n").as_deref(), Some("8"));
+    std::fs::remove_file(path).unwrap();
+}

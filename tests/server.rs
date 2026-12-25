@@ -201,3 +201,62 @@ fn a_client_that_hangs_up_is_answered_and_forgotten() {
         info.contains("connected_clients:1\r")
     });
 }
+
+/// Commands are parsed ahead, but each still sees what the ones before it did.
+#[test]
+fn commands_sent_together_run_one_after_another() {
+    // With their keys loaded ahead, and without.
+    for prefetch_from in [0, usize::MAX] {
+        sent_together(start_store(Config {
+            prefetch_from,
+            ..Config::default()
+        }));
+    }
+}
+
+fn sent_together(addr: SocketAddr) {
+    let mut client = connect(addr);
+    let mut input = String::new();
+    let mut want = String::new();
+
+    for i in 1..=100 {
+        input += "INCR n\r\nDEL gone\r\nSET gone x\r\nMULTI\r\nINCR n\r\nEXEC\r\nGET n\r\n";
+        let (n, len) = (2 * i, (2 * i).to_string().len());
+        want += &format!(
+            ":{}\r\n:{}\r\n+OK\r\n+OK\r\n+QUEUED\r\n*1\r\n:{n}\r\n${len}\r\n{n}\r\n",
+            n - 1,
+            u8::from(i > 1),
+        );
+    }
+
+    // In pieces that end anywhere.
+    for piece in input.as_bytes().chunks(1000) {
+        client.write_all(piece).unwrap();
+    }
+    expect(&mut client, want.as_bytes());
+
+    // What follows a wait stays put until it ends.
+    client
+        .write_all(b"PING\r\nBLPOP list 0\r\nGET gone\r\nRPUSH list b\r\nLLEN list\r\n")
+        .unwrap();
+    expect(&mut client, b"+PONG\r\n");
+    let mut other = connect(addr);
+    other.write_all(b"SET gone y\r\nRPUSH list a\r\n").unwrap();
+    expect(&mut other, b"+OK\r\n:1\r\n");
+    expect(
+        &mut client,
+        b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n$1\r\ny\r\n:1\r\n:1\r\n",
+    );
+
+    // Nothing after QUIT runs, nor after what is not a command.
+    client.write_all(b"PING\r\nQUIT\r\nDEL gone\r\n").unwrap();
+    expect(&mut client, b"+PONG\r\n+OK\r\n");
+    let mut wrong = connect(addr);
+    wrong.write_all(b"PING\r\n*x\r\nDEL gone\r\n").unwrap();
+    expect(
+        &mut wrong,
+        b"+PONG\r\n-ERR Protocol error: invalid multibulk length\r\n",
+    );
+    other.write_all(b"EXISTS gone\r\n").unwrap();
+    expect(&mut other, b":1\r\n");
+}

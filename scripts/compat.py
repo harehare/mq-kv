@@ -39,6 +39,79 @@ DECRBY a 10
 INCRBY a x
 SET s abc
 INCR s
+SET odd 007
+INCR odd
+HSET hodd f 007
+HINCRBY hodd f 1
+SET even 4
+INCRBY even 007
+DECRBY even 007
+HSET heven f 4
+HINCRBY heven f 007
+SET odd +5
+INCR odd
+HSET hodd f +5
+HINCRBY hodd f 1
+SET even 4
+INCRBY even +5
+DECRBY even +5
+HSET heven f 4
+HINCRBY heven f +5
+SET odd -0
+INCR odd
+HSET hodd f -0
+HINCRBY hodd f 1
+SET even 4
+INCRBY even -0
+DECRBY even -0
+HSET heven f 4
+HINCRBY heven f -0
+SET odd 0
+INCR odd
+HSET hodd f 0
+HINCRBY hodd f 1
+SET even 4
+INCRBY even 0
+DECRBY even 0
+HSET heven f 4
+HINCRBY heven f 0
+SET odd -5
+INCR odd
+HSET hodd f -5
+HINCRBY hodd f 1
+SET even 4
+INCRBY even -5
+DECRBY even -5
+HSET heven f 4
+HINCRBY heven f -5
+SET odd -
+INCR odd
+HSET hodd f -
+HINCRBY hodd f 1
+SET even 4
+INCRBY even -
+DECRBY even -
+HSET heven f 4
+HINCRBY heven f -
+SET odd -05
+INCR odd
+HSET hodd f -05
+HINCRBY hodd f 1
+SET even 4
+INCRBY even -05
+DECRBY even -05
+HSET heven f 4
+HINCRBY heven f -05
+SET odd 00
+INCR odd
+HSET hodd f 00
+HINCRBY hodd f 1
+SET even 4
+INCRBY even 00
+DECRBY even 00
+HSET heven f 4
+HINCRBY heven f 00
+DEL odd hodd even heven
 SET big 9223372036854775807
 INCR big
 DECRBY a -9223372036854775808

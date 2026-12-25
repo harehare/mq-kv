@@ -19,6 +19,7 @@ pub mod list;
 pub mod markdown;
 pub mod memory;
 pub mod pack;
+pub mod prefetch;
 pub mod ranked;
 pub mod recall;
 pub mod replication;

@@ -53,6 +53,11 @@ fn layout<V>(len: usize) -> Layout {
 }
 
 impl<V> Entry<V> {
+    /// Where it starts, for a prefetch.
+    pub fn address(&self) -> *const u8 {
+        self.at.as_ptr()
+    }
+
     /// Copies `name`. Panics if it is 4 GiB or longer.
     pub fn new(name: &[u8], value: V) -> Self {
         let len = u32::try_from(name.len()).expect("a name under 4 GiB");

@@ -69,6 +69,9 @@ pub struct Config {
     pub max_clients: usize,
     /// Seconds before an idle client is closed; 0 means never.
     pub idle_timeout: u64,
+    /// Keys from which on commands sent together have theirs loaded at once.
+    /// Fewer fit the CPU's cache, where that only costs time.
+    pub prefetch_from: usize,
     /// Microseconds that make a command slow; negative turns the log off.
     pub slower_than: i64,
     /// Slow commands remembered.
@@ -115,6 +118,7 @@ impl Default for Config {
             tls: None,
             max_clients: 10_000,
             idle_timeout: 0,
+            prefetch_from: 200_000,
             slower_than: 10_000,
             slowlog_max: 128,
             acl_file: None,

@@ -1,5 +1,6 @@
 //! The path of every command: look it up, check it, then run or queue it.
 
+use std::collections::VecDeque;
 use std::io;
 
 use super::replica::join_address;
@@ -13,11 +14,44 @@ use crate::db::Bytes;
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Slow};
 
+/// Commands looked at together, so that their keys are loaded at the same time.
+const BATCH: usize = 16;
+/// More keys would push the first ones out of the cache.
+const MAX_PREFETCHED: usize = 64;
+
 fn error(message: impl Into<String>) -> Reply {
     Reply::Error(message.into())
 }
 
 impl Store {
+    /// How many commands to look at together. Only worth more than one if the
+    /// keys do not fit the CPU's cache anyway.
+    pub(super) fn batch(&self) -> usize {
+        if self.db.dict.len() < self.config.prefetch_from {
+            1
+        } else {
+            BATCH
+        }
+    }
+
+    /// Loads what commands about to run will read. One alone gains nothing, as
+    /// there is nothing to do while waiting.
+    pub(super) fn prefetch(&self, commands: &VecDeque<(Args, usize)>) {
+        if commands.len() < 2 {
+            return;
+        }
+
+        let mut keys = Vec::with_capacity(BATCH);
+
+        for (args, _) in commands {
+            if let Some(spec) = args.first().and_then(|name| table::lookup(name)) {
+                keys.extend(spec.keys(args).take(MAX_PREFETCHED - keys.len()));
+            }
+        }
+
+        self.db.prefetch(&keys);
+    }
+
     /// Runs one non-empty command for a client. An error is fatal: the log could
     /// not be written. `None` means there is nothing to reply.
     pub(super) fn execute(&mut self, id: ClientId, mut args: Args) -> io::Result<Option<Reply>> {

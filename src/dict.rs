@@ -6,6 +6,7 @@ use std::iter;
 use std::time::{Duration, Instant};
 
 use crate::entry::Entry;
+use crate::prefetch::prefetch;
 
 /// Buckets of an empty table.
 const INITIAL_SIZE: usize = 1;
@@ -200,6 +201,31 @@ impl<V> Dict<V> {
         let mut hasher = self.hasher.build_hasher();
         hasher.write(key);
         hasher.finish()
+    }
+
+    /// Starts loading the buckets that may hold `key`, and returns its hash.
+    pub fn prefetch_buckets(&self, key: &[u8]) -> u64 {
+        let hash = self.hash(key);
+
+        for table in self.tables.iter().filter(|table| !table.is_empty()) {
+            prefetch(&raw const table[hash as usize & (table.len() - 1)]);
+        }
+
+        hash
+    }
+
+    /// Starts loading the entries whose tag fits, once their bucket is there.
+    pub fn prefetch_entries(&self, hash: u64) {
+        for table in self.tables.iter().filter(|table| !table.is_empty()) {
+            let bucket = &table[hash as usize & (table.len() - 1)];
+            let tagged = bucket.tags.iter().zip(&bucket.entries);
+
+            for (_, entry) in tagged.filter(|(t, _)| **t == tag(hash)) {
+                if let Some(entry) = entry {
+                    prefetch(entry.address());
+                }
+            }
+        }
     }
 
     fn find(&self, key: &[u8]) -> Option<&Entry<V>> {

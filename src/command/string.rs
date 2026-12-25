@@ -1,7 +1,7 @@
 use super::table::StringCmd;
 use super::{
-    Context, Error, Result, TimeBase, TimeUnit, float_sum, parse_float, parse_int, range, typed,
-    typed_or_insert,
+    Context, Error, Result, TimeBase, TimeUnit, float_sum, parse_float, parse_int, parse_term,
+    range, typed, typed_or_insert,
 };
 use crate::db::{Bytes, Value};
 use crate::resp::Reply;
@@ -88,8 +88,8 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
         }
         (C::Incr, [_, key]) => add(ctx, args, key, 1),
         (C::Decr, [_, key]) => add(ctx, args, key, -1),
-        (C::Incrby, [_, key, by]) => parse_int(by).and_then(|by| add(ctx, args, key, by)),
-        (C::Decrby, [_, key, by]) => parse_int(by)
+        (C::Incrby, [_, key, by]) => parse_term(by, ctx.now).and_then(|by| add(ctx, args, key, by)),
+        (C::Decrby, [_, key, by]) => parse_term(by, ctx.now)
             .and_then(|by| by.checked_neg().ok_or(Error::NotInteger))
             .and_then(|by| add(ctx, args, key, by)),
         (C::Append, [_, key, tail]) => append(ctx, args, key, tail),
@@ -417,10 +417,12 @@ fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, by: i64) -> Result {
             .ok_or(Error::Other("ERR increment or decrement would overflow"))
     };
 
+    let now = ctx.now;
+
     // Changed in place, so that the key is looked up once and keeps its expiry.
     let next = match typed!(ctx, key, Str) {
         Some(value) => {
-            let next = sum(parse_int(value)?)?;
+            let next = sum(parse_term(value, now)?)?;
             *value = next.to_string().as_bytes().into();
             next
         }

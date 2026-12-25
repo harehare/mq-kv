@@ -3,7 +3,7 @@ use super::string::time_option;
 use super::table::HashCmd;
 use super::{
     Context, Error, Result, ScanArgs, TimeBase, TimeUnit, bulks, float_sum, parse_float, parse_int,
-    sample, typed, typed_or_insert,
+    parse_term, sample, typed, typed_or_insert,
 };
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -386,10 +386,11 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             }),
         ),
         (C::Hincrby, [_, key, field, by]) => {
-            let by = parse_int(by)?;
+            let now = ctx.now;
+            let by = parse_term(by, now)?;
 
             let current = match typed!(ctx, key, Hash).and_then(|h| h.get(field)) {
-                Some(v) => parse_int(v)?,
+                Some(v) => parse_term(v, now)?,
                 None => 0,
             };
 

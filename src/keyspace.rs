@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::dict::Dict;
+use crate::prefetch::prefetch;
 use crate::slot::{SLOT_BITS, SLOTS, key_slot};
 
 /// Keys and values, grouped by hash slot.
@@ -71,6 +72,46 @@ impl<V> Keyspace<V> {
     pub fn slot(&self, slot: u16) -> impl Iterator<Item = (&[u8], &V)> {
         let dict = self.slots[usize::from(slot)].as_ref();
         dict.into_iter().flat_map(|dict| dict.iter())
+    }
+
+    /// Loads what looking up each of `keys` will read, all at once: every step
+    /// needs what the one before it loaded, but the keys do not need each other.
+    pub fn prefetch(&self, keys: &[&[u8]]) {
+        if self.is_empty() {
+            return;
+        }
+
+        let slots: Vec<_> = keys
+            .iter()
+            .map(|key| &self.slots[usize::from(key_slot(key))])
+            .collect();
+
+        for slot in &slots {
+            prefetch(&raw const **slot);
+        }
+
+        for dict in slots.iter().filter_map(|slot| slot.as_deref()) {
+            // It takes up more than one line.
+            prefetch(&raw const *dict);
+            prefetch(
+                (&raw const *dict)
+                    .cast::<u8>()
+                    .wrapping_add(size_of::<Dict<V>>() - 1),
+            );
+        }
+
+        let found: Vec<_> = slots
+            .iter()
+            .zip(keys)
+            .filter_map(|(slot, key)| {
+                let dict = slot.as_deref()?;
+                Some((dict, dict.prefetch_buckets(key)))
+            })
+            .collect();
+
+        for (dict, hash) in found {
+            dict.prefetch_entries(hash);
+        }
     }
 
     /// The value of `key`, without advancing a rehash.

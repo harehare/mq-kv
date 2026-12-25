@@ -168,6 +168,18 @@ pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
     crate::resp::number(arg).ok_or(Error::NotInteger)
 }
 
+/// Reads a number to add to, or to add. Refuses spellings that Valkey does, such
+/// as `007`, but not while replaying: older logs may have added to one.
+pub(crate) fn parse_term(text: &[u8], now: u64) -> std::result::Result<i64, Error> {
+    let plain = matches!(text, [b'0'] | [b'1'..=b'9', ..] | [b'-', b'1'..=b'9', ..]);
+
+    if plain || now == REPLAY_TIME {
+        parse_int(text)
+    } else {
+        Err(Error::NotInteger)
+    }
+}
+
 /// Parses a number; NaN is refused.
 pub fn parse_float(arg: &[u8]) -> std::result::Result<f64, Error> {
     std::str::from_utf8(arg)

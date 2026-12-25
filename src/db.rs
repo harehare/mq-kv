@@ -255,6 +255,12 @@ impl Db {
         Self::default()
     }
 
+    /// Loads what commands on `keys` will read. Changes nothing.
+    pub fn prefetch(&self, keys: &[&[u8]]) {
+        self.dict.prefetch(keys);
+        self.expires.prefetch(keys);
+    }
+
     /// Whether `key` has an expiry at or before `now`.
     pub fn is_expired(&self, key: &[u8], now: u64) -> bool {
         self.expires.peek(key).is_some_and(|&at| at <= now)

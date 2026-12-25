@@ -26,6 +26,8 @@ fn agrees_with_std_hash_map() {
         }
 
         assert_eq!(space.len(), model.len());
+        // Has no effect, on whatever is there or is not.
+        space.prefetch(&[&key(i % 500), &key(i % 7), b""]);
     }
 
     for (k, v) in &model {

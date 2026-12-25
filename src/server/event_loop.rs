@@ -11,7 +11,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use super::copy::COPY_AHEAD;
 use super::{ClientId, Close, Session, Store};
 use crate::db::now_ms;
-use crate::resp::{self, Reply};
+use crate::resp::{self, Args, Reply};
 use crate::transport::Transport;
 
 const LISTENER: Token = Token(0);
@@ -23,6 +23,8 @@ const MAX_PENDING_OUTPUT: usize = 256 * 1024 * 1024;
 const MAX_PENDING_MESSAGES: usize = 32 * 1024 * 1024;
 /// Read from a socket at once.
 const CHUNK: usize = 16 * 1024;
+/// Input parsed ahead ends with the command that reaches this many bytes.
+const MAX_AHEAD: usize = 64 * 1024;
 const LARGE_REPLY: usize = 64 * 1024;
 const MAX_QUERY_BUFFER: usize = 2 * resp::MAX_BULK;
 /// Input a client may buffer before authenticating.
@@ -135,8 +137,25 @@ impl Connection {
         let mut used = 0;
         store.clock.restart();
 
+        // Parsed but not run yet. What is left of it when this stops early is
+        // still in the input.
+        let mut ahead = VecDeque::new();
+        let batch = store.batch();
+
         while !self.closing && !store.is_blocked(self.id) {
-            match resp::parse(&self.input[used..]) {
+            if batch > 1 && ahead.is_empty() {
+                ahead.reserve(batch);
+                parse_ahead(&self.input[used..], batch, &mut ahead);
+                store.prefetch(&ahead);
+            }
+
+            let next = ahead.pop_front().map_or_else(
+                // Cut short or wrong.
+                || resp::parse(&self.input[used..]),
+                |command| Ok(Some(command)),
+            );
+
+            match next {
                 Ok(Some((args, n))) => {
                     used += n;
 
@@ -231,6 +250,21 @@ impl Connection {
         }
 
         self.stream.pump()
+    }
+}
+
+/// Parses the next whole commands in `input`, up to `batch`, with the length of
+/// each.
+fn parse_ahead(input: &[u8], batch: usize, ahead: &mut VecDeque<(Args, usize)>) {
+    let mut used = 0;
+
+    while ahead.len() < batch && used < MAX_AHEAD {
+        let Ok(Some((args, n))) = resp::parse(&input[used..]) else {
+            return;
+        };
+
+        used += n;
+        ahead.push_back((args, n));
     }
 }
 
