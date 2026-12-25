@@ -138,7 +138,7 @@ fn elements(ctx: &mut Context, key: &[u8]) -> std::result::Result<(Vec<Bytes>, b
         None => (Vec::new(), true),
         Some(Value::List(list)) => (list.iter().map(<[u8]>::to_vec).collect(), true),
         Some(Value::ZSet(set)) => (set.iter().map(|(m, _)| m.to_vec()).collect(), true),
-        Some(Value::Set(set)) => (set.iter().map(<[u8]>::to_vec).collect(), false),
+        Some(Value::Set(set)) => (set.iter().map(|m| m.to_vec()).collect(), false),
         Some(_) => return Err(Error::WrongType),
     })
 }

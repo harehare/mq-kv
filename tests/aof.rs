@@ -212,7 +212,7 @@ fn dump(db: &Db) -> Vec<String> {
                 }
                 Value::Hash(h) => h.iter().map(|(f, v)| text(f) + "=" + &text(v)).collect(),
                 Value::List(l) => l.iter().map(&text).collect(),
-                Value::Set(s) => s.iter().map(&text).collect(),
+                Value::Set(s) => s.iter().map(|m| text(&m)).collect(),
                 Value::ZSet(z) => z.iter().map(|(m, s)| format!("{}={s}", text(m))).collect(),
                 Value::Stream(s) => stream_items(s),
             };

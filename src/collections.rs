@@ -3,7 +3,8 @@
 //! is a hash table that can be scanned a part at a time.
 
 use crate::footprint::Samples;
-use std::ops::Bound;
+use crate::intset::{Digits, IntSet, integer};
+use std::ops::{Bound, Deref};
 
 use crate::db::{Bytes, End, Score};
 use crate::dict::Dict;
@@ -268,67 +269,158 @@ impl<V: Cell> Table<V> {
     }
 }
 
-/// Distinct byte strings.
-#[derive(Clone, Default)]
-pub struct Set(Table<()>);
+/// The most members of a set that are kept as integers.
+pub const MOST_INTEGERS: usize = 512;
 
-impl Set {
-    /// Whether the members are packed, not in a hash table.
-    pub fn is_packed(&self) -> bool {
-        self.0.is_packed()
-    }
-
-    /// Bytes it holds on the heap.
-    pub fn heap_size(&self, samples: Samples) -> usize {
-        self.0.heap_size(samples, |_| 0)
-    }
-
-    /// True if `member` is new.
-    pub fn insert(&mut self, member: &[u8]) -> bool {
-        self.0.insert(member, &[])
-    }
-
-    /// False if there was no such member.
-    pub fn remove(&mut self, member: &[u8]) -> bool {
-        self.0.remove(member)
-    }
-
-    /// Whether `member` is there.
-    pub fn contains(&self, member: &[u8]) -> bool {
-        self.0.contains(member)
-    }
-
-    /// Number of members.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether there are no members.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Every member once, in no particular order.
-    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        self.0.iter().map(|(member, _)| member)
-    }
-
-    /// The table behind the set, for scanning.
-    pub fn table(&self) -> &Table<()> {
-        &self.0
-    }
+/// A member of a set, which of an integer is spelled when it is read.
+#[derive(Clone, Copy)]
+pub enum Member<'a> {
+    /// One kept as it is.
+    Bytes(&'a [u8]),
+    /// One of a set of integers.
+    Integer(Digits),
 }
 
-impl<'a> Extend<&'a [u8]> for Set {
-    fn extend<I: IntoIterator<Item = &'a [u8]>>(&mut self, members: I) {
-        for member in members {
-            self.insert(member);
+impl Deref for Member<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Integer(digits) => digits.as_bytes(),
         }
     }
 }
 
-impl<'a> FromIterator<&'a [u8]> for Set {
-    fn from_iter<I: IntoIterator<Item = &'a [u8]>>(members: I) -> Self {
+impl AsRef<[u8]> for Member<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+/// Distinct byte strings.
+#[derive(Clone)]
+pub enum Set {
+    /// Up to `MOST_INTEGERS` members that are all integers.
+    Integers(IntSet),
+    /// Does not go back to integers. Boxed, to keep a `Set` small.
+    Strings(Box<Table<()>>),
+}
+
+impl Default for Set {
+    fn default() -> Self {
+        Self::Integers(IntSet::default())
+    }
+}
+
+impl Set {
+    /// What `OBJECT ENCODING` calls the way it is kept.
+    pub fn encoding(&self) -> &'static str {
+        match self {
+            Self::Integers(_) => "intset",
+            Self::Strings(table) if table.is_packed() => "listpack",
+            Self::Strings(_) => "hashtable",
+        }
+    }
+
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        match self {
+            Self::Integers(set) => set.heap_size(),
+            Self::Strings(table) => size_of::<Table<()>>() + table.heap_size(samples, |_| 0),
+        }
+    }
+
+    /// True if `member` is new.
+    pub fn insert(&mut self, member: &[u8]) -> bool {
+        let integers = match self {
+            Self::Strings(table) => return table.insert(member, &[]),
+            Self::Integers(integers) => integers,
+        };
+
+        if let Some(number) = integer(member)
+            && (integers.len() < MOST_INTEGERS || integers.contains(number))
+        {
+            return integers.insert(number);
+        }
+
+        let mut table = Table::default();
+
+        for number in integers.iter() {
+            table.insert(Digits::of(number).as_bytes(), &[]);
+        }
+
+        let new = table.insert(member, &[]);
+        *self = Self::Strings(Box::new(table));
+        new
+    }
+
+    /// False if there was no such member.
+    pub fn remove(&mut self, member: &[u8]) -> bool {
+        match self {
+            Self::Integers(set) => integer(member).is_some_and(|n| set.remove(n)),
+            Self::Strings(table) => table.remove(member),
+        }
+    }
+
+    /// Whether `member` is there.
+    pub fn contains(&self, member: &[u8]) -> bool {
+        match self {
+            Self::Integers(set) => integer(member).is_some_and(|n| set.contains(n)),
+            Self::Strings(table) => table.contains(member),
+        }
+    }
+
+    /// Number of members.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Integers(set) => set.len(),
+            Self::Strings(table) => table.len(),
+        }
+    }
+
+    /// Whether there are no members.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every member once: integers in order, others in no particular one.
+    pub fn iter(&self) -> impl Iterator<Item = Member<'_>> {
+        let (integers, strings) = match self {
+            Self::Integers(set) => (Some(set.iter()), None),
+            Self::Strings(table) => (None, Some(table.iter())),
+        };
+        let integers = integers.into_iter().flatten();
+        let strings = strings.into_iter().flatten();
+
+        integers
+            .map(|n| Member::Integer(Digits::of(n)))
+            .chain(strings.map(|(member, _)| Member::Bytes(member)))
+    }
+
+    /// As `Table::scan`. Integers are all visited at once.
+    pub fn scan(&self, cursor: u64, count: usize, mut visit: impl FnMut(&[u8], &[u8])) -> u64 {
+        match self {
+            Self::Integers(set) => {
+                set.iter()
+                    .for_each(|n| visit(Digits::of(n).as_bytes(), &[]));
+                0
+            }
+            Self::Strings(table) => table.scan(cursor, count, visit),
+        }
+    }
+}
+
+impl<M: AsRef<[u8]>> Extend<M> for Set {
+    fn extend<I: IntoIterator<Item = M>>(&mut self, members: I) {
+        for member in members {
+            self.insert(member.as_ref());
+        }
+    }
+}
+
+impl<M: AsRef<[u8]>> FromIterator<M> for Set {
+    fn from_iter<I: IntoIterator<Item = M>>(members: I) -> Self {
         let mut set = Self::default();
 
         set.extend(members);

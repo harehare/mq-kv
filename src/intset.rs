@@ -1,0 +1,257 @@
+//! A set of integers as a sorted array, only as wide as its widest member.
+
+use std::cmp::Ordering;
+
+/// The most bytes an `i64` is spelled in.
+const LONGEST: usize = 20;
+
+/// An integer as text, kept where it is made.
+#[derive(Clone, Copy)]
+pub struct Digits {
+    bytes: [u8; LONGEST],
+    start: u8,
+}
+
+impl Digits {
+    /// Spells `number`.
+    pub fn of(number: i64) -> Self {
+        let mut bytes = [0; LONGEST];
+        let mut start = LONGEST;
+        let mut rest = number.unsigned_abs();
+
+        loop {
+            start -= 1;
+            bytes[start] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+
+            if rest == 0 {
+                break;
+            }
+        }
+
+        if number < 0 {
+            start -= 1;
+            bytes[start] = b'-';
+        }
+
+        Self {
+            bytes,
+            start: start as u8,
+        }
+    }
+
+    /// The spelling.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[usize::from(self.start)..]
+    }
+}
+
+/// The integer `text` spells, if it is spelled the one way `Digits` would: any
+/// other spelling is a different member.
+pub fn integer(text: &[u8]) -> Option<i64> {
+    crate::resp::number(text).filter(|&n| Digits::of(n).as_bytes() == text)
+}
+
+/// How many bytes each member takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Width {
+    /// Holds an `i16`.
+    Two = 2,
+    /// Holds an `i32`.
+    Four = 4,
+    /// Holds an `i64`.
+    Eight = 8,
+}
+
+impl Width {
+    /// The narrowest that holds `number`.
+    fn of(number: i64) -> Self {
+        if i16::try_from(number).is_ok() {
+            Self::Two
+        } else if i32::try_from(number).is_ok() {
+            Self::Four
+        } else {
+            Self::Eight
+        }
+    }
+
+    fn bytes(self) -> usize {
+        self as usize
+    }
+}
+
+/// A member as it is stored: the low bytes, lowest first, with the sign kept.
+fn read(member: &[u8]) -> i64 {
+    let negative = member.last().is_some_and(|&b| b >= 0x80);
+    let mut all = [if negative { 0xff } else { 0 }; 8];
+    all[..member.len()].copy_from_slice(member);
+    i64::from_le_bytes(all)
+}
+
+/// Sorted and without repeats. One allocation: the width, then the members. It
+/// only ever gets wider.
+#[derive(Clone, Default)]
+pub struct IntSet(Box<[u8]>);
+
+impl IntSet {
+    /// How wide each member is.
+    pub fn width(&self) -> Width {
+        match self.0.first() {
+            Some(4) => Width::Four,
+            Some(8) => Width::Eight,
+            _ => Width::Two,
+        }
+    }
+
+    /// Number of members.
+    pub fn len(&self) -> usize {
+        self.0.len().saturating_sub(1) / self.width().bytes()
+    }
+
+    /// Whether there are no members.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Where the member at `index` starts.
+    fn offset(&self, index: usize) -> usize {
+        1 + index * self.width().bytes()
+    }
+
+    /// The member at `index`, in order of size.
+    pub fn get(&self, index: usize) -> Option<i64> {
+        let at = self.offset(index);
+        self.0.get(at..at + self.width().bytes()).map(read)
+    }
+
+    /// Every member, smallest first.
+    pub fn iter(&self) -> impl Iterator<Item = i64> {
+        let members = self.0.get(1..).unwrap_or_default();
+        members.chunks_exact(self.width().bytes()).map(read)
+    }
+
+    /// Where `number` is, or else where it would go.
+    fn search(&self, number: i64) -> Result<usize, usize> {
+        let (mut low, mut high) = (0, self.len());
+
+        while low < high {
+            let middle = low + (high - low) / 2;
+
+            match self.get(middle).map(|member| member.cmp(&number)) {
+                Some(Ordering::Less) => low = middle + 1,
+                Some(Ordering::Equal) => return Ok(middle),
+                _ => high = middle,
+            }
+        }
+
+        Err(low)
+    }
+
+    /// Whether `number` is a member.
+    pub fn contains(&self, number: i64) -> bool {
+        self.search(number).is_ok()
+    }
+
+    /// True if `number` is new.
+    pub fn insert(&mut self, number: i64) -> bool {
+        let Err(at) = self.search(number) else {
+            return false;
+        };
+        let held = self.width();
+        let width = held.max(Width::of(number));
+
+        if self.0.is_empty() || width != held {
+            let mut wider = Vec::with_capacity(1 + (self.len() + 1) * width.bytes());
+            wider.push(width as u8);
+            self.iter()
+                .for_each(|m| wider.extend_from_slice(&m.to_le_bytes()[..width.bytes()]));
+            self.0 = wider.into_boxed_slice();
+        }
+
+        let at = self.offset(at);
+        let mut grown = std::mem::take(&mut self.0).into_vec();
+        // Exactly, as a set is read far more often than it grows.
+        grown.reserve_exact(width.bytes());
+        grown.splice(
+            at..at,
+            number.to_le_bytes()[..width.bytes()].iter().copied(),
+        );
+        self.0 = grown.into_boxed_slice();
+        true
+    }
+
+    /// False if there was no such member.
+    pub fn remove(&mut self, number: i64) -> bool {
+        let Ok(at) = self.search(number) else {
+            return false;
+        };
+        let at = self.offset(at);
+        let width = self.width().bytes();
+        let mut shrunk = std::mem::take(&mut self.0).into_vec();
+        shrunk.drain(at..at + width);
+        self.0 = shrunk.into_boxed_slice();
+        true
+    }
+
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn only_one_spelling_of_a_number_is_that_number() {
+        for n in [0, 7, -7, 32767, -32768, i64::MAX, i64::MIN] {
+            assert_eq!(Digits::of(n).as_bytes(), n.to_string().as_bytes());
+            assert_eq!(integer(n.to_string().as_bytes()), Some(n));
+        }
+
+        for text in [
+            "",
+            "-",
+            "-0",
+            "+1",
+            "01",
+            "1.0",
+            " 1",
+            "9223372036854775808",
+        ] {
+            assert_eq!(integer(text.as_bytes()), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn behaves_as_a_sorted_set_of_numbers_through_every_width() {
+        let (mut set, mut model) = (IntSet::default(), BTreeSet::new());
+        let edges = [1 << 14, 1 << 15, 1 << 30, 1 << 31, i64::MAX];
+        let mut state = 7u64;
+
+        for step in 0..3000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            // Wider numbers come in as it goes.
+            let edge = edges[step / 600];
+            let number = (state >> 33) as i64 % 50 * if state & 1 == 0 { 1 } else { -1 };
+            let number = if state & 2 == 0 {
+                number
+            } else {
+                edge.saturating_add(number)
+            };
+
+            if state & 4 == 0 {
+                assert_eq!(set.remove(number), model.remove(&number));
+            } else {
+                assert_eq!(set.insert(number), model.insert(number));
+            }
+        }
+
+        assert!(set.iter().eq(model.iter().copied()));
+        assert_eq!(set.width(), Width::Eight);
+    }
+}

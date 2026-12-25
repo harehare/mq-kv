@@ -207,9 +207,9 @@ fn a_hash_and_a_set_agree_with_a_map() {
                 .into_iter()
                 .eq(model.iter().map(|(name, (value, _))| (&**name, &**value)))
         );
-        let mut members: Vec<_> = set.iter().collect();
+        let mut members: Vec<_> = set.iter().map(|m| m.to_vec()).collect();
         members.sort_unstable();
-        assert!(members.into_iter().eq(model.keys()));
+        assert!(members.iter().eq(model.keys()));
 
         let due = model.values().filter(|(_, at)| at.is_some()).count();
         assert_eq!(hash.is_volatile(), due > 0);

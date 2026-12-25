@@ -18,6 +18,7 @@ pub mod footprint;
 /// Glob matching for key and channel patterns.
 pub mod glob;
 pub mod hash;
+pub mod intset;
 pub mod keyspace;
 pub mod list;
 pub mod markdown;

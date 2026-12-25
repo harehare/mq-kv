@@ -86,7 +86,7 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
             }
         }
         Value::List(l) => batched(out, "RPUSH", key, l.iter().map(one)),
-        Value::Set(s) => batched(out, "SADD", key, s.iter().map(one)),
+        Value::Set(s) => batched(out, "SADD", key, s.iter().map(|m| one(&m))),
         Value::ZSet(z) => batched(
             out,
             "ZADD",

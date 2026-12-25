@@ -252,11 +252,8 @@ pub(crate) fn sample(len: usize, count: i64, seed: u64) -> std::result::Result<V
 }
 
 /// An array reply of strings.
-pub fn bulks<'a, T>(items: impl IntoIterator<Item = &'a T>) -> Reply
-where
-    T: AsRef<[u8]> + ?Sized + 'a,
-{
-    let bulk = |item: &T| Reply::Bulk(item.as_ref().to_vec());
+pub fn bulks<T: AsRef<[u8]>>(items: impl IntoIterator<Item = T>) -> Reply {
+    let bulk = |item: T| Reply::Bulk(item.as_ref().to_vec());
     Reply::Array(items.into_iter().map(bulk).collect())
 }
 

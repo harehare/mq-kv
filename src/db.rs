@@ -320,7 +320,7 @@ impl Value {
             Self::Str(_) | Self::Markdown(_) | Self::Memory(_) => "raw",
             Self::Hash(h) => packed_or(matches!(h, Hash::Small(_)), "hashtable"),
             Self::List(l) => packed_or(l.is_packed(), "quicklist"),
-            Self::Set(s) => packed_or(s.is_packed(), "hashtable"),
+            Self::Set(s) => s.encoding(),
             Self::ZSet(z) => packed_or(z.is_packed(), "skiplist"),
             Self::Stream(_) => "stream",
         }

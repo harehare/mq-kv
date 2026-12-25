@@ -1,6 +1,6 @@
 use super::table::SetCmd;
 use super::{Context, Error, Result, ScanArgs, bulks, parse_int, sample, typed, typed_or_insert};
-use crate::collections::Set;
+use crate::collections::{Member, Set};
 use crate::db::{Bytes, Value};
 use crate::resp::Reply;
 
@@ -89,7 +89,7 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
             let skip = start as usize % set.len();
             // Twice over, to wrap around.
             let members = set.iter().chain(set.iter());
-            popped = members.skip(skip).take(take).map(<[u8]>::to_vec).collect();
+            popped = members.skip(skip).take(take).map(|m| m.to_vec()).collect();
 
             for member in &popped {
                 set.remove(member);
@@ -117,7 +117,7 @@ fn random_member(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
     };
     let seed = ctx.db.rng.draw();
     let set = typed!(ctx, key, Set);
-    let members: Vec<&[u8]> = set.iter().flat_map(|s| s.iter()).collect();
+    let members: Vec<Member> = set.iter().flat_map(|s| s.iter()).collect();
     let picked = sample(members.len(), count.unwrap_or(1), seed)?;
     let picked = picked.into_iter().map(|i| members[i]);
 
@@ -214,11 +214,8 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         }
         (C::Sscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, Set);
-            Ok(
-                ScanArgs::parse(cursor, options)?.run::<()>(|cursor, count, visit| {
-                    set.map_or(0, |s| s.table().scan(cursor, count, visit))
-                }),
-            )
+            Ok(ScanArgs::parse(cursor, options)?
+                .run::<()>(|cursor, count, visit| set.map_or(0, |s| s.scan(cursor, count, visit))))
         }
         _ => Err(Error::Arity),
     }

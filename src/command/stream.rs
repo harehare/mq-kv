@@ -550,5 +550,5 @@ pub(super) fn execute(ctx: &mut Context, command: StreamCmd, args: &[Bytes]) -> 
 
 /// An array of IDs.
 fn ids_reply(ids: &[StreamId]) -> Reply {
-    bulks(&ids.iter().map(StreamId::to_string).collect::<Vec<_>>())
+    bulks(ids.iter().map(StreamId::to_string))
 }
