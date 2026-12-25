@@ -19,7 +19,7 @@ mod zset;
 
 use std::time::Duration;
 
-use crate::collections::Table;
+use crate::collections::{Cell, Table};
 use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
 pub use list::Side;
@@ -148,7 +148,7 @@ macro_rules! typed_or_insert {
     ($ctx:expr, $key:expr, $variant:ident) => {{
         if $ctx.value($key).is_none() {
             $ctx.db.set(
-                $key.to_vec(),
+                $key,
                 crate::db::Value::$variant(Default::default()),
                 $ctx.now,
             );
@@ -229,8 +229,12 @@ pub(crate) fn sample(len: usize, count: i64, seed: u64) -> std::result::Result<V
 }
 
 /// An array reply of strings.
-pub fn bulks<'a>(items: impl IntoIterator<Item = &'a Bytes>) -> Reply {
-    Reply::Array(items.into_iter().cloned().map(Reply::Bulk).collect())
+pub fn bulks<'a, T>(items: impl IntoIterator<Item = &'a T>) -> Reply
+where
+    T: AsRef<[u8]> + ?Sized + 'a,
+{
+    let bulk = |item: &T| Reply::Bulk(item.as_ref().to_vec());
+    Reply::Array(items.into_iter().map(bulk).collect())
 }
 
 /// `cursor [MATCH pattern] [COUNT n]` over the fields or members of one key.
@@ -276,21 +280,27 @@ impl<'a> ScanArgs<'a> {
         self.pattern.is_none_or(|p| crate::glob::matches(p, name))
     }
 
-    /// The next part of `table`. `value` gives what follows each name.
-    pub(crate) fn run<V>(
-        &self,
-        table: Option<&Table<V>>,
-        value: impl Fn(&V) -> Option<Bytes>,
-    ) -> Reply {
-        let mut found = Vec::new();
-        let next = table.map_or(0, |table| {
-            table.scan(self.cursor, self.count, |name, held| {
-                if self.matches(name) {
-                    found.push(Reply::Bulk(name.clone()));
-                    found.extend(value(held).map(Reply::Bulk));
-                }
+    /// The next part of `table`: names, and values if it has them.
+    pub(crate) fn run<V: Cell>(&self, table: Option<&Table<V>>) -> Reply {
+        self.page(|cursor, count, found| {
+            table.map_or(0, |table| {
+                table.scan(cursor, count, |name, value| {
+                    if self.matches(name) {
+                        found.push(Reply::Bulk(name.to_vec()));
+
+                        if V::HELD {
+                            found.push(Reply::Bulk(value.to_vec()));
+                        }
+                    }
+                })
             })
-        });
+        })
+    }
+
+    /// What `scan` finds from the cursor on, given how much to look at.
+    pub(crate) fn page(&self, scan: impl FnOnce(u64, usize, &mut Vec<Reply>) -> u64) -> Reply {
+        let mut found = Vec::new();
+        let next = scan(self.cursor, self.count, &mut found);
         scan_page(next, found)
     }
 }

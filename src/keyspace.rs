@@ -3,14 +3,14 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use crate::db::Bytes;
+use crate::collections::Name;
 use crate::dict::Dict;
 use crate::slot::{SLOT_BITS, SLOTS, key_slot};
 
 /// Keys and values, grouped by hash slot.
 pub struct Keyspace<V> {
     /// Allocated only while the slot holds keys.
-    slots: Vec<Option<Box<Dict<Bytes, V>>>>,
+    slots: Vec<Option<Box<Dict<Name, V>>>>,
     used: BTreeSet<u16>,
     rehashing: BTreeSet<u16>,
     len: usize,
@@ -47,20 +47,21 @@ impl<V> Keyspace<V> {
     }
 
     /// Some key, picked by `random`. Slots after a gap are favored.
-    pub fn random(&self, random: u64) -> Option<&Bytes> {
+    pub fn random(&self, random: u64) -> Option<&[u8]> {
         let from = (random % SLOTS as u64) as u16;
         let slot = self.used.range(from..).next().or(self.used.first())?;
         self.slots[usize::from(*slot)]
             .as_ref()?
             .random(random >> SLOT_BITS)
+            .map(|key| &**key)
     }
 
     /// Every entry, slot by slot.
-    pub fn iter(&self) -> impl Iterator<Item = (&Bytes, &V)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
         self.used
             .iter()
             .filter_map(|&slot| self.slots[usize::from(slot)].as_ref())
-            .flat_map(|dict| dict.iter())
+            .flat_map(|dict| dict.iter().map(|(key, value)| (&**key, value)))
     }
 
     /// The first slot from `slot` on that holds keys.
@@ -69,9 +70,10 @@ impl<V> Keyspace<V> {
     }
 
     /// The entries of one slot.
-    pub fn slot(&self, slot: u16) -> impl Iterator<Item = (&Bytes, &V)> {
+    pub fn slot(&self, slot: u16) -> impl Iterator<Item = (&[u8], &V)> {
         let dict = self.slots[usize::from(slot)].as_ref();
-        dict.into_iter().flat_map(|dict| dict.iter())
+        dict.into_iter()
+            .flat_map(|dict| dict.iter().map(|(key, value)| (&**key, value)))
     }
 
     /// The value of `key`, without advancing a rehash.
@@ -95,15 +97,15 @@ impl<V> Keyspace<V> {
     }
 
     /// Stores a value, returning the previous one.
-    pub fn insert(&mut self, key: Bytes, value: V) -> Option<V> {
-        let slot = key_slot(&key);
+    pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
+        let slot = key_slot(key);
         let dict = self.slots[usize::from(slot)].get_or_insert_default();
 
         if dict.is_empty() {
             self.used.insert(slot);
         }
 
-        let old = dict.insert(key, value);
+        let old = dict.insert(key.into(), value);
 
         if dict.is_rehashing() {
             self.rehashing.insert(slot);
@@ -137,7 +139,7 @@ impl<V> Keyspace<V> {
 
     /// Like `Dict::scan`. The low bits of the cursor hold the slot, the rest
     /// that slot's cursor.
-    pub fn scan(&self, cursor: u64, visit: impl FnMut(&Bytes, &V)) -> u64 {
+    pub fn scan(&self, cursor: u64, mut visit: impl FnMut(&[u8], &V)) -> u64 {
         let wanted = (cursor % SLOTS as u64) as u16;
 
         let Some(&slot) = self.used.range(wanted..).next() else {
@@ -154,7 +156,7 @@ impl<V> Keyspace<V> {
             return 0;
         };
 
-        match dict.scan(inner, visit) {
+        match dict.scan(inner, |key, value| visit(key, value)) {
             0 => self
                 .used
                 .range(slot + 1..)

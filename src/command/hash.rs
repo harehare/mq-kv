@@ -205,7 +205,7 @@ fn set_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
     for pair in pairs.chunks(2) {
         let (field, value) = (pair[0].clone(), pair[1].clone());
         let kept = keep.then(|| hash.expiry(&field)).flatten();
-        hash.insert(field.clone(), value);
+        hash.insert(&field, &value);
 
         if let Some(at) = at.or(kept) {
             hash.expire_at(&field, at);
@@ -258,7 +258,7 @@ fn get_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
             let Some(hash) = hash.as_deref_mut() else {
                 return Reply::Null;
             };
-            let Some(value) = hash.get(field).cloned() else {
+            let Some(value) = hash.get(field).map(<[u8]>::to_vec) else {
                 return Reply::Null;
             };
 
@@ -311,22 +311,22 @@ fn random_field(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
     };
     let seed = ctx.db.rng.draw();
     let hash = typed!(ctx, key, Hash);
-    let entries: Vec<(&Bytes, &Bytes)> = hash.iter().flat_map(|h| h.iter()).collect();
+    let entries: Vec<(&[u8], &[u8])> = hash.iter().flat_map(|h| h.iter()).collect();
     let picked = sample(entries.len(), count.unwrap_or(1), seed)?;
 
     if count.is_none() {
         return Ok(picked
             .first()
-            .map_or(Reply::Null, |&i| Reply::Bulk(entries[i].0.clone())));
+            .map_or(Reply::Null, |&i| Reply::Bulk(entries[i].0.to_vec())));
     }
 
     let mut items = Vec::new();
 
     for i in picked {
-        items.push(Reply::Bulk(entries[i].0.clone()));
+        items.push(Reply::Bulk(entries[i].0.to_vec()));
 
         if with_values {
-            items.push(Reply::Bulk(entries[i].1.clone()));
+            items.push(Reply::Bulk(entries[i].1.to_vec()));
         }
     }
 
@@ -342,14 +342,14 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             let hash = typed_or_insert!(ctx, key, Hash);
             let added = pairs
                 .chunks(2)
-                .filter(|p| hash.insert(p[0].clone(), p[1].clone()))
+                .filter(|p| hash.insert(&p[0], &p[1]))
                 .count();
             ctx.record(args);
             Ok(Reply::Int(added as i64))
         }
         (C::Hget, [_, key, field]) => Ok(typed!(ctx, key, Hash)
             .and_then(|h| h.get(field))
-            .map_or(Reply::Null, |v| Reply::Bulk(v.clone()))),
+            .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec()))),
         (C::Hexists, [_, key, field]) => Ok(Reply::Int(
             typed!(ctx, key, Hash)
                 .is_some_and(|h| h.contains_key(field))
@@ -396,7 +396,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             let next = current
                 .checked_add(by)
                 .ok_or(Error::Other("ERR increment or decrement would overflow"))?;
-            typed_or_insert!(ctx, key, Hash).update(field.clone(), next.to_string().into_bytes());
+            typed_or_insert!(ctx, key, Hash).update(field, next.to_string().as_bytes());
             ctx.record(args);
             Ok(Reply::Int(next))
         }
@@ -408,7 +408,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             };
             let value = float_sum(current, by)?;
             let hash = typed_or_insert!(ctx, key, Hash);
-            hash.update(field.clone(), value.clone());
+            hash.update(field, &value);
             let expiry = hash.expiry(field);
             ctx.log.hset(key, field, &value);
 
@@ -439,7 +439,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             let hash = typed_or_insert!(ctx, key, Hash);
 
             for pair in pairs.chunks(2) {
-                hash.insert(pair[0].clone(), pair[1].clone());
+                hash.insert(&pair[0], &pair[1]);
             }
 
             ctx.record(args);
@@ -455,7 +455,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
                     let Some(hash) = hash.as_deref_mut() else {
                         return Reply::Null;
                     };
-                    let Some(value) = hash.get(field).cloned() else {
+                    let Some(value) = hash.get(field).map(<[u8]>::to_vec) else {
                         return Reply::Null;
                     };
                     hash.remove(field);
@@ -476,7 +476,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             let absent = !hash.contains_key(field);
 
             if absent {
-                hash.insert(field.clone(), value.clone());
+                hash.insert(field, value);
                 ctx.record(args);
             }
 
@@ -490,7 +490,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
                     .map(|f| {
                         hash.as_ref()
                             .and_then(|h| h.get(f))
-                            .map_or(Reply::Null, |v| Reply::Bulk(v.clone()))
+                            .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec()))
                     })
                     .collect(),
             ))
@@ -503,7 +503,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         (C::Hscan, [_, key, cursor, options @ ..]) => {
             let hash = typed!(ctx, key, Hash);
             let table = hash.as_ref().map(|h| h.table());
-            Ok(ScanArgs::parse(cursor, options)?.run(table, |v| Some(v.clone())))
+            Ok(ScanArgs::parse(cursor, options)?.run(table))
         }
         _ => Err(Error::Arity),
     }

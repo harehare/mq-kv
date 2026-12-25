@@ -1,12 +1,12 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::ops::Bound;
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::collections::{Set, Table};
+use crate::collections::{Name, Set, SortedSet, Table};
 use crate::eviction::{Access, Rng};
 use crate::keyspace::Keyspace;
+use crate::list::List;
 
 /// A binary-safe string.
 pub type Bytes = Vec<u8>;
@@ -47,144 +47,48 @@ pub enum End {
     Highest,
 }
 
-/// Members ordered by score.
-#[derive(Clone, Default)]
-pub struct SortedSet {
-    scores: Table<Score>,
-    order: BTreeSet<(Score, Bytes)>,
-}
-
-impl SortedSet {
-    /// Returns `true` if `member` is new.
-    pub fn insert(&mut self, member: Bytes, score: f64) -> bool {
-        // -0.0 sorts apart from 0.0 under `total_cmp`.
-        let score = Score(if score == 0.0 { 0.0 } else { score });
-        let old = self.scores.insert(member.clone(), score);
-
-        if let Some(old) = old {
-            self.order.remove(&(old, member.clone()));
-        }
-
-        self.order.insert((score, member));
-        old.is_none()
-    }
-
-    /// Removes a member; false if there was none.
-    pub fn remove(&mut self, member: &[u8]) -> bool {
-        match self.scores.remove(member) {
-            Some(score) => self.order.remove(&(score, member.to_vec())),
-            None => false,
-        }
-    }
-
-    /// The score of a member.
-    pub fn score(&self, member: &[u8]) -> Option<f64> {
-        self.scores.get(member).map(|s| s.0)
-    }
-
-    /// Number of members.
-    pub fn len(&self) -> usize {
-        self.scores.len()
-    }
-
-    /// Whether there are no members.
-    pub fn is_empty(&self) -> bool {
-        self.scores.is_empty()
-    }
-
-    /// The table of scores, for scanning.
-    pub fn table(&self) -> &Table<Score> {
-        &self.scores
-    }
-
-    /// Members from the lowest score to the highest.
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Bytes, f64)> {
-        self.order.iter().map(|(s, m)| (m, s.0))
-    }
-
-    /// Members between two scores, lowest first.
-    pub fn by_score(
-        &self,
-        min: Bound<f64>,
-        max: Bound<f64>,
-    ) -> impl Iterator<Item = (&Bytes, f64)> {
-        let (from, above) = match min {
-            Bound::Included(v) => (v, false),
-            Bound::Excluded(v) => (v, true),
-            Bound::Unbounded => (f64::NEG_INFINITY, false),
-        };
-
-        // -0.0 is stored as 0.0.
-        let from = Score(if from == 0.0 { 0.0 } else { from });
-        self.order
-            .range((from, Bytes::new())..)
-            .map(|(s, m)| (m, s.0))
-            .skip_while(move |&(_, s)| above && s <= from.0)
-            .take_while(move |&(_, s)| match max {
-                Bound::Included(v) => s <= v,
-                Bound::Excluded(v) => s < v,
-                Bound::Unbounded => true,
-            })
-    }
-
-    /// Removes up to `count` members from one end.
-    pub fn pop(&mut self, count: usize, end: End) -> Vec<(Bytes, f64)> {
-        let mut popped = Vec::new();
-
-        while popped.len() < count {
-            let next = match end {
-                End::Lowest => self.order.pop_first(),
-                End::Highest => self.order.pop_last(),
-            };
-
-            let Some((score, member)) = next else {
-                break;
-            };
-
-            self.scores.remove(&member);
-            popped.push((member, score.0));
-        }
-
-        popped
-    }
-}
-
 /// Fields and values, where a field may have its own expiry.
 #[derive(Clone, Default)]
 pub struct Hash {
-    fields: Table<Bytes>,
+    fields: Table<Name>,
+    /// Only while some field has an expiry.
+    expiries: Option<Box<Expiries>>,
+}
+
+#[derive(Clone)]
+struct Expiries {
     /// Absolute times in ms, only for fields that have one.
-    expires: HashMap<Bytes, u64>,
+    times: HashMap<Bytes, u64>,
     /// No field expires before this, so that reads can skip looking.
     earliest: u64,
 }
 
 impl Hash {
     /// Stores a value, dropping the field's expiry. True if the field is new.
-    pub fn insert(&mut self, field: Bytes, value: Bytes) -> bool {
-        self.expires.remove(&field);
-        self.fields.insert(field, value).is_none()
+    pub fn insert(&mut self, field: &[u8], value: &[u8]) -> bool {
+        self.persist(field);
+        self.fields.insert(field, value)
     }
 
     /// Stores a value, keeping the field's expiry.
-    pub fn update(&mut self, field: Bytes, value: Bytes) {
+    pub fn update(&mut self, field: &[u8], value: &[u8]) {
         self.fields.insert(field, value);
     }
 
     /// Removes a field; false if there was none.
     pub fn remove(&mut self, field: &[u8]) -> bool {
-        self.expires.remove(field);
-        self.fields.remove(field).is_some()
+        self.persist(field);
+        self.fields.remove(field)
     }
 
     /// The value of a field.
-    pub fn get(&self, field: &[u8]) -> Option<&Bytes> {
+    pub fn get(&self, field: &[u8]) -> Option<&[u8]> {
         self.fields.get(field)
     }
 
     /// Whether the field exists.
     pub fn contains_key(&self, field: &[u8]) -> bool {
-        self.fields.contains_key(field)
+        self.fields.contains(field)
     }
 
     /// Number of fields.
@@ -198,49 +102,61 @@ impl Hash {
     }
 
     /// The table of fields, for scanning.
-    pub fn table(&self) -> &Table<Bytes> {
+    pub fn table(&self) -> &Table<Name> {
         &self.fields
     }
 
     /// Fields and values, in no particular order.
-    pub fn iter(&self) -> impl Iterator<Item = (&Bytes, &Bytes)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.fields.iter()
     }
 
     /// When the field expires, if it does.
     pub fn expiry(&self, field: &[u8]) -> Option<u64> {
-        self.expires.get(field).copied()
+        self.expiries.as_ref()?.times.get(field).copied()
     }
 
     /// Sets the expiry of an existing field.
     pub fn expire_at(&mut self, field: &[u8], at: u64) {
-        if self.fields.contains_key(field) {
-            if self.expires.is_empty() || at < self.earliest {
-                self.earliest = at;
-            }
-
-            self.expires.insert(field.to_vec(), at);
+        if self.fields.contains(field) {
+            let expiries = self.expiries.get_or_insert_with(|| {
+                Box::new(Expiries {
+                    times: HashMap::new(),
+                    earliest: at,
+                })
+            });
+            expiries.earliest = expiries.earliest.min(at);
+            expiries.times.insert(field.to_vec(), at);
         }
     }
 
     /// Removes the field's expiry; false if it had none.
     pub fn persist(&mut self, field: &[u8]) -> bool {
-        self.expires.remove(field).is_some()
+        let Some(expiries) = &mut self.expiries else {
+            return false;
+        };
+        let had = expiries.times.remove(field).is_some();
+
+        if expiries.times.is_empty() {
+            self.expiries = None;
+        }
+
+        had
     }
 
     /// Whether any field has an expiry.
     pub fn is_volatile(&self) -> bool {
-        !self.expires.is_empty()
+        self.expiries.is_some()
     }
 
     /// Removes the fields whose time has passed, returning them.
     pub fn take_expired(&mut self, now: u64) -> Vec<Bytes> {
-        if self.expires.is_empty() || now < self.earliest {
+        let Some(expiries) = self.expiries.as_ref().filter(|e| now >= e.earliest) else {
             return Vec::new();
-        }
+        };
 
-        let due: Vec<Bytes> = self
-            .expires
+        let due: Vec<Bytes> = expiries
+            .times
             .iter()
             .filter(|&(_, &at)| at <= now)
             .map(|(field, _)| field.clone())
@@ -250,29 +166,34 @@ impl Hash {
             self.remove(field);
         }
 
-        self.earliest = self.expires.values().copied().min().unwrap_or(0);
+        if let Some(expiries) = &mut self.expiries {
+            expiries.earliest = expiries.times.values().copied().min().unwrap_or(0);
+        }
+
         due
     }
 }
 
-/// What a key holds.
+/// What a key holds. All but strings are boxed, as every key pays for the largest.
 #[derive(Clone)]
 pub enum Value {
     /// A string.
     Str(Bytes),
     /// A hash.
-    Hash(Hash),
+    Hash(Box<Hash>),
     /// A list.
-    List(VecDeque<Bytes>),
+    List(Box<List>),
     /// A set.
-    Set(Set),
+    Set(Box<Set>),
     /// A sorted set.
-    ZSet(SortedSet),
+    ZSet(Box<SortedSet>),
     /// A Markdown document.
     Markdown(Box<crate::markdown::Document>),
     /// Agent memory.
     Memory(Box<crate::recall::Memory>),
 }
+
+const _: () = assert!(size_of::<Object>() == 32);
 
 impl Value {
     /// The name `TYPE` replies with.
@@ -351,11 +272,11 @@ impl Db {
     }
 
     /// Sets `key`, dropping any expiry.
-    pub fn set(&mut self, key: Bytes, value: Value, now: u64) {
-        self.expires.remove(key.as_slice());
+    pub fn set(&mut self, key: &[u8], value: Value, now: u64) {
+        self.expires.remove(key);
 
         if matches!(&value, Value::Hash(h) if h.is_volatile()) {
-            self.field_keys.insert(key.clone(), ());
+            self.field_keys.insert(key, ());
         }
 
         let access = Access::new(now);
@@ -382,7 +303,7 @@ impl Db {
                     seen += 1;
 
                     if at <= now {
-                        due.push(k.clone());
+                        due.push(k.to_vec());
                     }
                 });
 
@@ -408,7 +329,7 @@ impl Db {
 
     /// Notes that the hash at `key` has a field with an expiry.
     pub fn watch_fields(&mut self, key: &[u8]) {
-        self.field_keys.insert(key.to_vec(), ());
+        self.field_keys.insert(key, ());
     }
 
     /// Removes the fields of the hash at `key` whose time has passed, and the
@@ -442,7 +363,7 @@ impl Db {
         for _ in 0..EXPIRE_SAMPLE * 10 {
             self.field_cursor = self
                 .field_keys
-                .scan(self.field_cursor, |k, ()| keys.push(k.clone()));
+                .scan(self.field_cursor, |k, ()| keys.push(k.to_vec()));
 
             if keys.len() >= EXPIRE_SAMPLE || self.field_cursor == 0 {
                 break;

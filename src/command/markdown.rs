@@ -33,7 +33,7 @@ pub(super) fn execute(ctx: &mut Context, command: MarkdownCmd, args: &[Bytes]) -
         (C::Set, [_, key, source]) => {
             let document = Document::parse(text(source)?.to_string()).map_err(Error::Other)?;
             ctx.db
-                .set(key.clone(), Value::Markdown(Box::new(document)), ctx.now);
+                .set(key, Value::Markdown(Box::new(document)), ctx.now);
             ctx.record(args);
             Ok(Reply::ok())
         }
@@ -81,7 +81,7 @@ pub(super) fn execute(ctx: &mut Context, command: MarkdownCmd, args: &[Bytes]) -
                 Some(d) => **d = document,
                 None => ctx
                     .db
-                    .set(key.clone(), Value::Markdown(Box::new(document)), ctx.now),
+                    .set(key, Value::Markdown(Box::new(document)), ctx.now),
             }
 
             ctx.record(args);

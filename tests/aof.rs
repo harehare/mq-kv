@@ -182,8 +182,8 @@ fn dump(db: &Db) -> Vec<String> {
                     notes
                 }
                 Value::Hash(h) => h.iter().map(|(f, v)| text(f) + "=" + &text(v)).collect(),
-                Value::List(l) => l.iter().map(|v| text(v)).collect(),
-                Value::Set(s) => s.iter().map(|v| text(v)).collect(),
+                Value::List(l) => l.iter().map(&text).collect(),
+                Value::Set(s) => s.iter().map(&text).collect(),
                 Value::ZSet(z) => z.iter().map(|(m, s)| format!("{}={s}", text(m))).collect(),
             };
 

@@ -80,7 +80,7 @@ fn random_key(ctx: &mut Context) -> Reply {
     loop {
         let draw = ctx.db.rng.draw();
 
-        let Some(key) = ctx.db.dict.random(draw).cloned() else {
+        let Some(key) = ctx.db.dict.random(draw).map(<[u8]>::to_vec) else {
             return Reply::Null;
         };
 
@@ -134,7 +134,7 @@ fn all_keys(ctx: &Context, pattern: &[u8]) -> Reply {
     loop {
         cursor = ctx.db.dict.scan(cursor, |k, _| {
             if glob::matches(pattern, k) && !ctx.db.is_expired(k, ctx.now) {
-                keys.push(k.clone());
+                keys.push(k.to_vec());
             }
         });
 
@@ -188,7 +188,7 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
             seen += 1;
 
             if pattern.is_none_or(|p| glob::matches(p, k)) && !ctx.db.is_expired(k, ctx.now) {
-                keys.push(Reply::Bulk(k.clone()));
+                keys.push(Reply::Bulk(k.to_vec()));
             }
         });
 
@@ -241,10 +241,10 @@ fn copy(ctx: &mut Context, args: &[Bytes]) -> Result {
         return Ok(Reply::Int(0));
     };
     let at = ctx.db.expires.peek(from.as_slice()).copied();
-    ctx.db.set(to.clone(), value, ctx.now);
+    ctx.db.set(to, value, ctx.now);
 
     if let Some(at) = at {
-        ctx.db.expires.insert(to.clone(), at);
+        ctx.db.expires.insert(to, at);
     }
 
     ctx.record(args);
@@ -279,10 +279,10 @@ fn rename(ctx: &mut Context, args: &[Bytes], target: Target) -> Result {
         let at = ctx.db.expires.peek(from.as_slice()).copied();
 
         if let Some(value) = ctx.db.remove(from) {
-            ctx.db.set(to.clone(), value, ctx.now);
+            ctx.db.set(to, value, ctx.now);
 
             if let Some(at) = at {
-                ctx.db.expires.insert(to.clone(), at);
+                ctx.db.expires.insert(to, at);
             }
         }
 
@@ -361,7 +361,7 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
         ctx.db.remove(key);
         ctx.log.del(key);
     } else {
-        ctx.db.expires.insert(key.clone(), at);
+        ctx.db.expires.insert(key, at);
         ctx.log.expire_at(key, at);
     }
 

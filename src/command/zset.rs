@@ -6,8 +6,8 @@ use super::{
 use std::collections::HashMap;
 use std::ops::Bound;
 
-use crate::collections::SMALL;
-use crate::db::{Bytes, End, SortedSet, Value};
+use crate::collections::{SMALL, SortedSet};
+use crate::db::{Bytes, End, Value};
 use crate::resp::Reply;
 
 /// Spells a score as Valkey does.
@@ -178,7 +178,7 @@ fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, rest: &[Bytes]) -> Result
             continue;
         }
 
-        typed_or_insert!(ctx, key, ZSet).insert(member.clone(), score);
+        typed_or_insert!(ctx, key, ZSet).insert(member, score);
 
         match old {
             None => added += 1,
@@ -308,7 +308,7 @@ fn select(
     let (offset, count) = limit.unwrap_or((0, -1));
     let count = usize::try_from(count).unwrap_or(usize::MAX);
 
-    let found: Vec<(&Bytes, f64)> = match by {
+    let found: Vec<(&[u8], f64)> = match by {
         By::Rank => {
             let (start, stop) = (parse_int(start)?, parse_int(stop)?);
             typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
@@ -338,9 +338,7 @@ fn select(
 
             match (typed!(ctx, key, ZSet), min, max) {
                 (Some(z), Some(min), Some(max)) => {
-                    let within = |m: &Bytes| {
-                        std::ops::RangeBounds::<[u8]>::contains(&(min, max), m.as_slice())
-                    };
+                    let within = |m: &[u8]| std::ops::RangeBounds::<[u8]>::contains(&(min, max), m);
                     let mut found: Vec<_> = z.iter().filter(|(m, _)| within(m)).collect();
 
                     if reverse {
@@ -359,7 +357,7 @@ fn select(
             .into_iter()
             .skip(offset)
             .take(count)
-            .map(|(member, score)| (member.clone(), score))
+            .map(|(member, score)| (member.to_vec(), score))
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -412,10 +410,10 @@ fn store_range(ctx: &mut Context, args: &[Bytes]) -> Result {
         let mut set = SortedSet::default();
 
         for (member, score) in found {
-            set.insert(member, score);
+            set.insert(&member, score);
         }
 
-        ctx.db.set(to.clone(), Value::ZSet(set), ctx.now);
+        ctx.db.set(to, Value::ZSet(Box::new(set)), ctx.now);
     }
 
     if existed || size > 0 {
@@ -434,8 +432,7 @@ fn pop_many(ctx: &mut Context, wanted: MultiPop) -> Result {
     };
 
     for key in wanted.keys {
-        let popped =
-            typed!(ctx, key, ZSet).map_or(Vec::new(), |z: &mut SortedSet| z.pop(wanted.count, end));
+        let popped = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| z.pop(wanted.count, end));
 
         if popped.is_empty() {
             continue;
@@ -467,13 +464,13 @@ fn random_member(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
     };
     let seed = ctx.db.rng.draw();
     let set = typed!(ctx, key, ZSet);
-    let members: Vec<(&Bytes, f64)> = set.iter().flat_map(|z| z.iter()).collect();
+    let members: Vec<(&[u8], f64)> = set.iter().flat_map(|z| z.iter()).collect();
     let picked = sample(members.len(), count.unwrap_or(1), seed)?;
 
     if count.is_none() {
         return Ok(picked
             .first()
-            .map_or(Reply::Null, |&i| Reply::Bulk(members[i].0.clone())));
+            .map_or(Reply::Null, |&i| Reply::Bulk(members[i].0.to_vec())));
     }
 
     let mut items = Vec::new();
@@ -595,8 +592,8 @@ fn combine_args(
 fn scores_of(ctx: &mut Context, key: &[u8]) -> std::result::Result<HashMap<Bytes, f64>, Error> {
     Ok(match ctx.value(key) {
         None => HashMap::new(),
-        Some(Value::ZSet(z)) => z.iter().map(|(m, s)| (m.clone(), s)).collect(),
-        Some(Value::Set(s)) => s.iter().map(|m| (m.clone(), 1.0)).collect(),
+        Some(Value::ZSet(z)) => z.iter().map(|(m, s)| (m.to_vec(), s)).collect(),
+        Some(Value::Set(s)) => s.iter().map(|m| (m.to_vec(), 1.0)).collect(),
         Some(_) => return Err(Error::WrongType),
     })
 }
@@ -646,7 +643,7 @@ fn combine(
     let mut sorted = SortedSet::default();
 
     for (member, score) in result {
-        sorted.insert(member, score);
+        sorted.insert(&member, score);
     }
 
     Ok(sorted)
@@ -677,7 +674,7 @@ fn store(
     let existed = ctx.db.remove(to).is_some();
 
     if size > 0 {
-        ctx.db.set(to.clone(), Value::ZSet(result), ctx.now);
+        ctx.db.set(to, Value::ZSet(Box::new(result)), ctx.now);
     }
 
     if existed || size > 0 {
@@ -695,7 +692,7 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes], end: End) -> Result {
         _ => return Err(Error::Syntax),
     };
 
-    let popped = typed!(ctx, key, ZSet).map_or(Vec::new(), |z: &mut SortedSet| z.pop(count, end));
+    let popped = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| z.pop(count, end));
     let mut items = Vec::new();
 
     for (member, score) in &popped {
@@ -714,7 +711,7 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes], end: End) -> Result {
 /// Pops from the first key that has a member, or nil if none does.
 fn pop_first(ctx: &mut Context, keys: &[Bytes], end: End) -> Result {
     for key in keys {
-        let popped = typed!(ctx, key, ZSet).and_then(|z: &mut SortedSet| z.pop(1, end).pop());
+        let popped = typed!(ctx, key, ZSet).and_then(|z| z.pop(1, end).pop());
 
         let Some((member, score)) = popped else {
             continue;
@@ -816,14 +813,14 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
             let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
                 let (skip, take) = range(start, stop, z.len());
                 let members = z.iter().skip(skip).take(take);
-                members.map(|(m, _)| m.clone()).collect()
+                members.map(|(m, _)| m.to_vec()).collect()
             });
             remove_members(ctx, key, gone, args)
         }
         (C::Zremrangebyscore, [_, key, min, max]) => {
             let (min, max) = (bound(min)?, bound(max)?);
             let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
-                z.by_score(min, max).map(|(m, _)| m.clone()).collect()
+                z.by_score(min, max).map(|(m, _)| m.to_vec()).collect()
             });
             remove_members(ctx, key, gone, args)
         }
@@ -867,7 +864,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
                 return Err(Error::Other("ERR resulting score is not a number (NaN)"));
             }
 
-            typed_or_insert!(ctx, key, ZSet).insert(member.clone(), next);
+            typed_or_insert!(ctx, key, ZSet).insert(member, next);
             ctx.record(args);
             Ok(score_reply(next))
         }
@@ -909,8 +906,13 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
 
                     Ok(scan_page(0, found))
                 }
-                set => Ok(scan.run(set.map(|z| z.table()), |s| {
-                    Some(format_score(s.0).into_bytes())
+                None => Ok(scan_page(0, Vec::new())),
+                Some(z) => Ok(scan.page(|cursor, count, found| {
+                    z.scan(cursor, count, |member, score| {
+                        if scan.matches(member) {
+                            member_reply(found, member, score, true);
+                        }
+                    })
                 })),
             }
         }

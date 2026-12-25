@@ -13,8 +13,10 @@ pub mod eviction;
 /// Glob matching for key and channel patterns.
 pub mod glob;
 pub mod keyspace;
+pub mod list;
 pub mod markdown;
 pub mod memory;
+pub mod pack;
 pub mod recall;
 pub mod replication;
 pub mod resp;

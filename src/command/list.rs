@@ -1,21 +1,11 @@
-use std::collections::VecDeque;
-
 use super::table::ListCmd;
 use super::{
     Context, Error, MultiPop, Result, block_timeout, bulks, parse_int, range, typed,
     typed_or_insert,
 };
 use crate::db::Bytes;
+pub use crate::list::Side;
 use crate::resp::Reply;
-
-/// An end of a list.
-#[derive(Debug, Clone, Copy)]
-pub enum Side {
-    /// The head.
-    Left,
-    /// The tail.
-    Right,
-}
 
 impl Side {
     fn parse(arg: &[u8]) -> std::result::Result<Self, Error> {
@@ -39,20 +29,6 @@ impl Side {
             _ => Self::Right,
         }
     }
-
-    fn push(self, list: &mut VecDeque<Bytes>, item: Bytes) {
-        match self {
-            Self::Left => list.push_front(item),
-            Self::Right => list.push_back(item),
-        }
-    }
-
-    fn pop(self, list: &mut VecDeque<Bytes>) -> Option<Bytes> {
-        match self {
-            Self::Left => list.pop_front(),
-            Self::Right => list.pop_back(),
-        }
-    }
 }
 
 /// Moves one element between lists, or nil if there is none to move.
@@ -64,11 +40,11 @@ fn move_item(ctx: &mut Context, from: &Bytes, to: &Bytes, take: Side, put: Side)
     // Before anything is taken, so that a wrong type loses nothing.
     typed!(ctx, to, List);
 
-    let Some(item) = typed!(ctx, from, List).and_then(|list| take.pop(list)) else {
+    let Some(item) = typed!(ctx, from, List).and_then(|list| list.pop(take)) else {
         return Ok(Reply::Null);
     };
 
-    put.push(typed_or_insert!(ctx, to, List), item.clone());
+    typed_or_insert!(ctx, to, List).push(put, &item);
     // After the push, so that rotating a list of one keeps its expiry.
     ctx.remove_if_empty(from);
     ctx.log.lmove(from, to, take, put);
@@ -78,7 +54,7 @@ fn move_item(ctx: &mut Context, from: &Bytes, to: &Bytes, take: Side, put: Side)
 /// Pops from the first key that has an element, or nil if none does.
 fn pop_first(ctx: &mut Context, keys: &[Bytes], side: Side) -> Result {
     for key in keys {
-        let Some(item) = typed!(ctx, key, List).and_then(|list| side.pop(list)) else {
+        let Some(item) = typed!(ctx, key, List).and_then(|list| list.pop(side)) else {
             continue;
         };
 
@@ -102,7 +78,7 @@ fn pop_many(ctx: &mut Context, wanted: MultiPop) -> Result {
         let Some(list) = typed!(ctx, key, List) else {
             continue;
         };
-        let popped: Vec<Bytes> = std::iter::from_fn(|| side.pop(list))
+        let popped: Vec<Bytes> = std::iter::from_fn(|| list.pop(side))
             .take(wanted.count)
             .collect();
 
@@ -157,13 +133,20 @@ fn position(ctx: &mut Context, key: &Bytes, item: &[u8], options: &[Bytes]) -> R
             Some(n) => n,
         };
         let skip = rank.unsigned_abs() as usize - 1;
+        let mut ends = list.iter();
         found = (0..looked)
             // A negative rank searches from the tail.
-            .map(|i| if rank > 0 { i } else { len - 1 - i })
-            .filter(|&i| list[i] == item)
+            .filter_map(|i| {
+                Some(if rank > 0 {
+                    (i, ends.next()?)
+                } else {
+                    (len - 1 - i, ends.next_back()?)
+                })
+            })
+            .filter(|&(_, held)| held == item)
             .skip(skip)
             .take(wanted)
-            .map(|i| Reply::Int(i as i64))
+            .map(|(i, _)| Reply::Int(i as i64))
             .collect();
     }
 
@@ -183,7 +166,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
             let list = typed_or_insert!(ctx, key, List);
 
             for item in items {
-                side.push(list, item.clone());
+                list.push(side, item);
             }
 
             let len = list.len();
@@ -209,7 +192,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
                 });
             };
 
-            let popped: Vec<Bytes> = std::iter::from_fn(|| side.pop(list))
+            let popped: Vec<Bytes> = std::iter::from_fn(|| list.pop(side))
                 .take(count.unwrap_or(1))
                 .collect();
             if !popped.is_empty() {
@@ -230,7 +213,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
             };
 
             for item in items {
-                side.push(list, item.clone());
+                list.push(side, item);
             }
 
             let len = list.len();
@@ -252,7 +235,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
                 return Ok(Reply::Int(-1));
             };
 
-            list.insert(at + after, item.clone());
+            list.insert(at + after, item);
             let len = list.len();
             ctx.record(args);
             Ok(Reply::Int(len as i64))
@@ -296,14 +279,16 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
 
                     l.get(usize::try_from(i).ok()?)
                 })
-                .map_or(Reply::Null, |v| Reply::Bulk(v.clone())))
+                .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec())))
         }
         (C::Lrange, [_, key, start, stop]) => {
             let (start, stop) = (parse_int(start)?, parse_int(stop)?);
             Ok(
                 typed!(ctx, key, List).map_or(Reply::Array(Vec::new()), |l| {
                     let (skip, take) = range(start, stop, l.len());
-                    bulks(l.iter().skip(skip).take(take))
+                    let mut items = Vec::with_capacity(take);
+                    items.extend(l.range(skip, take).map(|item| Reply::Bulk(item.to_vec())));
+                    Reply::Array(items)
                 }),
             )
         }
@@ -320,8 +305,10 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
                 index
             };
 
-            let slot = usize::try_from(i).ok().and_then(|i| list.get_mut(i));
-            *slot.ok_or(Error::Other("ERR index out of range"))? = item.clone();
+            if !usize::try_from(i).is_ok_and(|i| list.set(i, item)) {
+                return Err(Error::Other("ERR index out of range"));
+            }
+
             ctx.record(args);
             Ok(Reply::ok())
         }
@@ -339,7 +326,11 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
                 n => n.unsigned_abs() as usize,
             };
 
-            let mut found: Vec<usize> = (0..list.len()).filter(|&i| list[i] == *item).collect();
+            let mut found: Vec<usize> = list
+                .iter()
+                .enumerate()
+                .filter_map(|(i, held)| (held == item).then_some(i))
+                .collect();
 
             if count < 0 {
                 found.reverse();
@@ -347,15 +338,12 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
 
             found.truncate(limit);
             found.sort_unstable();
-            let mut next = found.iter().peekable();
-            let mut at = 0;
-            list.retain(|_| {
-                let remove = next.next_if_eq(&&at).is_some();
-                at += 1;
-                !remove
-            });
 
             if !found.is_empty() {
+                let mut next = found.iter().peekable();
+                let kept = list.iter().enumerate();
+                let kept = kept.filter(|(i, _)| next.next_if_eq(&i).is_none());
+                **list = kept.map(|(_, held)| held).collect();
                 ctx.remove_if_empty(key);
                 ctx.record(args);
             }
@@ -367,8 +355,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
 
             if let Some(list) = typed!(ctx, key, List) {
                 let (skip, take) = range(start, stop, list.len());
-                list.truncate(skip + take);
-                list.drain(..skip);
+                list.trim(skip, take);
                 ctx.remove_if_empty(key);
                 ctx.record(args);
             }

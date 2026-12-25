@@ -37,7 +37,7 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
         return;
     }
 
-    let one = |item: &Bytes| [Some(item.clone()), None];
+    let one = |item: &[u8]| [Some(item.to_vec()), None];
 
     match &object.value {
         Value::Str(v) => {
@@ -57,14 +57,14 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
         }
         Value::Markdown(d) => command(out, "MD.SET", key, vec![d.source().as_bytes().to_vec()]),
         Value::Hash(h) => {
-            let live = |f: &Bytes| h.expiry(f).is_none_or(|at| at > now);
+            let live = |f: &[u8]| h.expiry(f).is_none_or(|at| at > now);
             batched(
                 out,
                 "HSET",
                 key,
                 h.iter()
                     .filter(|(f, _)| live(f))
-                    .map(|(f, v)| [Some(f.clone()), Some(v.clone())]),
+                    .map(|(f, v)| [Some(f.to_vec()), Some(v.to_vec())]),
             );
 
             for (field, _) in h.iter().filter(|(f, _)| live(f)) {
@@ -73,7 +73,7 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
                         at.to_string().into_bytes(),
                         b"FIELDS".to_vec(),
                         b"1".to_vec(),
-                        field.clone(),
+                        field.to_vec(),
                     ];
                     command(out, "HPEXPIREAT", key, rest);
                 }
@@ -86,7 +86,7 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
             "ZADD",
             key,
             z.iter()
-                .map(|(m, s)| [Some(s.to_string().into_bytes()), Some(m.clone())]),
+                .map(|(m, s)| [Some(s.to_string().into_bytes()), Some(m.to_vec())]),
         ),
     }
 

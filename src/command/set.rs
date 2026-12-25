@@ -9,14 +9,14 @@ fn combine(ctx: &mut Context, command: SetCmd, keys: &[Bytes]) -> std::result::R
 
     for key in keys {
         let set = typed!(ctx, key, Set);
-        let has = |m: &Bytes| set.as_ref().is_some_and(|s| s.contains(m));
+        let has = |m: &[u8]| set.as_ref().is_some_and(|s| s.contains(m));
 
         match &mut result {
-            None => result = Some(set.map(|s| s.clone()).unwrap_or_default()),
+            None => result = Some(set.map(|s| Set::clone(s)).unwrap_or_default()),
             Some(r) => match command {
-                SetCmd::Sinter | SetCmd::Sinterstore => r.retain(has),
-                SetCmd::Sdiff | SetCmd::Sdiffstore => r.retain(|m| !has(m)),
-                _ => r.extend(set.iter().flat_map(|s| s.iter().cloned())),
+                SetCmd::Sinter | SetCmd::Sinterstore => *r = r.iter().filter(|m| has(m)).collect(),
+                SetCmd::Sdiff | SetCmd::Sdiffstore => *r = r.iter().filter(|m| !has(m)).collect(),
+                _ => r.extend(set.iter().flat_map(|s| s.iter())),
             },
         }
     }
@@ -30,7 +30,7 @@ fn store(ctx: &mut Context, command: SetCmd, to: &Bytes, args: &[Bytes]) -> Resu
     let existed = ctx.db.remove(to).is_some();
 
     if size > 0 {
-        ctx.db.set(to.clone(), Value::Set(result), ctx.now);
+        ctx.db.set(to, Value::Set(Box::new(result)), ctx.now);
     }
 
     if existed || size > 0 {
@@ -59,7 +59,7 @@ fn move_member(ctx: &mut Context, from: &Bytes, to: &Bytes, args: &[Bytes]) -> R
             set.remove(member);
         }
 
-        typed_or_insert!(ctx, to, Set).insert(member.clone());
+        typed_or_insert!(ctx, to, Set).insert(member);
         ctx.remove_if_empty(from);
         ctx.record(args);
     }
@@ -89,7 +89,7 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
             let skip = start as usize % set.len();
             // Twice over, to wrap around.
             let members = set.iter().chain(set.iter());
-            popped = members.skip(skip).take(take).cloned().collect();
+            popped = members.skip(skip).take(take).map(<[u8]>::to_vec).collect();
 
             for member in &popped {
                 set.remove(member);
@@ -117,7 +117,7 @@ fn random_member(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
     };
     let seed = ctx.db.rng.draw();
     let set = typed!(ctx, key, Set);
-    let members: Vec<&Bytes> = set.iter().flat_map(|s| s.iter()).collect();
+    let members: Vec<&[u8]> = set.iter().flat_map(|s| s.iter()).collect();
     let picked = sample(members.len(), count.unwrap_or(1), seed)?;
     let picked = picked.into_iter().map(|i| members[i]);
 
@@ -126,7 +126,7 @@ fn random_member(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
         None => picked
             .into_iter()
             .next()
-            .map_or(Reply::Null, |m| Reply::Bulk(m.clone())),
+            .map_or(Reply::Null, |m| Reply::Bulk(m.to_vec())),
     })
 }
 
@@ -162,7 +162,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
     match (command, args) {
         (C::Sadd, [_, key, members @ ..]) => {
             let set = typed_or_insert!(ctx, key, Set);
-            let added = members.iter().filter(|m| set.insert((*m).clone())).count();
+            let added = members.iter().filter(|m| set.insert(m)).count();
 
             if added > 0 {
                 ctx.record(args);
@@ -217,7 +217,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         (C::Sscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, Set);
             let table = set.as_ref().map(|s| s.table());
-            Ok(ScanArgs::parse(cursor, options)?.run(table, |()| None))
+            Ok(ScanArgs::parse(cursor, options)?.run(table))
         }
         _ => Err(Error::Arity),
     }

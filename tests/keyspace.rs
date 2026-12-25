@@ -20,7 +20,7 @@ fn agrees_with_std_hash_map() {
         let k = key(i.wrapping_mul(2_654_435_761) % 500);
 
         if (i / 2000) % 2 == 0 && i % 4 != 0 {
-            assert_eq!(space.insert(k.clone(), i), model.insert(k, i));
+            assert_eq!(space.insert(&k, i), model.insert(k, i));
         } else {
             assert_eq!(space.remove(&k), model.remove(&k));
         }
@@ -38,7 +38,7 @@ fn scan_sees_every_stable_key_while_slots_come_and_go() {
     let mut space = Keyspace::default();
 
     for i in 0..300 {
-        space.insert(key(i), ());
+        space.insert(&key(i), ());
     }
 
     let mut seen = HashSet::new();
@@ -47,7 +47,7 @@ fn scan_sees_every_stable_key_while_slots_come_and_go() {
     for step in 0.. {
         assert!(step < 100_000, "scan did not finish");
         cursor = space.scan(cursor, |k, _| {
-            seen.insert(k.clone());
+            seen.insert(k.to_vec());
         });
 
         if cursor == 0 {
@@ -55,7 +55,7 @@ fn scan_sees_every_stable_key_while_slots_come_and_go() {
         }
 
         if step % 64 < 32 {
-            space.insert(key(extra), ());
+            space.insert(&key(extra), ());
             extra += 1;
         } else if extra > 1000 {
             extra -= 1;

@@ -17,7 +17,7 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
             let absent = ctx.value(key).is_none();
 
             if absent {
-                ctx.db.set(key.clone(), Value::Str(value.clone()), ctx.now);
+                ctx.db.set(key, Value::Str(value.clone()), ctx.now);
                 ctx.record(args);
             }
 
@@ -65,8 +65,7 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
         )),
         (C::Mset, [_, pairs @ ..]) if pairs.len() % 2 == 0 => {
             for pair in pairs.chunks(2) {
-                ctx.db
-                    .set(pair[0].clone(), Value::Str(pair[1].clone()), ctx.now);
+                ctx.db.set(&pair[0], Value::Str(pair[1].clone()), ctx.now);
             }
 
             ctx.record(args);
@@ -78,8 +77,7 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
             }
 
             for pair in pairs.chunks(2) {
-                ctx.db
-                    .set(pair[0].clone(), Value::Str(pair[1].clone()), ctx.now);
+                ctx.db.set(&pair[0], Value::Str(pair[1].clone()), ctx.now);
             }
 
             ctx.record(args);
@@ -171,7 +169,7 @@ fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
             ctx.log.del(key);
         }
         Some(at) => {
-            ctx.db.expires.insert(key.clone(), at);
+            ctx.db.expires.insert(key, at);
             ctx.log.expire_at(key, at);
         }
     }
@@ -203,7 +201,7 @@ fn add_float(ctx: &mut Context, key: &Bytes, by: &[u8]) -> Result {
 
     match typed!(ctx, key, Str) {
         Some(v) => v.clone_from(&value),
-        None => ctx.db.set(key.clone(), Value::Str(value.clone()), ctx.now),
+        None => ctx.db.set(key, Value::Str(value.clone()), ctx.now),
     }
 
     let expire_at = ctx.db.expires.peek(key.as_slice()).copied();
@@ -393,10 +391,10 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
         Expiry::At(at) => Some(at),
     };
 
-    ctx.db.set(key.clone(), Value::Str(value.clone()), ctx.now);
+    ctx.db.set(key, Value::Str(value.clone()), ctx.now);
 
     if let Some(at) = expire_at {
-        ctx.db.expires.insert(key.clone(), at);
+        ctx.db.expires.insert(key, at);
     }
 
     ctx.log.set(key, value, expire_at);
@@ -421,7 +419,7 @@ fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, by: i64) -> Result {
         None => {
             let next = sum(0)?;
             let value = Value::Str(next.to_string().into_bytes());
-            ctx.db.set(key.clone(), value, ctx.now);
+            ctx.db.set(key, value, ctx.now);
             next
         }
     };
@@ -441,7 +439,7 @@ fn append(ctx: &mut Context, args: &[Bytes], key: &Bytes, tail: &[u8]) -> Result
             v.len()
         }
         None => {
-            ctx.db.set(key.clone(), Value::Str(tail.to_vec()), ctx.now);
+            ctx.db.set(key, Value::Str(tail.to_vec()), ctx.now);
             tail.len()
         }
     };

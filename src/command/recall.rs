@@ -44,8 +44,7 @@ fn duration(arg: &[u8]) -> std::result::Result<u64, Error> {
 
 fn open<'a>(ctx: &'a mut Context, key: &Bytes) -> std::result::Result<&'a mut Memory, Error> {
     if ctx.value(key).is_none() {
-        ctx.db
-            .set(key.clone(), Value::Memory(Box::default()), ctx.now);
+        ctx.db.set(key, Value::Memory(Box::default()), ctx.now);
     }
 
     match ctx.value(key) {

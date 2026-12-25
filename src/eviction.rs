@@ -151,7 +151,9 @@ pub fn victim(db: &mut Db, policy: Policy, now: u64) -> Option<Bytes> {
             db.dict.random(random)
         };
 
-        let Some(key) = key.cloned() else { break };
+        let Some(key) = key.map(<[u8]>::to_vec) else {
+            break;
+        };
         let object = db.dict.peek(&key)?;
 
         let rank = match policy {
