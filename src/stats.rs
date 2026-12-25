@@ -1,6 +1,6 @@
-//! Counters and the slow command log.
+//! Counters, the command logs and the latency monitor.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::command::table::{COMMANDS, Spec};
 use crate::db::now_ms;
@@ -9,20 +9,67 @@ use crate::db::now_ms;
 const MAX_ARGS: usize = 32;
 const MAX_ARG: usize = 128;
 
-/// One entry of the slow log.
-pub struct Slow {
+/// What a command was logged for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LogKind {
+    /// It took long. This is the slow log.
+    Slow,
+    /// It was sent with many bytes.
+    LargeRequest,
+    /// It was answered with many bytes.
+    LargeReply,
+}
+
+impl LogKind {
+    /// The name `COMMANDLOG` knows it by.
+    pub fn parse(name: &[u8]) -> Option<Self> {
+        match name.to_ascii_lowercase().as_slice() {
+            b"slow" => Some(Self::Slow),
+            b"large-request" => Some(Self::LargeRequest),
+            b"large-reply" => Some(Self::LargeReply),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of a command log.
+pub struct Entry {
     /// Position in the log, ever increasing.
     pub id: u64,
     /// When it ran, in ms.
     pub at: u64,
-    /// How long it took, in microseconds.
-    pub micros: u64,
+    /// What put it there: microseconds, or bytes.
+    pub value: u64,
     /// The command, possibly shortened.
     pub args: Vec<Vec<u8>>,
     /// The client's address.
     pub addr: String,
     /// The client's name.
     pub name: String,
+}
+
+/// The latest entries of one kind.
+#[derive(Default)]
+pub struct CommandLog {
+    /// Newest first.
+    pub entries: VecDeque<Entry>,
+    next: u64,
+}
+
+/// Samples of one event kept by the latency monitor.
+const SAMPLES: usize = 160;
+
+/// Times something took at least `latency-monitor-threshold`.
+#[derive(Default)]
+pub struct Latency {
+    /// The second, and the longest in it in ms; oldest first.
+    pub samples: VecDeque<(u64, u64)>,
+    /// The longest ever, in ms.
+    pub max: u64,
+    /// All of them together, in ms.
+    pub sum: u64,
+    /// How many there were.
+    pub count: u64,
 }
 
 /// Counters for `INFO`.
@@ -44,19 +91,59 @@ pub struct Stats {
     pub evicted: u64,
     /// Calls and microseconds, indexed like `COMMANDS`.
     per_command: Vec<(u64, u64)>,
-    /// Newest first.
-    pub slow: VecDeque<Slow>,
-    next_slow: u64,
+    logs: [CommandLog; 3],
+    /// By the name of the event.
+    pub latency: BTreeMap<&'static str, Latency>,
 }
 
-/// The part of `args` worth keeping, without any password.
-pub fn summarize(command: &str, args: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let secret_from = match command {
+/// From which argument on there may be a password.
+fn secret_from(command: &str, args: &[Vec<u8>]) -> usize {
+    match command {
         "AUTH" | "HELLO" => 1,
         "ACL" => 3,
         "CONFIG" if args.iter().any(|a| a.eq_ignore_ascii_case(b"requirepass")) => 2,
         _ => usize::MAX,
-    };
+    }
+}
+
+/// The line `MONITOR` shows for a command.
+pub fn monitor_line(micros: u128, addr: &str, command: &str, args: &[Vec<u8>]) -> String {
+    let secret = secret_from(command, args);
+    let mut line = format!(
+        "{}.{:06} [0 {addr}]",
+        micros / 1_000_000,
+        micros % 1_000_000
+    );
+
+    for (i, arg) in args.iter().enumerate() {
+        let arg: &[u8] = if i >= secret { b"(redacted)" } else { arg };
+        line.push_str(" \"");
+
+        for &byte in arg {
+            match byte {
+                b'\\' | b'"' => {
+                    line.push('\\');
+                    line.push(char::from(byte));
+                }
+                b'\n' => line.push_str("\\n"),
+                b'\r' => line.push_str("\\r"),
+                b'\t' => line.push_str("\\t"),
+                0x07 => line.push_str("\\a"),
+                0x08 => line.push_str("\\b"),
+                b' '..=b'~' => line.push(char::from(byte)),
+                _ => line.push_str(&format!("\\x{byte:02x}")),
+            }
+        }
+
+        line.push('"');
+    }
+
+    line
+}
+
+/// The part of `args` worth keeping, without any password.
+pub fn summarize(command: &str, args: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let secret_from = secret_from(command, args);
 
     args.iter()
         .take(MAX_ARGS)
@@ -98,12 +185,37 @@ impl Stats {
             .map(|(spec, &(calls, micros))| (spec.name, calls, micros))
     }
 
-    /// Adds to the slow log, keeping at most `keep` entries.
-    pub fn add_slow(&mut self, mut slow: Slow, keep: usize) {
-        slow.id = self.next_slow;
-        self.next_slow += 1;
-        self.slow.push_front(slow);
-        self.slow.truncate(keep);
+    /// The log of `kind`.
+    pub fn log(&mut self, kind: LogKind) -> &mut CommandLog {
+        &mut self.logs[kind as usize]
+    }
+
+    /// Adds to a command log, keeping at most `keep` entries.
+    pub fn add_entry(&mut self, kind: LogKind, mut entry: Entry, keep: usize) {
+        let log = self.log(kind);
+        entry.id = log.next;
+        log.next += 1;
+        log.entries.push_front(entry);
+        log.entries.truncate(keep);
+    }
+
+    /// Notes that `event` took `ms` in the second `at`.
+    pub fn add_latency(&mut self, event: &'static str, at: u64, ms: u64) {
+        let series = self.latency.entry(event).or_default();
+        series.max = series.max.max(ms);
+        series.sum += ms;
+        series.count += 1;
+
+        match series.samples.back_mut() {
+            Some((second, longest)) if *second == at => *longest = (*longest).max(ms),
+            _ => {
+                if series.samples.len() == SAMPLES {
+                    series.samples.pop_front();
+                }
+
+                series.samples.push_back((at, ms));
+            }
+        }
     }
 
     /// Zeroes the counters.

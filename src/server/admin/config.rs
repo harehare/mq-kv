@@ -7,6 +7,7 @@ use crate::eviction::Policy;
 use crate::glob::matches;
 use crate::resp::Reply;
 use crate::server::notify;
+use crate::stats::LogKind;
 
 type Change = Box<dyn FnOnce(&mut Store)>;
 
@@ -30,6 +31,31 @@ impl Store {
             ("timeout", c.idle_timeout.to_string()),
             ("slowlog-log-slower-than", c.slower_than.to_string()),
             ("slowlog-max-len", c.slowlog_max.to_string()),
+            (
+                "commandlog-execution-slower-than",
+                c.slower_than.to_string(),
+            ),
+            (
+                "commandlog-slow-execution-max-len",
+                c.slowlog_max.to_string(),
+            ),
+            (
+                "commandlog-request-larger-than",
+                c.request_larger_than.to_string(),
+            ),
+            (
+                "commandlog-large-request-max-len",
+                c.large_request_max.to_string(),
+            ),
+            (
+                "commandlog-reply-larger-than",
+                c.reply_larger_than.to_string(),
+            ),
+            (
+                "commandlog-large-reply-max-len",
+                c.large_reply_max.to_string(),
+            ),
+            ("latency-monitor-threshold", c.latency_threshold.to_string()),
             ("notify-keyspace-events", notify::describe(c.notify)),
             ("save", String::new()),
             ("min-replicas-to-write", c.min_replicas.to_string()),
@@ -132,16 +158,42 @@ impl Store {
                 let n = number()?;
                 Box::new(move |s| s.config.idle_timeout = n)
             }
-            "slowlog-log-slower-than" => {
+            "slowlog-log-slower-than" | "commandlog-execution-slower-than" => {
                 let n: i64 = value.parse().ok()?;
                 Box::new(move |s| s.config.slower_than = n)
             }
-            "slowlog-max-len" => {
+            "slowlog-max-len" | "commandlog-slow-execution-max-len" => {
                 let n = usize::try_from(number()?).ok().filter(|&n| n <= 100_000)?;
                 Box::new(move |s| {
                     s.config.slowlog_max = n;
-                    s.stats.slow.truncate(n);
+                    s.stats.log(LogKind::Slow).entries.truncate(n);
                 })
+            }
+            "commandlog-request-larger-than" => {
+                let n: i64 = value.parse().ok()?;
+                Box::new(move |s| s.config.request_larger_than = n)
+            }
+            "commandlog-reply-larger-than" => {
+                let n: i64 = value.parse().ok()?;
+                Box::new(move |s| s.config.reply_larger_than = n)
+            }
+            "commandlog-large-request-max-len" => {
+                let n = usize::try_from(number()?).ok().filter(|&n| n <= 100_000)?;
+                Box::new(move |s| {
+                    s.config.large_request_max = n;
+                    s.stats.log(LogKind::LargeRequest).entries.truncate(n);
+                })
+            }
+            "commandlog-large-reply-max-len" => {
+                let n = usize::try_from(number()?).ok().filter(|&n| n <= 100_000)?;
+                Box::new(move |s| {
+                    s.config.large_reply_max = n;
+                    s.stats.log(LogKind::LargeReply).entries.truncate(n);
+                })
+            }
+            "latency-monitor-threshold" => {
+                let n = number()?;
+                Box::new(move |s| s.config.latency_threshold = n)
             }
             "requirepass" => {
                 let password = value.to_string();

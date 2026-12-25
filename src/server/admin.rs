@@ -56,6 +56,12 @@ impl Store {
                 ])
             }
             ServerCmd::Slowlog => self.slowlog(args),
+            ServerCmd::Commandlog => self.commandlog(args),
+            ServerCmd::Latency => self.latency(args),
+            ServerCmd::Monitor => {
+                self.pubsub.monitor(id);
+                Reply::ok()
+            }
             ServerCmd::Save => self.save(),
             ServerCmd::Bgsave => self.background_save(),
             ServerCmd::Lastsave => Reply::count(self.backups.last_saved() / 1000),

@@ -76,6 +76,16 @@ pub struct Config {
     pub slower_than: i64,
     /// Slow commands remembered.
     pub slowlog_max: usize,
+    /// Bytes from which a command is logged for what it was sent with, or -1.
+    pub request_larger_than: i64,
+    /// Entries of that log.
+    pub large_request_max: usize,
+    /// Bytes from which a command is logged for its reply, or -1.
+    pub reply_larger_than: i64,
+    /// Entries of that log.
+    pub large_reply_max: usize,
+    /// Milliseconds from which the latency monitor notes something, or 0.
+    pub latency_threshold: u64,
     /// Where `ACL SAVE` writes.
     pub acl_file: Option<PathBuf>,
     /// How to authenticate to a primary.
@@ -121,6 +131,11 @@ impl Default for Config {
             prefetch_from: 200_000,
             slower_than: 10_000,
             slowlog_max: 128,
+            request_larger_than: 1024 * 1024,
+            large_request_max: 128,
+            reply_larger_than: 1024 * 1024,
+            large_reply_max: 128,
+            latency_threshold: 0,
             acl_file: None,
             primary: Credentials::default(),
             min_replicas: 0,

@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::replica::join_address;
 use super::{ClientId, Close, Store, resp3};
@@ -12,7 +13,7 @@ use crate::command::table::{
 };
 use crate::db::Bytes;
 use crate::resp::{Args, Protocol, Reply};
-use crate::stats::{self, Slow};
+use crate::stats::{self, Entry, LogKind};
 
 /// Commands looked at together, so that their keys are loaded at the same time.
 const BATCH: usize = 16;
@@ -95,14 +96,14 @@ impl Store {
         self.serve_blocked();
 
         // Reading the clock costs enough to skip when the slow log is off.
-        let micros = if self.config.slower_than >= 0 {
+        let micros = if self.config.slower_than >= 0 || self.config.latency_threshold > 0 {
             self.clock.lap()
         } else {
             0
         };
 
         self.stats.count(&spec, micros);
-        self.log_if_slow(id, &spec, &args, micros);
+        self.note_outliers(id, &spec, &args, reply.as_ref(), micros);
         Ok(reply)
     }
 
@@ -267,8 +268,34 @@ impl Store {
         Ok(reply)
     }
 
+    /// Shows a command that ran to whoever is monitoring, but for those of
+    /// administration.
+    fn show_to_monitors(&mut self, id: ClientId, spec: &Spec, args: &[Bytes]) {
+        if !self.pubsub.is_monitored() || spec.category == Category::Admin {
+            return;
+        }
+
+        let addr = self.sessions.get(&id).map_or("", |s| s.addr.as_str());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let line = stats::monitor_line(now.as_micros(), addr, spec.name, args);
+        self.pubsub.show(&line);
+    }
+
     /// Runs a checked command. `None` means there is nothing to reply.
     pub(super) fn run(
+        &mut self,
+        id: ClientId,
+        spec: &Spec,
+        args: &[Bytes],
+    ) -> io::Result<Option<Reply>> {
+        let reply = self.run_quietly(id, spec, args)?;
+        self.show_to_monitors(id, spec, args);
+        Ok(reply)
+    }
+
+    fn run_quietly(
         &mut self,
         id: ClientId,
         spec: &Spec,
@@ -417,23 +444,56 @@ impl Store {
         Reply::Simple("RESET")
     }
 
-    fn log_if_slow(&mut self, id: ClientId, spec: &Spec, args: &[Bytes], micros: u64) {
-        let threshold = self.config.slower_than;
+    /// Logs a command that took long or moved much.
+    fn note_outliers(
+        &mut self,
+        id: ClientId,
+        spec: &Spec,
+        args: &[Bytes],
+        reply: Option<&Reply>,
+        micros: u64,
+    ) {
+        let over = |limit: i64, value: u64| limit >= 0 && value >= limit as u64;
+        let request = args.iter().map(|a| a.len() as u64).sum();
+        let answer = reply.map_or(0, |r| r.payload() as u64);
+        let config = &self.config;
+        let logged = [
+            (
+                LogKind::Slow,
+                over(config.slower_than, micros).then_some(micros),
+                config.slowlog_max,
+            ),
+            (
+                LogKind::LargeRequest,
+                over(config.request_larger_than, request).then_some(request),
+                config.large_request_max,
+            ),
+            (
+                LogKind::LargeReply,
+                over(config.reply_larger_than, answer).then_some(answer),
+                config.large_reply_max,
+            ),
+        ];
+        let ms = micros / 1000;
 
-        if threshold < 0 || micros < threshold as u64 {
-            return;
+        if config.latency_threshold > 0 && ms >= config.latency_threshold {
+            let second = self.clock.now_ms() / 1000;
+            self.stats.add_latency("command", second, ms);
         }
 
-        let session = self.sessions.get(&id);
-        let slow = Slow {
-            id: 0,
-            at: self.clock.now_ms(),
-            micros,
-            args: stats::summarize(spec.name, args),
-            addr: session.map_or(String::new(), |s| s.addr.clone()),
-            name: session.map_or(String::new(), |s| s.name.clone()),
-        };
-        self.stats.add_slow(slow, self.config.slowlog_max);
+        for (kind, value, keep) in logged {
+            let Some(value) = value else { continue };
+            let session = self.sessions.get(&id);
+            let entry = Entry {
+                id: 0,
+                at: self.clock.now_ms(),
+                value,
+                args: stats::summarize(spec.name, args),
+                addr: session.map_or(String::new(), |s| s.addr.clone()),
+                name: session.map_or(String::new(), |s| s.name.clone()),
+            };
+            self.stats.add_entry(kind, entry, keep);
+        }
     }
 }
 

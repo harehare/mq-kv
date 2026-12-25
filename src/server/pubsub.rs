@@ -60,6 +60,8 @@ pub(super) struct PubSub {
     channels: Subscribers,
     patterns: Subscribers,
     shards: Subscribers,
+    /// Clients shown every command as it runs.
+    monitors: BTreeSet<ClientId>,
     /// Encoded messages not yet handed to their connections.
     mail: HashMap<ClientId, Vec<u8>>,
     /// Clients that speak RESP3.
@@ -110,6 +112,24 @@ impl PubSub {
             Protocol::Resp2
         };
         message.encode(self.mail.entry(id).or_default(), protocol);
+    }
+
+    pub fn monitor(&mut self, id: ClientId) {
+        self.monitors.insert(id);
+    }
+
+    pub fn is_monitored(&self) -> bool {
+        !self.monitors.is_empty()
+    }
+
+    /// Sends `line` to whoever is monitoring.
+    pub fn show(&mut self, line: &str) {
+        for &id in &self.monitors {
+            let out = self.mail.entry(id).or_default();
+            out.push(b'+');
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
     }
 
     /// Returns how many subscriptions the message reached.
@@ -292,6 +312,7 @@ impl Store {
         self.unsubscribe(id, Kind::Channel, &[]);
         self.unsubscribe(id, Kind::Pattern, &[]);
         self.unsubscribe(id, Kind::Shard, &[]);
+        self.pubsub.monitors.remove(&id);
         self.pubsub.mail.remove(&id);
     }
 

@@ -27,6 +27,7 @@ fn queueable(command: Command) -> bool {
                 | ServerCmd::Replicaof
                 | ServerCmd::Slaveof
                 | ServerCmd::Shutdown
+                | ServerCmd::Monitor
                 | ServerCmd::Bgrewriteaof
         ),
         Command::PubSub(c) => matches!(

@@ -147,6 +147,19 @@ pub enum Protocol {
 }
 
 impl Reply {
+    /// The bytes of the strings in it, about what sending it takes.
+    pub fn payload(&self) -> usize {
+        match self {
+            Self::Bulk(bytes) | Self::Double(bytes) => bytes.len(),
+            Self::Array(items)
+            | Self::Set(items)
+            | Self::Map(items)
+            | Self::Push(items)
+            | Self::Many(items) => items.iter().map(Self::payload).sum(),
+            _ => 0,
+        }
+    }
+
     /// The `OK` status.
     pub fn ok() -> Self {
         Self::Simple("OK")

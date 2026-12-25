@@ -26,6 +26,8 @@ fn every_command_in_the_table_exists() {
         "SLAVEOF",
         // It would stop the server.
         "SHUTDOWN",
+        // Its replies would be mixed with what it is shown.
+        "MONITOR",
         "SYNC",
         "CLIENT",
         "AUTH",
@@ -290,4 +292,62 @@ fn shutdown_closes_the_connection_after_the_log_is_on_disk() {
     assert!(client.closed());
     assert!(std::fs::read(&path).unwrap().windows(1).any(|b| b == b"k"));
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn monitor_shows_what_others_run() {
+    let addr = start(Config::default);
+    let mut monitor = Client::new(addr);
+    let mut client = Client::new(addr);
+    assert_eq!(monitor.run("MONITOR"), "+OK");
+    client.run("SET k a\"b");
+    client.run("CONFIG GET maxclients");
+    client.run("AUTH secret");
+    client.run("MULTI");
+    client.run("INCR n");
+    client.run("EXEC");
+
+    let mut seen = Vec::new();
+
+    for _ in 0..4 {
+        let line = monitor.read();
+        assert!(line.contains(" [0 127.0.0.1:"), "{line}");
+        seen.push(line.split_once("] ").unwrap().1.to_string());
+    }
+
+    // Commands of administration are not shown, nor passwords. A queued
+    // command is shown when it runs.
+    assert_eq!(
+        seen,
+        [
+            "\"SET\" \"k\" \"a\\\"b\"",
+            "\"MULTI\"",
+            "\"INCR\" \"n\"",
+            "\"EXEC\""
+        ]
+    );
+    assert_eq!(monitor.run("RESET"), "+RESET");
+    client.run("SET after 1");
+    assert_eq!(monitor.run("PING"), "+PONG");
+}
+
+#[test]
+fn large_commands_and_replies_are_logged_apart() {
+    let mut c = Client::new(start(Config::default));
+    c.run("CONFIG SET slowlog-log-slower-than -1");
+    c.run("CONFIG SET commandlog-request-larger-than 100");
+    c.run("CONFIG SET commandlog-reply-larger-than 100");
+    let large = "x".repeat(200);
+    c.run(&format!("SET k {large}"));
+    assert_eq!(c.run("COMMANDLOG LEN large-request"), ":1");
+    assert_eq!(c.run("COMMANDLOG LEN large-reply"), ":0");
+    c.run("GET k");
+    assert_eq!(c.run("COMMANDLOG LEN large-reply"), ":1");
+    assert!(c.run("COMMANDLOG GET 1 large-reply").contains("[GET k]"));
+    assert_eq!(c.run("SLOWLOG LEN"), ":0");
+    assert_eq!(c.run("COMMANDLOG RESET large-reply"), "+OK");
+    assert_eq!(c.run("COMMANDLOG LEN large-reply"), ":0");
+    assert!(c.run("COMMANDLOG LEN fast").starts_with("-ERR"));
+    assert_eq!(c.run("LATENCY LATEST"), "[]");
+    assert_eq!(c.run("LATENCY RESET"), ":0");
 }
