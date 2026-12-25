@@ -165,3 +165,29 @@ fn a_replica_left_behind_by_a_failover_does_not_win_the_next() {
     assert_has(chosen, "second", 3);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_replica_restarted_without_its_primary_still_reports_how_far_it_got() {
+    let dir = temp("restarted-alone");
+    let (mut p, mut r) = (Node::new(&dir, "p"), Node::new(&dir, "r"));
+    p.start(None);
+    r.start(Some(p.addr));
+    r.up();
+    write(&p, "k", 20);
+    let had = r.offset();
+
+    p.kill();
+    r.kill();
+    r.start(Some(p.addr));
+    assert!(r.offset() >= had, "{} after {had}", r.offset());
+
+    // Following another dead server loses nothing either.
+    r.follow(&p);
+    assert!(r.offset() >= had);
+
+    // Promoted, it numbers on from there.
+    r.promote();
+    let new: u64 = r.info("master_repl_offset:").unwrap().parse().unwrap();
+    assert!(new > had);
+    std::fs::remove_dir_all(dir).unwrap();
+}

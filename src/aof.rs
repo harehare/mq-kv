@@ -84,6 +84,7 @@ struct Rewriting {
 /// The append-only file.
 pub struct Aof {
     path: PathBuf,
+    offset_file: Option<File>,
     /// Shared with the syncing thread, which must follow a rewrite.
     file: Arc<Mutex<Arc<File>>>,
     /// Held for as long as the AOF is open; the AOF itself gets replaced.
@@ -238,6 +239,7 @@ impl Aof {
 
         let mut aof = Self {
             path,
+            offset_file: None,
             file: Arc::new(Mutex::new(Arc::new(file))),
             _lock: lock,
             policy,
@@ -259,6 +261,35 @@ impl Aof {
 
     fn current(&self) -> Arc<File> {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// How far a replica had got in its primary's stream, if it was one.
+    pub fn replica_offset(&self) -> Option<u64> {
+        let text = std::fs::read_to_string(sibling(&self.path, ".offset")).ok()?;
+        text.trim().parse().ok()
+    }
+
+    /// Keeps the offset for after a restart. To be called once the commands up
+    /// to it are written, so that it never says more than the file holds. It is
+    /// not synced: a power cut may leave it ahead of an unsynced file.
+    pub fn save_replica_offset(&mut self, offset: u64) -> io::Result<()> {
+        let file = match &mut self.offset_file {
+            Some(file) => file,
+            none => none.insert(options().open(sibling(&self.path, ".offset"))?),
+        };
+        file.seek(io::SeekFrom::Start(0))?;
+        // Of one length, so that it is written over whole.
+        file.write_all(format!("{offset:020}\n").as_bytes())
+    }
+
+    /// For a server that is no longer a replica.
+    pub fn forget_replica_offset(&mut self) -> io::Result<()> {
+        self.offset_file = None;
+
+        match std::fs::remove_file(sibling(&self.path, ".offset")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// The fsync policy in use.

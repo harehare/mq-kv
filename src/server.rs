@@ -153,6 +153,8 @@ pub struct Store {
     offset: u64,
     /// Someone started waiting for replicas, which should report.
     ask_acks: bool,
+    /// How far the data got in a primary's stream, before the current link.
+    held: u64,
     unsynced: sync::Unsynced,
     /// The offset the reply being made must wait for.
     hold: Option<u64>,
@@ -199,6 +201,7 @@ impl Store {
             replicas: HashMap::new(),
             offset: wait::first_offset(),
             ask_acks: false,
+            held: 0,
             unsynced: Default::default(),
             hold: None,
             abandoned: false,

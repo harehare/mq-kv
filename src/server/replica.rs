@@ -45,7 +45,10 @@ impl Store {
     /// Starts following `host:port`.
     pub fn follow(&mut self, host: String, port: u16) {
         self.primary = Some((host, port));
-        self.upstream = None;
+        // The data stays until the new copy, so how far it got does too.
+        if let Some(upstream) = self.upstream.take() {
+            self.held = upstream.base + upstream.offset;
+        }
 
         // Replicas of a replica are not supported.
         for id in self.replicas.keys() {
@@ -63,6 +66,12 @@ impl Store {
     /// Needs the event loop's waker, so waits for it.
     pub(super) fn connect_primary(&mut self) {
         if let (Some((host, port)), Some(waker)) = (self.primary.clone(), &self.waker) {
+            if self.held == 0 {
+                // What an earlier run saved.
+                let saved = self.aof.as_ref().and_then(|a| a.replica_offset());
+                self.held = saved.unwrap_or(0);
+            }
+
             let link = Link::start(host, port, self.config.primary.clone(), Arc::clone(waker));
             self.upstream = Some(Upstream {
                 link,
@@ -70,7 +79,7 @@ impl Store {
                 transaction: None,
                 up: false,
                 offset: 0,
-                base: 0,
+                base: self.held,
                 synced: 0,
                 syncing: None,
                 unacked: false,
@@ -98,6 +107,13 @@ impl Store {
                 self.offset = had.max(first_offset());
             }
 
+            if let Some(aof) = &mut self.aof
+                && let Err(e) = aof.forget_replica_offset()
+            {
+                eprintln!("mq-kv: cannot remove the replication offset: {e}");
+            }
+
+            self.held = 0;
             self.primary = None;
             self.upstream = None;
             return Reply::ok();
@@ -253,6 +269,13 @@ impl Store {
             offset: upstream.offset,
             synced: aof.map(|_| upstream.synced),
         });
+        if upstream.up
+            && let Some(aof) = &mut self.aof
+            && let Err(e) = aof.save_replica_offset(upstream.base + upstream.offset)
+        {
+            eprintln!("mq-kv: cannot save the replication offset: {e}");
+        }
+
         // Fails only if the link is gone, and then there is nobody to tell.
         let _ = upstream.link.acks.send(ack);
     }
