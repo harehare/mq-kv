@@ -16,6 +16,12 @@ use crate::db::Bytes;
 /// The most fields an entry may have, as many as its pack can count.
 pub const MAX_FIELDS: usize = u16::MAX as usize / 2;
 
+/// One more of something counted, stopping where the number can still be read
+/// back: counts are logged, and read as signed numbers.
+pub fn count_up(n: u64) -> u64 {
+    n.saturating_add(1).min(i64::MAX.unsigned_abs())
+}
+
 /// Where an entry is in its stream: the time it was added, and a number that
 /// tells apart those added in the same millisecond.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -300,7 +306,7 @@ impl EntryLog {
 
         self.len += 1;
         self.last_id = id;
-        self.added += 1;
+        self.added = count_up(self.added);
         true
     }
 
@@ -488,7 +494,7 @@ impl EntryLog {
     /// Records that `group` has now been given entries up to `id`.
     pub fn advance(&self, group: &mut Group, id: StreamId) {
         group.entries_read = match group.entries_read {
-            Some(read) if !self.deleted_from(group.last_delivered) => Some(read + 1),
+            Some(read) if !self.deleted_from(group.last_delivered) => Some(count_up(read)),
             _ if self.added > 0 => self.entries_up_to(id),
             read => read,
         };

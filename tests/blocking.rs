@@ -172,4 +172,10 @@ fn each_new_entry_goes_to_one_reader_of_a_group() {
     ran(&mut writer, "xreadgroup", 3);
     writer.run("DEL s");
     assert!(first.read().starts_with("-NOGROUP"));
+
+    writer.run("XGROUP CREATE s g $ MKSTREAM");
+    first.send("XREADGROUP GROUP g a BLOCK 0 STREAMS s >");
+    ran(&mut writer, "xreadgroup", 4);
+    writer.run("SET s text");
+    assert!(first.read().starts_with("-WRONGTYPE"));
 }

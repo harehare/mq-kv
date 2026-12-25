@@ -163,8 +163,10 @@ fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
         }
     }
 
-    if !gone.is_empty() {
-        command(out, "XDEL", key, gone.into_iter().map(text).collect());
+    let gone: Vec<Bytes> = gone.into_iter().map(text).collect();
+
+    for part in gone.chunks(BATCH) {
+        command(out, "XDEL", key, part.to_vec());
     }
 
     // Last, as the additions and deletions above move the counters.

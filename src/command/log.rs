@@ -235,11 +235,14 @@ impl Log {
 
     /// `XACK key group id...`
     pub fn xack(&mut self, key: &[u8], group: &[u8], ids: &[StreamId]) {
-        self.push(|| {
-            let mut command = args([b"XACK", key, group]);
-            command.extend(ids.iter().map(|id| id.to_string().into_bytes()));
-            command
-        });
+        // In parts, so that none has more arguments than a command may.
+        for part in ids.chunks(1024) {
+            self.push(|| {
+                let mut command = args([b"XACK", key, group]);
+                command.extend(part.iter().map(|id| id.to_string().into_bytes()));
+                command
+            });
+        }
     }
 
     /// `XGROUP CREATE key group id MKSTREAM ENTRIESREAD n`

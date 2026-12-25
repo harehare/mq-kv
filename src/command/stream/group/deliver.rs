@@ -1,11 +1,13 @@
 //! `XREADGROUP`: giving a consumer new entries, or those it has again.
 
+use std::ops::Bound;
+
 use super::super::{Read, entries_reply, entry_reply, id_reply, parse_id};
 use super::{no_group, with_group};
 use crate::command::{Context, Error, Result};
 use crate::db::Bytes;
 use crate::resp::Reply;
-use crate::stream::StreamId;
+use crate::stream::{StreamId, count_up};
 
 /// `XREADGROUP GROUP group consumer [COUNT n] [BLOCK ms] [NOACK] STREAMS key...
 /// id...`, where the ID `>` asks for new entries, and any other for those the
@@ -114,11 +116,11 @@ fn history(
         return Err(no_group(key, name));
     };
     let new_consumer = group.touch(consumer, now);
+    let later = (Bound::Excluded(after), Bound::Unbounded);
     let ids: Vec<StreamId> = group.consumers()[consumer]
         .pending()
-        .iter()
+        .range(later)
         .copied()
-        .filter(|&id| id > after)
         .take(count)
         .collect();
     let mut entries = Vec::with_capacity(ids.len());
@@ -129,7 +131,7 @@ fn history(
             entries.push(Reply::Array(vec![id_reply(id), Reply::NullArray]));
             continue;
         };
-        let deliveries = group.pending()[&id].deliveries + 1;
+        let deliveries = count_up(group.pending()[&id].deliveries);
         group.assign(id, consumer, now, deliveries);
         entries.push(entry_reply(id, fields));
         given.push((id, deliveries));

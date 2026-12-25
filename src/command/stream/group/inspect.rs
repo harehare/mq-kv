@@ -64,17 +64,24 @@ pub(in crate::command::stream) fn pending(
         ]));
     };
 
-    let rows = group
-        .pending()
-        .iter()
-        .filter(|&(&id, entry)| {
-            id >= start
-                && id <= end
-                && consumer.is_none_or(|c| *c == entry.consumer)
-                && now.saturating_sub(entry.delivered_at) >= idle
-        })
+    // Only the part asked for is walked, so that paging through stays quick.
+    let range = (start <= end).then_some(start..=end);
+    let in_range: Box<dyn Iterator<Item = StreamId>> = match (range, consumer) {
+        (None, _) => Box::new(std::iter::empty()),
+        (Some(range), None) => Box::new(group.pending().range(range).map(|(&id, _)| id)),
+        (Some(range), Some(name)) => {
+            let held = group.consumers().get(name);
+            Box::new(
+                held.into_iter()
+                    .flat_map(move |c| c.pending().range(range.clone()).copied()),
+            )
+        }
+    };
+    let rows = in_range
+        .map(|id| (id, &group.pending()[&id]))
+        .filter(|(_, entry)| now.saturating_sub(entry.delivered_at) >= idle)
         .take(count)
-        .map(|(&id, entry)| {
+        .map(|(id, entry)| {
             Reply::Array(vec![
                 id_reply(id),
                 Reply::Bulk(entry.consumer.clone()),

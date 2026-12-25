@@ -7,7 +7,7 @@ use super::{no_group, with_group};
 use crate::command::{Context, Error, Result, parse_int};
 use crate::db::Bytes;
 use crate::resp::Reply;
-use crate::stream::StreamId;
+use crate::stream::{StreamId, count_up};
 
 /// The options of `XCLAIM`, after the IDs.
 #[derive(Default)]
@@ -123,9 +123,13 @@ pub(in crate::command::stream) fn claim(
             None if options.force => 1,
             None => continue,
         };
-        let deliveries = options
-            .deliveries
-            .unwrap_or(before + u64::from(!options.just_ids));
+        let deliveries = options.deliveries.unwrap_or_else(|| {
+            if options.just_ids {
+                before
+            } else {
+                count_up(before)
+            }
+        });
         group.assign(id, consumer, delivered_at, deliveries);
         group.mark_active(consumer, now);
         claimed.push((id, deliveries));
@@ -220,7 +224,11 @@ pub(in crate::command::stream) fn auto_claim(
             continue;
         }
 
-        let deliveries = pending.deliveries + u64::from(!just_ids);
+        let deliveries = if just_ids {
+            pending.deliveries
+        } else {
+            count_up(pending.deliveries)
+        };
         group.assign(id, consumer, now, deliveries);
         group.mark_active(consumer, now);
         claimed.push((id, deliveries));

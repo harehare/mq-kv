@@ -248,3 +248,36 @@ fn a_log_agrees_with_a_map_as_entries_are_packed_and_removed() {
         assert_eq!(all, model);
     }
 }
+
+/// Whatever is logged must be accepted when it is read back, or the server
+/// would not start.
+#[test]
+fn counts_at_their_limit_are_still_read_back() {
+    let mut pair = Pair {
+        now: 1000,
+        ..Pair::default()
+    };
+    let max = i64::MAX;
+
+    for line in [
+        "XADD s 1-0 f v".to_string(),
+        "XADD s 2-0 f v".to_string(),
+        "XGROUP CREATE s g 0".to_string(),
+        format!("XGROUP CREATE s full 0 ENTRIESREAD {max}"),
+        "XREADGROUP GROUP full c STREAMS s >".to_string(),
+        "XREADGROUP GROUP g c STREAMS s >".to_string(),
+        format!("XCLAIM s g c 0 1-0 RETRYCOUNT {max}"),
+        "XREADGROUP GROUP g c STREAMS s 0".to_string(),
+        "XAUTOCLAIM s g d 0 0".to_string(),
+        "XCLAIM s g c 0 1-0".to_string(),
+        format!("XSETID s 2-0 ENTRIESADDED {max}"),
+        "XADD s 3-0 f v".to_string(),
+    ] {
+        // `Pair::run` fails if the other database refuses what was logged.
+        let reply = pair.run(&line);
+        assert!(!matches!(reply, Reply::Error(_)), "{line}: {reply:?}");
+        pair.assert_same("s");
+    }
+
+    assert_eq!(stream(&pair.db, "s").log.added(), max.unsigned_abs());
+}

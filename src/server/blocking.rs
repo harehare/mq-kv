@@ -151,9 +151,9 @@ impl Store {
             Some(Value::List(_)) => matches!(command, Command::List(_)),
             Some(Value::ZSet(_)) => matches!(command, Command::ZSet(_)),
             Some(Value::Stream(_)) => matches!(command, Command::Stream(_)),
-            // A group reader learns that its group went with the key.
-            None => command == Command::Stream(StreamCmd::Xreadgroup),
-            Some(_) => false,
+            // A group reader learns that its group went with the key, or that the
+            // key became something else.
+            _ => command == Command::Stream(StreamCmd::Xreadgroup),
         };
 
         if !wanted {

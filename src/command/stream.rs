@@ -466,6 +466,7 @@ fn trim(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
 
 /// `XSETID key last-id [ENTRIESADDED n] [MAXDELETEDID id]`
 fn set_id(ctx: &mut Context, args: &[Bytes], key: &[u8], last: &[u8], rest: &[Bytes]) -> Result {
+    let replaying = ctx.is_replaying();
     let last = parse_id(last)?;
     let (mut added, mut max_deleted) = (None, None);
 
@@ -499,7 +500,9 @@ fn set_id(ctx: &mut Context, args: &[Bytes], key: &[u8], last: &[u8], rest: &[By
         ));
     }
 
-    if last < stream.log.max_deleted() {
+    // A rewritten log deletes entries that had been trimmed, which may be after
+    // an ID that was since lowered.
+    if !replaying && last < stream.log.max_deleted() {
         return Err(Error::Other(
             "ERR The ID specified in XSETID is smaller than current max_deleted_entry_id",
         ));

@@ -365,3 +365,29 @@ fn replay_accepts_what_clients_no_longer_may() {
     assert_eq!(string(&mut db, "n").as_deref(), Some("8"));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn a_rewrite_loads_when_the_last_id_was_lowered_below_a_trimmed_pending_entry() {
+    let path = temp("lowered");
+    let mut db = Db::new();
+    let mut aof = aof_of(&mut db, &path);
+
+    for line in [
+        "XADD s 1-1 a b",
+        "XADD s 2-1 a b",
+        "XGROUP CREATE s g 0",
+        "XREADGROUP GROUP g c STREAMS s >",
+        "XTRIM s MAXLEN 0",
+        "XSETID s 0-0",
+    ] {
+        run(&mut db, &mut aof, line);
+    }
+
+    aof.commit().unwrap();
+    aof.start_rewrite(&db, 1000);
+    finish(&mut aof);
+    drop(aof);
+
+    assert_eq!(dump(&load(&path).unwrap()), dump(&db));
+    std::fs::remove_file(path).unwrap();
+}
