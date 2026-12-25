@@ -1,6 +1,6 @@
 //! Sockets and their buffers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token, Waker};
 
 use super::{ClientId, Close, Session, Store};
+use crate::db::now_ms;
 use crate::replication::SNAPSHOT_END;
 use crate::resp::{self, Reply};
 use crate::transport::Transport;
@@ -24,6 +25,13 @@ const MAX_QUERY_BUFFER: usize = 2 * resp::MAX_BULK;
 /// Input a client may buffer before authenticating.
 const MAX_UNAUTHENTICATED_BUFFER: usize = 64 * 1024;
 
+/// Replies from `start` on wait for `offset`.
+struct Hold {
+    start: usize,
+    offset: u64,
+    since: u64,
+}
+
 struct Connection {
     id: ClientId,
     /// Buffer bytes last reported to the store.
@@ -33,6 +41,8 @@ struct Connection {
     output: Vec<u8>,
     /// Bytes of `output` already written.
     sent: usize,
+    /// Where in `output` sending must stop, until replicas reach an offset.
+    holds: VecDeque<Hold>,
     /// Unsent output past which the client is dropped.
     limit: usize,
     closing: bool,
@@ -47,6 +57,7 @@ impl Connection {
             input: Vec::new(),
             output: Vec::new(),
             sent: 0,
+            holds: VecDeque::new(),
             limit: MAX_PENDING_OUTPUT,
             closing: false,
         }
@@ -54,6 +65,24 @@ impl Connection {
 
     fn unsent(&self) -> usize {
         self.output.len() - self.sent
+    }
+
+    /// Holds back what is in `output` from `start` until `offset` is reached.
+    fn hold(&mut self, start: usize, offset: u64) {
+        // An earlier hold that reaches as far covers this one.
+        if self.holds.back().is_none_or(|h| h.offset < offset) {
+            let since = now_ms();
+            self.holds.push_back(Hold {
+                start,
+                offset,
+                since,
+            });
+        }
+    }
+
+    /// Lets go of what waited for offsets up to `committed`.
+    fn release(&mut self, committed: u64) {
+        while self.holds.pop_front_if(|h| h.offset <= committed).is_some() {}
     }
 
     /// Returns `false` once the connection should be dropped. An error is fatal
@@ -122,6 +151,10 @@ impl Connection {
                         let before = self.output.len();
                         reply.encode(&mut self.output, store.protocol(self.id));
 
+                        if let Some(offset) = store.take_hold() {
+                            self.hold(before, offset);
+                        }
+
                         // Encoding this much is not the next command's time.
                         if self.output.len() - before > LARGE_REPLY {
                             store.clock.restart();
@@ -163,8 +196,10 @@ impl Connection {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        while self.sent < self.output.len() {
-            match self.stream.write(&self.output[self.sent..]) {
+        let end = self.holds.front().map_or(self.output.len(), |h| h.start);
+
+        while self.sent < end {
+            match self.stream.write(&self.output[self.sent..end]) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(n) => self.sent += n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -176,6 +211,11 @@ impl Connection {
         // Moving the rest down only once it is the smaller part.
         if self.sent >= self.unsent() {
             self.output.drain(..self.sent);
+
+            for hold in &mut self.holds {
+                hold.start -= self.sent;
+            }
+
             self.sent = 0;
         }
 
@@ -193,6 +233,8 @@ struct Server {
     store: Store,
     connections: HashMap<Token, Connection>,
     next_token: usize,
+    /// Connections that may have replies held back.
+    held: HashSet<Token>,
 }
 
 impl Server {
@@ -250,6 +292,10 @@ impl Server {
 
         if connection.drive(&mut self.store)? {
             connection.account(&mut self.store);
+
+            if !connection.holds.is_empty() {
+                self.held.insert(token);
+            }
         } else {
             let id = connection.id;
             self.close(id);
@@ -287,12 +333,18 @@ impl Server {
                 return Ok(());
             }
 
-            for (id, reply) in unblocked {
+            for (id, reply, hold) in unblocked {
                 let Some(connection) = self.connections.get_mut(&id.token()) else {
                     continue;
                 };
 
+                let before = connection.output.len();
                 reply.encode(&mut connection.output, self.store.protocol(id));
+
+                if let Some(offset) = hold {
+                    connection.hold(before, offset);
+                }
+
                 connection.process(&mut self.store)?;
                 self.store.commit()?;
                 let failed = connection.flush().is_err()
@@ -300,10 +352,51 @@ impl Server {
                     || (connection.closing && connection.unsent() == 0);
                 connection.account(&mut self.store);
 
+                if !connection.holds.is_empty() {
+                    self.held.insert(id.token());
+                }
+
                 if failed {
                     self.close(id);
                 }
             }
+        }
+    }
+
+    /// Sends the replies that replicas have caught up with, and closes those
+    /// that waited too long: whether their writes survive is not known.
+    fn release(&mut self) {
+        let abandoned = self.store.take_abandoned();
+        let committed = self.store.advance_committed();
+        let mut closing = Vec::new();
+
+        self.held.retain(|token| {
+            let Some(connection) = self.connections.get_mut(token) else {
+                return false;
+            };
+            if let Some(committed) = committed.filter(|_| !abandoned) {
+                connection.release(committed);
+            }
+
+            let waiting = !connection.holds.is_empty();
+            let given_up = connection
+                .holds
+                .front()
+                .is_some_and(|h| abandoned || self.store.sync_timed_out(h.since));
+
+            if given_up
+                || connection.flush().is_err()
+                || (!waiting && connection.closing && connection.unsent() == 0)
+            {
+                closing.push(connection.id);
+                return false;
+            }
+
+            waiting || connection.unsent() > 0
+        });
+
+        for id in closing {
+            self.close(id);
         }
     }
 
@@ -363,6 +456,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         store,
         connections: HashMap::new(),
         next_token: WAKER.0,
+        held: HashSet::new(),
     };
     let mut last_cron = Instant::now();
 
@@ -402,6 +496,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         server.store.commit()?;
         server.store.serve_waiting();
         server.resume()?;
+        server.release();
         server.store.request_acks();
         server.deliver();
         server.close_requested();

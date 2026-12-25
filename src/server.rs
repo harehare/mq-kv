@@ -14,6 +14,7 @@ mod pubsub;
 mod replica;
 mod resp3;
 mod session;
+mod sync;
 mod transaction;
 mod wait;
 
@@ -70,6 +71,16 @@ pub struct Config {
     pub acl_file: Option<PathBuf>,
     /// How to authenticate to a primary.
     pub primary: Credentials,
+    /// Writes are refused with fewer replicas answering; 0 to not check.
+    pub min_replicas: usize,
+    /// Seconds without a report after which a replica does not count.
+    pub min_replicas_max_lag: u64,
+    /// Replicas that must have a write before anyone hears of it; 0 to not
+    /// wait.
+    pub sync_replicas: usize,
+    /// Milliseconds a reply is held before its client is closed; 0 means for
+    /// ever.
+    pub sync_timeout: u64,
     /// Which keyspace events to publish, as bits; 0 for none. Set with
     /// [`Config::set_notify`].
     pub notify: u16,
@@ -98,6 +109,10 @@ impl Default for Config {
             slowlog_max: 128,
             acl_file: None,
             primary: Credentials::default(),
+            min_replicas: 0,
+            min_replicas_max_lag: 10,
+            sync_replicas: 0,
+            sync_timeout: 5000,
             notify: 0,
         }
     }
@@ -112,6 +127,8 @@ struct Replica {
     /// The offsets it has applied and fsynced, once it says.
     acked: Option<u64>,
     synced: Option<u64>,
+    /// When it last reported.
+    heard: Option<u64>,
 }
 
 /// The data, its log and everything shared between connections.
@@ -136,6 +153,11 @@ pub struct Store {
     offset: u64,
     /// Someone started waiting for replicas, which should report.
     ask_acks: bool,
+    unsynced: sync::Unsynced,
+    /// The offset the reply being made must wait for.
+    hold: Option<u64>,
+    /// Held replies will never be confirmed.
+    abandoned: bool,
     primary: Option<(String, u16)>,
     upstream: Option<replica::Upstream>,
     waker: Option<Arc<Waker>>,
@@ -177,6 +199,9 @@ impl Store {
             replicas: HashMap::new(),
             offset: 0,
             ask_acks: false,
+            unsynced: Default::default(),
+            hold: None,
+            abandoned: false,
             primary: None,
             upstream: None,
             waker: None,
@@ -185,6 +210,14 @@ impl Store {
             client_bytes: 0,
             pinged: 0,
             clock: Clock::new(),
+        }
+    }
+
+    /// With `sync-replicas`, holds back reads of data loaded from disk until
+    /// replicas have it: some of it may never have reached them.
+    pub fn confirm_loaded_data(&mut self) {
+        if self.config.sync_replicas > 0 {
+            self.unsynced.cover_all(self.offset());
         }
     }
 
@@ -271,6 +304,7 @@ impl Store {
             }
 
             self.propagate(command);
+            self.note_unsynced(command);
         }
 
         self.log.reuse(commands);

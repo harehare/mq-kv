@@ -20,6 +20,8 @@ access       --requirepass PASSWORD  --aclfile PATH
              --tls-cert FILE  --tls-key FILE  --tls-ca-cert FILE
 replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
              --repl-tls-ca FILE
+             --min-replicas-to-write N  --min-replicas-max-lag SECONDS
+             --sync-replicas N  --sync-timeout MILLIS
 Passwords can also be set with MQKV_PASSWORD and MQKV_PRIMARY_PASSWORD, which
 other users cannot see in `ps`.";
 
@@ -92,6 +94,16 @@ fn run() -> io::Result<()> {
             "--backup-dir" => backup_dir = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
             "--backup-every" => backup_every = number(&args.next().ok_or_else(usage)?)?,
             "--backup-keep" => backup_keep = number(&args.next().ok_or_else(usage)?)?,
+            "--min-replicas-to-write" => {
+                config.min_replicas = number(&args.next().ok_or_else(usage)?)?;
+            }
+            "--min-replicas-max-lag" => {
+                config.min_replicas_max_lag = number(&args.next().ok_or_else(usage)?)?;
+            }
+            "--sync-replicas" => {
+                config.sync_replicas = number(&args.next().ok_or_else(usage)?)?;
+            }
+            "--sync-timeout" => config.sync_timeout = number(&args.next().ok_or_else(usage)?)?,
             "--replicaof" => {
                 let host = args.next().ok_or_else(usage)?;
                 primary = Some((host, number(&args.next().ok_or_else(usage)?)?));
@@ -151,6 +163,10 @@ fn run() -> io::Result<()> {
         let mut aof = Aof::open(&path, policy, &mut store.db)?;
         aof.auto = auto;
         store.aof = Some(aof);
+    }
+
+    if !store.db.dict.is_empty() {
+        store.confirm_loaded_data();
     }
 
     let listener = mio::net::TcpListener::bind(addr.parse().map_err(io::Error::other)?)?;

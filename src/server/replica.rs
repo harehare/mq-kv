@@ -25,6 +25,8 @@ pub(super) struct Upstream {
     pub up: bool,
     /// Bytes of the stream applied since the copy.
     offset: u64,
+    /// The primary's offset when it took the copy.
+    base: u64,
     /// The offset known to be in the AOF on disk.
     synced: u64,
     /// An offset and the AOF position that must be on disk for it.
@@ -53,6 +55,7 @@ impl Store {
 
         self.replicas.clear();
         self.abort_waits();
+        self.abandon_unsynced();
         self.connect_primary();
     }
 
@@ -66,6 +69,7 @@ impl Store {
                 transaction: None,
                 up: false,
                 offset: 0,
+                base: 0,
                 synced: 0,
                 syncing: None,
                 unacked: false,
@@ -113,6 +117,10 @@ impl Store {
         resp::encode_command(&[b"FLUSHALL".to_vec()], &mut stream);
         stream.extend(snapshot(&self.db, now_ms()));
         stream.extend_from_slice(SNAPSHOT_END);
+        // So that replicas can tell which of them has more.
+        let start = self.offset().to_string().into_bytes();
+        let numbering = vec![b"REPLCONF".to_vec(), b"OFFSET".to_vec(), start];
+        resp::encode_command(&numbering, &mut stream);
         let copy = Some(stream.len());
         let replica = Replica {
             stream,
@@ -120,6 +128,7 @@ impl Store {
             start: self.offset(),
             acked: None,
             synced: None,
+            heard: None,
         };
         self.replicas.insert(id, replica);
         None
@@ -136,7 +145,7 @@ impl Store {
                 } else {
                     "down"
                 },
-                upstream.as_ref().map_or(0, |u| u.offset)
+                upstream.as_ref().map_or(0, |u| u.base + u.offset)
             ),
             _ => format!(
                 "role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n",
@@ -159,6 +168,21 @@ impl Store {
                     upstream.unacked = true;
 
                     for (args, length) in commands {
+                        // Not part of the stream that offsets count.
+                        if let [name, what, base] = args.as_slice()
+                            && name == b"REPLCONF"
+                            && what == b"OFFSET"
+                        {
+                            if let Some(upstream) = &mut self.upstream {
+                                upstream.base = std::str::from_utf8(base)
+                                    .ok()
+                                    .and_then(|n| n.parse().ok())
+                                    .unwrap_or(0);
+                            }
+
+                            continue;
+                        }
+
                         if let Some(upstream) = &mut self.upstream
                             && upstream.up
                         {

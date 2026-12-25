@@ -32,6 +32,10 @@ impl Store {
             ("slowlog-max-len", c.slowlog_max.to_string()),
             ("notify-keyspace-events", notify::describe(c.notify)),
             ("save", String::new()),
+            ("min-replicas-to-write", c.min_replicas.to_string()),
+            ("min-replicas-max-lag", c.min_replicas_max_lag.to_string()),
+            ("sync-replicas", c.sync_replicas.to_string()),
+            ("sync-timeout", c.sync_timeout.to_string()),
             (
                 "appendonly",
                 if self.aof.is_some() { "yes" } else { "no" }.into(),
@@ -60,6 +64,29 @@ impl Store {
             "notify-keyspace-events" => {
                 let flags = notify::parse(value)?;
                 Box::new(move |s| s.config.notify = flags)
+            }
+            "min-replicas-to-write" => {
+                let n = usize::try_from(number()?).ok()?;
+                Box::new(move |s| s.config.min_replicas = n)
+            }
+            "min-replicas-max-lag" => {
+                let n = number()?;
+                Box::new(move |s| s.config.min_replicas_max_lag = n)
+            }
+            "sync-replicas" => {
+                let n = usize::try_from(number()?).ok()?;
+                Box::new(move |s| {
+                    // Writes made so far were not tracked.
+                    if s.config.sync_replicas == 0 && n > 0 {
+                        s.unsynced.cover_all(s.offset());
+                    }
+
+                    s.config.sync_replicas = n;
+                })
+            }
+            "sync-timeout" => {
+                let n = number()?;
+                Box::new(move |s| s.config.sync_timeout = n)
             }
             "maxmemory" => {
                 let bytes = parse_bytes(value)?;

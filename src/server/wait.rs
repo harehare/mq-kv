@@ -12,7 +12,7 @@ use super::session::Blocked;
 use super::{ClientId, Store};
 use crate::command::parse_int;
 use crate::command::table::{self, Command, ServerCmd};
-use crate::db::Bytes;
+use crate::db::{Bytes, now_ms};
 use crate::resp::{self, Args, Reply};
 
 /// What a client waits for.
@@ -101,6 +101,8 @@ impl Store {
         };
         // Counted by the replica from the end of its initial copy.
         let absolute = |n: &Bytes| Some(replica.start + u64::try_from(parse_int(n).ok()?).ok()?);
+
+        replica.heard = Some(now_ms());
 
         match args {
             [name, ack, offset, rest @ ..]

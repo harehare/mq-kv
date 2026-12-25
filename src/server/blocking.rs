@@ -21,6 +21,8 @@ pub(super) struct Blocking {
     ready: VecDeque<Bytes>,
     /// Replies not yet handed to their connections.
     pub(super) replies: Vec<(ClientId, Reply)>,
+    /// For those of `replies` that must wait for replicas, the offset.
+    pub(super) holds: HashMap<ClientId, u64>,
     /// Waiting for replicas or the disk, longest first.
     pub(super) acks: Vec<ClientId>,
 }
@@ -149,6 +151,7 @@ impl Store {
 
         let (spec, args) = (blocked.spec, blocked.args.clone());
         let before = self.position();
+        let noted = self.unsynced.noted;
 
         let reply = match self.check_access(id, &spec, &args) {
             Ok(()) => {
@@ -161,6 +164,10 @@ impl Store {
         self.note_writes(id, before);
 
         if !matches!(reply, Reply::Null | Reply::NullArray) && self.unblock(id).is_some() {
+            if let Some(offset) = self.hold_for(&spec, &args, noted) {
+                self.blocking.holds.insert(id, offset);
+            }
+
             self.blocking.replies.push((id, reply));
         }
     }
@@ -202,7 +209,11 @@ impl Store {
     }
 
     /// The replies owed to clients that stopped waiting.
-    pub(super) fn take_unblocked(&mut self) -> Vec<(ClientId, Reply)> {
+    pub(super) fn take_unblocked(&mut self) -> Vec<(ClientId, Reply, Option<u64>)> {
+        let mut holds = std::mem::take(&mut self.blocking.holds);
         std::mem::take(&mut self.blocking.replies)
+            .into_iter()
+            .map(|(id, reply)| (id, reply, holds.remove(&id)))
+            .collect()
     }
 }

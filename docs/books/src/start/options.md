@@ -16,6 +16,10 @@
 | `--maxclients N` | Connections at once | 10000 |
 | `--timeout SECONDS` | Close idle connections | off |
 | `--slowlog-log-slower-than MICROS` | Slow log threshold; -1 disables | 10000 |
+| `--min-replicas-to-write N` | Refuse writes with fewer replicas answering | 0 |
+| `--min-replicas-max-lag SECONDS` | Silence after which a replica does not count | 10 |
+| `--sync-replicas N` | Replicas that must have a write before it is answered | 0 |
+| `--sync-timeout MILLIS` | Longest a reply is held; 0 is for ever | 5000 |
 | `--notify-keyspace-events FLAGS` | Keyspace events to publish, such as `KEA` | none |
 | `--slowlog-max-len N` | Slow commands kept | 128 |
 | `--requirepass PASSWORD` | Password of the default user | none |

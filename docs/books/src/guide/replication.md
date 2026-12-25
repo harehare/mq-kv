@@ -32,3 +32,28 @@ A timeout of 0 waits for ever. Other connections are served meanwhile.
 everysec`, and never succeeds with `no`. Neither command makes replication synchronous: other
 clients can read a write before it has reached anywhere, and a failover can pick a replica
 that did not have it.
+
+## Requiring replicas
+
+With `--min-replicas-to-write 1`, a primary refuses writes (`NOREPLICAS`) unless a replica
+has reported within `--min-replicas-max-lag` seconds. A primary cut off from its replicas
+then stops taking writes that a failover would lose. It does not promise that any one
+write has arrived.
+
+## Synchronous replication
+
+With `--sync-replicas 1`, a reply that would tell of a write is not sent until a replica has
+applied it: not the writer's `OK`, and not another client's read of the same key. Commands
+keep running meanwhile and replies keep their order. These are `mq-kv`'s own options.
+
+- A reply held for `--sync-timeout` milliseconds closes the connection. The write was made
+  and may or may not survive.
+- With fewer replicas than asked for, writes are refused with `NOREPLICAS`.
+- To fail over, promote the replica with the highest `slave_repl_offset` in
+  `INFO replication`. It has every write that was answered.
+- Replicas apply a write before the primary knows, so reading from them can see it early.
+- Pub/Sub messages and keyspace notifications are not held, nor is the nil a blocked
+  command gets on timing out.
+- A replica has a write once it is in its memory. Run replicas with
+  `--appendfsync always` if it must be on their disks too.
+- A primary that others have replaced still answers reads with its old data.

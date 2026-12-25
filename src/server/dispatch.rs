@@ -39,6 +39,8 @@ impl Store {
                 // Nothing there yet: the reply comes later.
                 Some(empty @ (Reply::Null | Reply::NullArray)) if spec.blocks => {
                     self.block(id, spec, args.clone(), empty);
+                    // There is no reply to hold yet.
+                    self.hold = None;
                     None
                 }
                 reply => reply,
@@ -157,6 +159,10 @@ impl Store {
                 .map_err(Reply::Error)?;
         }
 
+        if spec.category == Category::Write && self.lacks_replicas() {
+            return Err(error("NOREPLICAS Not enough good replicas to write."));
+        }
+
         if spec.category == Category::Write && self.is_replica() {
             return Err(error(
                 "READONLY You can't write against a read only replica.",
@@ -185,8 +191,13 @@ impl Store {
         args: &[Bytes],
     ) -> io::Result<Option<Reply>> {
         let before = self.position();
+        let noted = self.unsynced.noted;
         let reply = self.run(id, spec, args)?;
         self.note_writes(id, before);
+
+        if reply.is_some() {
+            self.hold = self.hold_for(spec, args, noted);
+        }
         Ok(reply)
     }
 
