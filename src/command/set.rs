@@ -30,7 +30,7 @@ fn store(ctx: &mut Context, command: SetCmd, to: &Bytes, args: &[Bytes]) -> Resu
     let existed = ctx.db.remove(to).is_some();
 
     if size > 0 {
-        ctx.db.set(to, Value::Set(Box::new(result)), ctx.now);
+        ctx.db.set(to, Value::Set(result), ctx.now);
     }
 
     if existed || size > 0 {
@@ -216,8 +216,11 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         }
         (C::Sscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, Set);
-            let table = set.as_ref().map(|s| s.table());
-            Ok(ScanArgs::parse(cursor, options)?.run(table))
+            Ok(
+                ScanArgs::parse(cursor, options)?.run::<()>(|cursor, count, visit| {
+                    set.map_or(0, |s| s.table().scan(cursor, count, visit))
+                }),
+            )
         }
         _ => Err(Error::Arity),
     }

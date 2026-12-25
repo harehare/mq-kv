@@ -343,7 +343,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
                 let mut next = found.iter().peekable();
                 let kept = list.iter().enumerate();
                 let kept = kept.filter(|(i, _)| next.next_if_eq(&i).is_none());
-                **list = kept.map(|(_, held)| held).collect();
+                *list = kept.map(|(_, held)| held).collect();
                 ctx.remove_if_empty(key);
                 ctx.record(args);
             }

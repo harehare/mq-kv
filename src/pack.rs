@@ -3,29 +3,25 @@
 //! Each item is its length, its bytes and the length of those two together:
 //!
 //! ```text
-//! 05 f i e l d 06 | 02 1 7 03 | ...
+//! count | 05 f i e l d 06 | 02 1 7 03 | ...
 //! ```
 //!
-//! The first length leads to the next item, the last one to the item before, so
-//! that items can be read from either end. Both take one byte up to 127.
+//! The first length of an item leads to the next one, the last to the one before,
+//! so that items can be read from either end. Both take one byte up to 127.
+//!
+//! The allocation is just as large as what it holds, so that a pack is only a
+//! pointer and a length, and fits in a value.
 
-/// Bytes a pack grows by while it is small.
-const STEP: usize = 16;
-/// Below this a pack grows by `STEP`, above it by a share of its size.
-const SMALL: usize = 512;
+/// Bytes of the count of items, before the first.
+const HEADER: usize = 2;
 /// Items below this length have one byte for each of their two lengths.
 const SHORT: u8 = 127;
 /// The most bytes the two lengths of an item take.
 const LENGTHS: usize = 10;
 
-/// Items one after another.
+/// Items one after another. An empty pack has no allocation.
 #[derive(Clone, Default)]
-pub struct Pack {
-    bytes: Vec<u8>,
-    /// Where the first item is: taking items from the front moves only this.
-    start: u32,
-    count: u32,
-}
+pub struct Pack(Box<[u8]>);
 
 /// A length in groups of 7 bits, lowest first; the high bit means more follow.
 fn varint(mut n: usize) -> ([u8; LENGTHS / 2], usize) {
@@ -64,17 +60,20 @@ fn read_varint<'a>(bytes: impl Iterator<Item = &'a u8>) -> (usize, usize) {
 impl Pack {
     /// Number of items.
     pub fn len(&self) -> usize {
-        self.count as usize
+        match *self.0 {
+            [low, high, ..] => usize::from(u16::from_le_bytes([low, high])),
+            _ => 0,
+        }
     }
 
     /// Whether there are no items.
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.len() == 0
     }
 
     /// Bytes the items take.
     pub fn size(&self) -> usize {
-        self.bytes.len() - self.start as usize
+        self.0.len().saturating_sub(HEADER)
     }
 
     /// Whether `item` can be added without going over `limit` bytes.
@@ -84,98 +83,73 @@ impl Pack {
 
     /// Adds an item at the end.
     pub fn push_back(&mut self, item: &[u8]) {
-        self.insert(self.bytes.len(), item);
+        self.insert(self.0.len().max(HEADER), item);
     }
 
     /// Adds an item before the first.
     pub fn push_front(&mut self, item: &[u8]) {
-        self.insert(self.start as usize, item);
+        self.insert(HEADER, item);
+    }
+
+    /// Changes the bytes, leaving an allocation of their new size.
+    fn edit<T>(&mut self, change: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+        let mut bytes = std::mem::take(&mut self.0).into_vec();
+        let out = change(&mut bytes);
+        self.0 = bytes.into_boxed_slice();
+        out
     }
 
     /// Adds an item before the one at `at`, a position `entries` gave, returning
-    /// where the new one is.
+    /// where the new one is. Panics at 65,536 items, far more than packs are
+    /// filled with.
     pub fn insert(&mut self, at: usize, item: &[u8]) -> usize {
         let (head, head_len) = varint(item.len());
         let (tail, tail_len) = varint(head_len + item.len());
         let size = head_len + item.len() + tail_len;
-        let from = self.make_room(at, size);
-        let (head_at, rest) = self.bytes[from..from + size].split_at_mut(head_len);
-        let (item_at, tail_at) = rest.split_at_mut(item.len());
-        head_at.copy_from_slice(&head[..head_len]);
-        item_at.copy_from_slice(item);
+        let count = u16::try_from(self.len() + 1).expect("fewer items in a pack");
 
-        // Backwards, as it is read from its end.
-        for (to, byte) in tail_at.iter_mut().rev().zip(tail) {
-            *to = byte;
-        }
+        self.edit(|bytes| {
+            let len = bytes.len().max(HEADER);
+            bytes.reserve_exact(len + size - bytes.len());
+            bytes.resize(len + size, 0);
+            bytes[..HEADER].copy_from_slice(&count.to_le_bytes());
+            bytes.copy_within(at..len, at + size);
 
-        self.count += 1;
-        from
-    }
+            let (head_at, rest) = bytes[at..at + size].split_at_mut(head_len);
+            let (item_at, tail_at) = rest.split_at_mut(item.len());
+            head_at.copy_from_slice(&head[..head_len]);
+            item_at.copy_from_slice(item);
 
-    /// Opens a gap of `size` bytes before `at`, returning where it is.
-    fn make_room(&mut self, at: usize, size: usize) -> usize {
-        let start = self.start as usize;
-
-        // What was taken from the front left room there.
-        if at == start && start >= size {
-            self.start -= size as u32;
-            return start - size;
-        }
-
-        let at = if start > 0 && self.bytes.len() + size > self.bytes.capacity() {
-            self.bytes.drain(..start);
-            self.start = 0;
-            at - start
-        } else {
-            at
-        };
-        let (len, capacity) = (self.bytes.len(), self.bytes.capacity());
-        let needed = len + size;
-
-        if needed > capacity {
-            let wanted = match needed {
-                // The only item, perhaps a large one that nothing will join.
-                _ if len == 0 => needed,
-                ..=SMALL => needed.next_multiple_of(STEP),
-                _ => needed + needed / 4,
-            };
-            self.bytes.reserve_exact(wanted - len);
-        }
-
-        self.bytes.resize(needed, 0);
-        self.bytes.copy_within(at..len, at + size);
+            // Backwards, as it is read from its end.
+            for (to, byte) in tail_at.iter_mut().rev().zip(tail) {
+                *to = byte;
+            }
+        });
         at
     }
 
     /// Removes the item at `at`, a position `entries` gave.
     pub fn remove(&mut self, at: usize) {
         let size = self.item_size(at);
+        let count = self.len() - 1;
 
-        if at == self.start as usize {
-            self.start += size as u32;
-        } else {
-            self.bytes.copy_within(at + size.., at);
-            self.bytes.truncate(self.bytes.len() - size);
-        }
-
-        self.count -= 1;
-
-        if self.count == 0 {
+        if count == 0 {
             *self = Self::default();
-        } else if self.bytes.capacity() > SMALL && self.size() * 4 < self.bytes.capacity() {
-            self.bytes.drain(..self.start as usize);
-            self.start = 0;
-            self.bytes.shrink_to(self.bytes.len() * 2);
+            return;
         }
+
+        self.edit(|bytes| {
+            bytes.drain(at..at + size);
+            bytes[..HEADER].copy_from_slice(&(count as u16).to_le_bytes());
+        });
     }
 
     /// Puts `item` in place of the one at `at`.
     pub fn replace(&mut self, at: usize, item: &[u8]) {
-        let (len, head) = read_varint(self.bytes[at..].iter());
+        let (len, head) = read_varint(self.0[at..].iter());
 
         if len == item.len() {
-            self.bytes[at + head..][..len].copy_from_slice(item);
+            self.0[at + head..][..len].copy_from_slice(item);
             return;
         }
 
@@ -186,16 +160,16 @@ impl Pack {
 
     /// Bytes from the item at `at` to the next one.
     fn item_size(&self, at: usize) -> usize {
-        let (len, head) = read_varint(self.bytes[at..].iter());
+        let (len, head) = read_varint(self.0[at..].iter());
         head + len + varint(head + len).1
     }
 
     /// The items with their positions, which any change makes stale.
     pub fn entries(&self) -> Entries<'_> {
         Entries {
-            bytes: &self.bytes,
-            from: self.start as usize,
-            to: self.bytes.len(),
+            bytes: &self.0,
+            from: HEADER.min(self.0.len()),
+            to: self.0.len(),
         }
     }
 
@@ -222,17 +196,24 @@ impl Pack {
 
     /// Moves the second half of the items to a new pack.
     pub fn split_half(&mut self) -> Self {
-        let mut half = Self::default();
         let keep = self.len() / 2;
+        let rest = self.len() - keep;
+        let Some((at, _)) = self.nth(keep) else {
+            return Self::default();
+        };
 
-        if let Some((at, _)) = self.nth(keep) {
-            half.bytes = self.bytes.split_off(at);
-            half.count = self.count - keep as u32;
-            self.count = keep as u32;
-            self.bytes.shrink_to_fit();
+        if keep == 0 {
+            return std::mem::take(self);
         }
 
-        half
+        self.edit(|bytes| {
+            let mut half = Vec::with_capacity(HEADER + bytes.len() - at);
+            half.extend_from_slice(&(rest as u16).to_le_bytes());
+            half.extend_from_slice(&bytes[at..]);
+            bytes.truncate(at);
+            bytes[..HEADER].copy_from_slice(&(keep as u16).to_le_bytes());
+            Self(half.into_boxed_slice())
+        })
     }
 }
 

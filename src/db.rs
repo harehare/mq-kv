@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::collections::{Set, SortedSet, Table};
+use crate::collections::{Set, SortedSet, Table, View};
 use crate::eviction::{Access, Rng};
 use crate::keyspace::Keyspace;
 use crate::list::List;
+use crate::pack::Pack;
 use crate::text::{Field, Str};
 
 /// A binary-safe string.
@@ -49,8 +50,23 @@ pub enum End {
 }
 
 /// Fields and values, where a field may have its own expiry.
+#[derive(Clone)]
+pub enum Hash {
+    /// Small, with no field that expires: just the packed fields, in the value.
+    Small(Pack),
+    /// Large, or with expiries.
+    Full(Box<FullHash>),
+}
+
+impl Default for Hash {
+    fn default() -> Self {
+        Self::Small(Pack::default())
+    }
+}
+
+/// What a hash holds once it is more than a pack.
 #[derive(Clone, Default)]
-pub struct Hash {
+pub struct FullHash {
     fields: Table<Field>,
     /// Only while some field has an expiry.
     expiries: Option<Box<Expiries>>,
@@ -65,62 +81,112 @@ struct Expiries {
 }
 
 impl Hash {
+    fn view(&self) -> View<'_, Field> {
+        match self {
+            Self::Small(pack) => View::Small(pack),
+            Self::Full(full) => match &full.fields {
+                Table::Small(pack) => View::Small(pack),
+                Table::Large(dict) => View::Large(dict),
+            },
+        }
+    }
+
+    /// Changes the fields, moving to the full form if they outgrow a pack.
+    fn change<T>(&mut self, change: impl FnOnce(&mut Table<Field>) -> T) -> T {
+        match self {
+            Self::Full(full) => change(&mut full.fields),
+            Self::Small(pack) => {
+                let mut fields = Table::Small(std::mem::take(pack));
+                let out = change(&mut fields);
+
+                match fields {
+                    Table::Small(changed) => *pack = changed,
+                    large => {
+                        *self = Self::Full(Box::new(FullHash {
+                            fields: large,
+                            expiries: None,
+                        }));
+                    }
+                }
+
+                out
+            }
+        }
+    }
+
+    fn expiries(&self) -> Option<&Expiries> {
+        match self {
+            Self::Small(_) => None,
+            Self::Full(full) => full.expiries.as_deref(),
+        }
+    }
+
     /// Stores a value, dropping the field's expiry. True if the field is new.
     pub fn insert(&mut self, field: &[u8], value: &[u8]) -> bool {
         self.persist(field);
-        self.fields.insert(field, value)
+        self.change(|fields| fields.insert(field, value))
     }
 
     /// Stores a value, keeping the field's expiry.
     pub fn update(&mut self, field: &[u8], value: &[u8]) {
-        self.fields.insert(field, value);
+        self.change(|fields| fields.insert(field, value));
     }
 
     /// Removes a field; false if there was none.
     pub fn remove(&mut self, field: &[u8]) -> bool {
         self.persist(field);
-        self.fields.remove(field)
+        self.change(|fields| fields.remove(field))
     }
 
     /// The value of a field.
     pub fn get(&self, field: &[u8]) -> Option<&[u8]> {
-        self.fields.get(field)
+        self.view().get(field)
     }
 
     /// Whether the field exists.
     pub fn contains_key(&self, field: &[u8]) -> bool {
-        self.fields.contains(field)
+        self.get(field).is_some()
     }
 
     /// Number of fields.
     pub fn len(&self) -> usize {
-        self.fields.len()
+        self.view().len()
     }
 
     /// Whether there are no fields.
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
+        self.len() == 0
     }
 
-    /// The table of fields, for scanning.
-    pub fn table(&self) -> &Table<Field> {
-        &self.fields
+    /// Like `Table::scan`.
+    pub fn scan(&self, cursor: u64, count: usize, visit: impl FnMut(&[u8], &[u8])) -> u64 {
+        self.view().scan(cursor, count, visit)
     }
 
     /// Fields and values, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.fields.iter()
+        self.view().iter()
     }
 
     /// When the field expires, if it does.
     pub fn expiry(&self, field: &[u8]) -> Option<u64> {
-        self.expiries.as_ref()?.times.get(field).copied()
+        self.expiries()?.times.get(field).copied()
     }
 
     /// Sets the expiry of an existing field.
     pub fn expire_at(&mut self, field: &[u8], at: u64) {
-        if self.fields.contains(field) {
-            let expiries = self.expiries.get_or_insert_with(|| {
+        if self.contains_key(field) {
+            if let Self::Small(pack) = self {
+                *self = Self::Full(Box::new(FullHash {
+                    fields: Table::Small(std::mem::take(pack)),
+                    expiries: None,
+                }));
+            }
+
+            let Self::Full(full) = self else {
+                return;
+            };
+            let expiries = full.expiries.get_or_insert_with(|| {
                 Box::new(Expiries {
                     times: HashMap::new(),
                     earliest: at,
@@ -133,13 +199,21 @@ impl Hash {
 
     /// Removes the field's expiry; false if it had none.
     pub fn persist(&mut self, field: &[u8]) -> bool {
-        let Some(expiries) = &mut self.expiries else {
+        let Self::Full(full) = self else {
+            return false;
+        };
+        let Some(expiries) = &mut full.expiries else {
             return false;
         };
         let had = expiries.times.remove(field).is_some();
 
         if expiries.times.is_empty() {
-            self.expiries = None;
+            full.expiries = None;
+
+            // Back to the form that takes less.
+            if let Table::Small(pack) = &mut full.fields {
+                *self = Self::Small(std::mem::take(pack));
+            }
         }
 
         had
@@ -147,12 +221,12 @@ impl Hash {
 
     /// Whether any field has an expiry.
     pub fn is_volatile(&self) -> bool {
-        self.expiries.is_some()
+        self.expiries().is_some()
     }
 
     /// Removes the fields whose time has passed, returning them.
     pub fn take_expired(&mut self, now: u64) -> Vec<Bytes> {
-        let Some(expiries) = self.expiries.as_ref().filter(|e| now >= e.earliest) else {
+        let Some(expiries) = self.expiries().filter(|e| now >= e.earliest) else {
             return Vec::new();
         };
 
@@ -167,7 +241,9 @@ impl Hash {
             self.remove(field);
         }
 
-        if let Some(expiries) = &mut self.expiries {
+        if let Self::Full(full) = self
+            && let Some(expiries) = &mut full.expiries
+        {
             expiries.earliest = expiries.times.values().copied().min().unwrap_or(0);
         }
 
@@ -175,19 +251,21 @@ impl Hash {
     }
 }
 
-/// What a key holds. Collections are boxed, as every key pays for the largest.
+/// What a key holds. A small collection is one allocation reached from here; what
+/// would not fit in the size of a string is boxed, as every key pays for the
+/// largest.
 #[derive(Clone)]
 pub enum Value {
     /// A string.
     Str(Str),
     /// A hash.
-    Hash(Box<Hash>),
+    Hash(Hash),
     /// A list.
-    List(Box<List>),
+    List(List),
     /// A set.
-    Set(Box<Set>),
+    Set(Set),
     /// A sorted set.
-    ZSet(Box<SortedSet>),
+    ZSet(SortedSet),
     /// A Markdown document.
     Markdown(Box<crate::markdown::Document>),
     /// Agent memory.

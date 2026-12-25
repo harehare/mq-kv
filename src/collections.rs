@@ -99,6 +99,56 @@ fn packed<V: Cell>(pack: &Pack) -> impl Iterator<Item = (usize, &[u8], &[u8])> {
     })
 }
 
+/// A table to read, wherever its two forms are kept.
+pub(crate) enum View<'a, V> {
+    Small(&'a Pack),
+    Large(&'a Dict<V>),
+}
+
+impl<'a, V: Cell> View<'a, V> {
+    pub(crate) fn get(self, name: &[u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Small(pack) => packed::<V>(pack)
+                .find(|(_, n, _)| *n == name)
+                .map(|(.., value)| value),
+            Self::Large(dict) => dict.peek(name).map(V::bytes),
+        }
+    }
+
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Small(pack) if V::HELD => pack.len() / 2,
+            Self::Small(pack) => pack.len(),
+            Self::Large(dict) => dict.len(),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        let (small, large) = match self {
+            Self::Small(pack) => (Some(packed::<V>(pack)), None),
+            Self::Large(dict) => (None, Some(dict.iter())),
+        };
+        let small = small.into_iter().flatten().map(|(_, n, v)| (n, v));
+        let large = large.into_iter().flatten().map(|(n, v)| (n, v.bytes()));
+        small.chain(large)
+    }
+
+    pub(crate) fn scan(
+        self,
+        cursor: u64,
+        count: usize,
+        mut visit: impl FnMut(&[u8], &[u8]),
+    ) -> u64 {
+        match self {
+            Self::Small(pack) => {
+                packed::<V>(pack).for_each(|(_, name, value)| visit(name, value));
+                0
+            }
+            Self::Large(dict) => scan_dict(dict, cursor, count, |n, v| visit(n, v.bytes())),
+        }
+    }
+}
+
 impl<V: Cell> Table<V> {
     /// Stores a value; true if `name` is new.
     pub fn insert(&mut self, name: &[u8], value: &[u8]) -> bool {
@@ -164,14 +214,16 @@ impl<V: Cell> Table<V> {
         }
     }
 
+    fn view(&self) -> View<'_, V> {
+        match self {
+            Self::Small(pack) => View::Small(pack),
+            Self::Large(dict) => View::Large(dict),
+        }
+    }
+
     /// The value of `name`.
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        match self {
-            Self::Small(pack) => packed::<V>(pack)
-                .find(|(_, n, _)| *n == name)
-                .map(|(.., value)| value),
-            Self::Large(dict) => dict.peek(name).map(V::bytes),
-        }
+        self.view().get(name)
     }
 
     /// Whether `name` is there.
@@ -181,11 +233,7 @@ impl<V: Cell> Table<V> {
 
     /// Number of entries.
     pub fn len(&self) -> usize {
-        match self {
-            Self::Small(pack) if V::HELD => pack.len() / 2,
-            Self::Small(pack) => pack.len(),
-            Self::Large(dict) => dict.len(),
-        }
+        self.view().len()
     }
 
     /// Whether there are no entries.
@@ -195,26 +243,14 @@ impl<V: Cell> Table<V> {
 
     /// Every entry once, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let (small, large) = match self {
-            Self::Small(pack) => (Some(packed::<V>(pack)), None),
-            Self::Large(dict) => (None, Some(dict.iter())),
-        };
-        let small = small.into_iter().flatten().map(|(_, n, v)| (n, v));
-        let large = large.into_iter().flatten().map(|(n, v)| (n, v.bytes()));
-        small.chain(large)
+        self.view().iter()
     }
 
     /// Visits about `count` entries from `cursor` and returns the next cursor,
     /// 0 when done. Every entry present for the whole scan is visited, some
     /// perhaps twice.
-    pub fn scan(&self, cursor: u64, count: usize, mut visit: impl FnMut(&[u8], &[u8])) -> u64 {
-        match self {
-            Self::Small(pack) => {
-                packed::<V>(pack).for_each(|(_, name, value)| visit(name, value));
-                0
-            }
-            Self::Large(dict) => scan_dict(dict, cursor, count, |n, v| visit(n, v.bytes())),
-        }
+    pub fn scan(&self, cursor: u64, count: usize, visit: impl FnMut(&[u8], &[u8])) -> u64 {
+        self.view().scan(cursor, count, visit)
     }
 }
 

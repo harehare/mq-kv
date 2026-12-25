@@ -418,7 +418,7 @@ fn store_range(ctx: &mut Context, args: &[Bytes]) -> Result {
             set.insert(&member, score);
         }
 
-        ctx.db.set(to, Value::ZSet(Box::new(set)), ctx.now);
+        ctx.db.set(to, Value::ZSet(set), ctx.now);
     }
 
     if existed || size > 0 {
@@ -679,7 +679,7 @@ fn store(
     let existed = ctx.db.remove(to).is_some();
 
     if size > 0 {
-        ctx.db.set(to, Value::ZSet(Box::new(result)), ctx.now);
+        ctx.db.set(to, Value::ZSet(result), ctx.now);
     }
 
     if existed || size > 0 {

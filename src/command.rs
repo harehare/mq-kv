@@ -19,7 +19,7 @@ mod zset;
 
 use std::time::Duration;
 
-use crate::collections::{Cell, Table};
+use crate::collections::Cell;
 use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
 pub use list::Side;
@@ -289,19 +289,21 @@ impl<'a> ScanArgs<'a> {
         self.pattern.is_none_or(|p| crate::glob::matches(p, name))
     }
 
-    /// The next part of `table`: names, and values if it has them.
-    pub(crate) fn run<V: Cell>(&self, table: Option<&Table<V>>) -> Reply {
+    /// The next part of a table: names, and values if `V` holds them. `scan`
+    /// is the table's, or visits nothing if there is none.
+    pub(crate) fn run<V: Cell>(
+        &self,
+        scan: impl FnOnce(u64, usize, &mut dyn FnMut(&[u8], &[u8])) -> u64,
+    ) -> Reply {
         self.page(|cursor, count, found| {
-            table.map_or(0, |table| {
-                table.scan(cursor, count, |name, value| {
-                    if self.matches(name) {
-                        found.push(Reply::Bulk(name.to_vec()));
+            scan(cursor, count, &mut |name, value| {
+                if self.matches(name) {
+                    found.push(Reply::Bulk(name.to_vec()));
 
-                        if V::HELD {
-                            found.push(Reply::Bulk(value.to_vec()));
-                        }
+                    if V::HELD {
+                        found.push(Reply::Bulk(value.to_vec()));
                     }
-                })
+                }
             })
         })
     }

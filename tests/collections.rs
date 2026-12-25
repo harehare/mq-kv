@@ -387,3 +387,57 @@ fn a_text_agrees_with_a_vec_as_it_changes_form() {
         }
     });
 }
+
+#[test]
+fn a_hash_agrees_with_a_map_as_fields_come_to_expire() {
+    runs(200, |random, steps| {
+        let mut hash = Hash::default();
+        let mut model = std::collections::HashMap::<Vec<u8>, (Vec<u8>, Option<u64>)>::new();
+
+        for _ in 0..steps {
+            let (field, value) = (vec![b'a' + random.below(12) as u8], random.item());
+
+            match random.below(7) {
+                0 => assert_eq!(hash.remove(&field), model.remove(&field).is_some()),
+                1 => {
+                    hash.expire_at(&field, 10);
+
+                    if let Some(held) = model.get_mut(&field) {
+                        held.1 = Some(10);
+                    }
+                }
+                2 => {
+                    let had = model.get_mut(&field).and_then(|held| held.1.take());
+                    assert_eq!(hash.persist(&field), had.is_some());
+                }
+                3 if random.below(8) == 0 => {
+                    let mut gone = hash.take_expired(10);
+                    gone.sort_unstable();
+                    let mut due: Vec<_> = model
+                        .iter()
+                        .filter(|(_, held)| held.1.is_some())
+                        .map(|(field, _)| field.clone())
+                        .collect();
+                    due.sort_unstable();
+                    assert_eq!(gone, due);
+                    model.retain(|_, held| held.1.is_none());
+                }
+                _ => {
+                    let new = model.insert(field.clone(), (value.clone(), None)).is_none();
+                    assert_eq!(hash.insert(&field, &value), new);
+                }
+            }
+
+            assert_eq!(hash.len(), model.len());
+            assert_eq!(
+                hash.expiry(&field),
+                model.get(&field).and_then(|held| held.1)
+            );
+            assert_eq!(hash.get(&field), model.get(&field).map(|held| &held.0[..]));
+            assert_eq!(
+                hash.is_volatile(),
+                model.values().any(|held| held.1.is_some())
+            );
+        }
+    });
+}

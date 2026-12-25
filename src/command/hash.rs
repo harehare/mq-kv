@@ -7,6 +7,7 @@ use super::{
 };
 use crate::db::Bytes;
 use crate::resp::Reply;
+use crate::text::Field;
 
 /// The fields of `FIELDS numfields field...`.
 fn field_list(args: &[Bytes]) -> std::result::Result<&[Bytes], Error> {
@@ -503,8 +504,11 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         )),
         (C::Hscan, [_, key, cursor, options @ ..]) => {
             let hash = typed!(ctx, key, Hash);
-            let table = hash.as_ref().map(|h| h.table());
-            Ok(ScanArgs::parse(cursor, options)?.run(table))
+            Ok(
+                ScanArgs::parse(cursor, options)?.run::<Field>(|cursor, count, visit| {
+                    hash.map_or(0, |h| h.scan(cursor, count, visit))
+                }),
+            )
         }
         _ => Err(Error::Arity),
     }
