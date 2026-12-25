@@ -453,6 +453,9 @@ commands! {
         Touch = "MEM.TOUCH": write(-3),
         Seq = "MEM.SEQ": write(3),
     }
+    Script(ScriptCmd) {
+        Eval = "MQ.EVAL": write(-3).keys(Keys::Counted(2)).grows(),
+    }
 }
 
 /// Longer than any command name.

@@ -4,6 +4,7 @@ use std::io;
 
 use super::{ClientId, Close, Store};
 use crate::command;
+use crate::command::script::{self, Permit};
 use crate::command::table::{self, Category, Command, ConnectionCmd, Spec, TransactionCmd};
 use crate::db::Bytes;
 use crate::resp::{Args, Reply};
@@ -197,10 +198,39 @@ impl Store {
                 let message = args.get(1).cloned().unwrap_or_default();
                 Reply::Array(vec![Reply::Bulk(b"pong".to_vec()), Reply::Bulk(message)])
             }
+            Command::Script(_) => self.run_script(id, args),
             data => self.run_on_data(data, args),
         };
 
         Ok(Some(reply))
+    }
+
+    /// A script may only run what its caller could run directly.
+    fn run_script(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
+        let user = self.sessions.get(&id).and_then(|s| s.user.as_deref());
+        let user = user.unwrap_or_default();
+        let may = |name: &str| {
+            // The keys are checked against those the script declared.
+            table::lookup(name.as_bytes())
+                .is_some_and(|spec| self.acl.check(user, spec, &[]).is_ok())
+        };
+        let permit = Permit {
+            get: may("GET"),
+            set: may("SET"),
+            incr: may("INCR"),
+        };
+        let now = self.clock.now_ms();
+        let mut ctx = self.context(now);
+        let reply = script::eval(&mut ctx, args, permit)
+            .unwrap_or_else(|e| Reply::Error(e.message().into()));
+
+        // So that the writes are replayed together or not at all.
+        if !self.in_exec {
+            self.log.wrap_in_transaction();
+        }
+
+        self.drain_log();
+        reply
     }
 
     pub(super) fn run_on_data(&mut self, command: Command, args: &[Bytes]) -> Reply {

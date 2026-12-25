@@ -15,6 +15,7 @@
 | Sorted set | `ZADD` `ZREM` `ZSCORE` `ZMSCORE` `ZCARD` `ZCOUNT` `ZRANGE` `ZRANGEBYSCORE` `ZRANK` `ZINCRBY` `ZPOPMIN` `ZPOPMAX` `ZSCAN` `ZREVRANGE` `ZREVRANK` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `BZPOPMIN` `BZPOPMAX` `ZREVRANGEBYSCORE` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` |
 | Markdown | `MD.SET` `MD.GET` `MD.TOC` `MD.SECTION` `MD.APPEND` `MD.QUERY` |
 | Memory | `MEM.ADD` `MEM.SEARCH` `MEM.GET` `MEM.DEL` `MEM.LEN` |
+| Script | `MQ.EVAL` (experimental) |
 
 `EXPIRE` and its variants take `NX`, `XX`, `GT` and `LT`. `HSCAN`, `SSCAN` and `ZSCAN`
 return the whole key in one reply.
@@ -33,6 +34,21 @@ takes `WEIGHTS` and `AGGREGATE`, and treats a set as scoring 1.
 
 A hash field can expire on its own: `HEXPIRE key seconds FIELDS n field...`. `HSET` drops a
 field's expiry, and `HINCRBY` keeps it.
+
+## Scripts
+
+`MQ.EVAL script numkeys key... arg...` runs a script written in mq, with no other command
+in between. It is experimental.
+
+```
+MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 counter
+```
+
+- `kv_get(key)`, `kv_set(key, value)` and `kv_incr(key)` work only on the keys passed, and
+  only if the user may run `GET`, `SET` or `INCR`.
+- A script has 100 ms. Writes made before it fails stay.
+- The writes are logged and replicated, not the script.
+- mq numbers are 64-bit floats, so `to_number` rounds integers above 2^53.
 
 ## Blocking
 

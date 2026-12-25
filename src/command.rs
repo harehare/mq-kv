@@ -8,6 +8,7 @@ mod list;
 mod log;
 mod markdown;
 mod recall;
+pub mod script;
 
 /// The commands that recreate a memory.
 pub(crate) use recall::dump as dump_memory;
@@ -45,7 +46,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::Arity => "ERR wrong number of arguments",
             Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
@@ -362,6 +363,8 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::ZSet(c) => zset::execute(ctx, c, args),
         Command::Markdown(c) => markdown::execute(ctx, c, args),
         Command::Memory(c) => recall::execute(ctx, c, args),
+        // The server narrows what a script may do to what its user may.
+        Command::Script(_) => script::eval(ctx, args, script::Permit::ALL),
         // These need the server.
         Command::Server(_) | Command::PubSub(_) | Command::Transaction(_) => {
             Err(Error::Other("ERR command is not allowed here"))

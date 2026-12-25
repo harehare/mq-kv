@@ -33,7 +33,8 @@ fn queueable(command: Command) -> bool {
         | Command::Set(_)
         | Command::ZSet(_)
         | Command::Markdown(_)
-        | Command::Memory(_) => true,
+        | Command::Memory(_)
+        | Command::Script(_) => true,
     }
 }
 
