@@ -4,7 +4,7 @@
 use super::Store;
 use crate::command::table::{
     self, Command, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md, MemoryCmd as Mem,
-    SetCmd as S, StringCmd as St, ZSetCmd as Z,
+    SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
 };
 use crate::db::Bytes;
 use crate::resp::{Args, Reply};
@@ -19,12 +19,13 @@ const LIST: u16 = 1 << 4;
 const SET: u16 = 1 << 5;
 const HASH: u16 = 1 << 6;
 const ZSET: u16 = 1 << 7;
+const STREAM: u16 = 1 << 11;
 pub(super) const EXPIRED: u16 = 1 << 8;
 pub(super) const EVICTED: u16 = 1 << 9;
 const MODULE: u16 = 1 << 10;
 
 /// What `A` stands for, in the order `CONFIG GET` spells them.
-const ALL: [(char, u16); 9] = [
+const ALL: [(char, u16); 10] = [
     ('g', GENERIC),
     ('$', STRING),
     ('l', LIST),
@@ -33,6 +34,7 @@ const ALL: [(char, u16); 9] = [
     ('z', ZSET),
     ('x', EXPIRED),
     ('e', EVICTED),
+    ('t', STREAM),
     ('d', MODULE),
 ];
 
@@ -271,6 +273,41 @@ fn events<'a>(
             S::Sinterstore => stored(SET, "sinterstore"),
             S::Sunionstore => stored(SET, "sunionstore"),
             S::Sdiffstore => stored(SET, "sdiffstore"),
+            _ => (Vec::new(), None),
+        },
+        Command::Stream(c) => match c {
+            X::Xadd => {
+                let mut out = one(STREAM, "xadd");
+
+                if logged(changes, "XTRIM") {
+                    out.push(event(STREAM, "xtrim", key));
+                }
+
+                (out, None)
+            }
+            X::Xtrim => keep(STREAM, "xtrim"),
+            X::Xdel => keep(STREAM, "xdel"),
+            X::Xsetid => keep(STREAM, "xsetid"),
+            // The consumer may be new.
+            X::Xreadgroup | X::Xclaim | X::Xautoclaim => (
+                changes
+                    .iter()
+                    .filter(|c| c[0] == b"XGROUP" && c[1] == b"CREATECONSUMER")
+                    .map(|c| event(STREAM, "xgroup-createconsumer", &c[2]))
+                    .collect(),
+                None,
+            ),
+            // The key comes after the subcommand.
+            X::Xgroup => changes.first().map_or((Vec::new(), None), |change| {
+                let name = match change[1].as_slice() {
+                    b"CREATE" => "xgroup-create",
+                    b"SETID" => "xgroup-setid",
+                    b"DESTROY" => "xgroup-destroy",
+                    b"CREATECONSUMER" => "xgroup-createconsumer",
+                    _ => "xgroup-delconsumer",
+                };
+                (vec![event(STREAM, name, &change[2])], None)
+            }),
             _ => (Vec::new(), None),
         },
         Command::ZSet(c) => match c {

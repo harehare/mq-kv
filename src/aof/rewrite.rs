@@ -1,7 +1,11 @@
 //! The shortest command list that recreates a dataset.
 
+use std::collections::BTreeSet;
+
+use crate::command::{claim_command, entries_read};
 use crate::db::{Bytes, Db, Object, Value};
 use crate::resp;
+use crate::stream::{Stream, StreamId};
 
 /// Elements per command, so that no command grows without bound.
 const BATCH: usize = 64;
@@ -50,6 +54,7 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
             command(out, "SET", key, rest);
             return;
         }
+        Value::Stream(stream) => write_stream(out, key, stream),
         Value::Memory(m) => {
             for args in crate::command::dump_memory(key, m, now) {
                 resp::encode_command(&args, out);
@@ -93,6 +98,79 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
     if let Some(at) = expiry {
         command(out, "PEXPIREAT", key, vec![at.to_string().into_bytes()]);
     }
+}
+
+/// Adds what recreates a stream, its groups and its counters.
+fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
+    let log = &stream.log;
+    let text = |id: StreamId| id.to_string().into_bytes();
+    // Deleted entries that are still pending: they are added to be claimed, and
+    // deleted again.
+    let gone: BTreeSet<StreamId> = stream
+        .groups
+        .values()
+        .flat_map(|g| g.pending().keys().copied())
+        .filter(|&id| !log.contains(id))
+        .collect();
+    let mut ids: Vec<StreamId> = log
+        .range(StreamId::MIN, StreamId::MAX)
+        .map(|(id, _)| id)
+        .chain(gone.iter().copied())
+        .collect();
+    ids.sort_unstable();
+
+    for &id in &ids {
+        let mut rest = vec![text(id)];
+
+        match log.get(id) {
+            Some(fields) => rest.extend(fields.iter().map(<[u8]>::to_vec)),
+            None => rest.extend([b"x".to_vec(), b"y".to_vec()]),
+        }
+
+        command(out, "XADD", key, rest);
+    }
+
+    // An empty one is made by adding an entry that is cut at once.
+    if ids.is_empty() {
+        let rest = [&b"MAXLEN"[..], b"0", b"0-1", b"x", b"y"];
+        command(out, "XADD", key, rest.map(<[u8]>::to_vec).to_vec());
+    }
+
+    let group_command = |out: &mut Vec<u8>, sub: &str, rest: &[&[u8]]| {
+        let mut args = vec![b"XGROUP".to_vec(), sub.as_bytes().to_vec(), key.to_vec()];
+        args.extend(rest.iter().map(|a| a.to_vec()));
+        resp::encode_command(&args, out);
+    };
+
+    for (name, group) in &stream.groups {
+        let id = text(group.last_delivered);
+        let read = entries_read(group.entries_read);
+        group_command(out, "CREATE", &[name, &id, b"ENTRIESREAD", &read]);
+
+        for consumer in group.consumers().keys() {
+            group_command(out, "CREATECONSUMER", &[name, consumer]);
+        }
+
+        for (&id, pending) in group.pending() {
+            let (consumer, at) = (&pending.consumer, pending.delivered_at);
+            let claim = claim_command(key, name, consumer, id, at, pending.deliveries);
+            resp::encode_command(&claim, out);
+        }
+    }
+
+    if !gone.is_empty() {
+        command(out, "XDEL", key, gone.into_iter().map(text).collect());
+    }
+
+    // Last, as the additions and deletions above move the counters.
+    let counters = vec![
+        text(log.last_id()),
+        b"ENTRIESADDED".to_vec(),
+        log.added().to_string().into_bytes(),
+        b"MAXDELETEDID".to_vec(),
+        text(log.max_deleted()),
+    ];
+    command(out, "XSETID", key, counters);
 }
 
 /// All keys, as `write_entry` has them.

@@ -13,6 +13,7 @@ pub mod script;
 /// The commands that recreate a memory.
 pub(crate) use recall::dump as dump_memory;
 mod set;
+mod stream;
 mod string;
 pub mod table;
 mod zset;
@@ -24,7 +25,8 @@ use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
 pub use list::Side;
 pub use log::Log;
-use table::{Command, Spec};
+pub(crate) use log::{claim_command, entries_read};
+use table::{Blocks, Command, Spec};
 
 /// What a command produces.
 pub type Result = std::result::Result<Reply, Error>;
@@ -44,10 +46,12 @@ pub enum Error {
     Syntax,
     /// Any other error, with its full text.
     Other(&'static str),
+    /// One that names something the client gave.
+    Named(String),
 }
 
 impl Error {
-    pub(crate) fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Arity => "ERR wrong number of arguments",
             Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
@@ -55,6 +59,7 @@ impl Error {
             Self::NotFloat => "ERR value is not a valid float",
             Self::Syntax => "ERR syntax error",
             Self::Other(message) => message,
+            Self::Named(message) => message,
         }
     }
 }
@@ -414,16 +419,33 @@ impl<'a> MultiPop<'a> {
     }
 }
 
-/// The timeout of a blocking command, its last argument except for `BLMPOP` and
-/// `BZMPOP`, which give it first. `None` waits for ever.
-pub fn block_timeout(args: &[Bytes]) -> std::result::Result<Option<Duration>, Error> {
+/// How long a command that found nothing waits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Timeout {
+    /// Until there is something.
+    Never,
+    /// This long.
+    After(Duration),
+}
+
+/// Reads how long `args` says to wait, where `blocks` says to look. `None` if
+/// this call does not wait at all.
+pub fn block_timeout(
+    blocks: Blocks,
+    args: &[Bytes],
+) -> std::result::Result<Option<Timeout>, Error> {
+    let text = match blocks {
+        Blocks::Last => args.last(),
+        Blocks::First => args.get(1),
+        Blocks::Option => return stream::block_option(args),
+    };
+    seconds(text.ok_or(Error::Arity)?).map(Some)
+}
+
+/// A timeout in seconds, where 0 is for ever.
+pub(crate) fn seconds(text: &[u8]) -> std::result::Result<Timeout, Error> {
     const INVALID: Error = Error::Other("ERR timeout is not a float or out of range");
-    let leading = args.first().is_some_and(|name| {
-        name.eq_ignore_ascii_case(b"BLMPOP") || name.eq_ignore_ascii_case(b"BZMPOP")
-    });
-    let last = if leading { args.get(1) } else { args.last() };
-    let last = last.ok_or(Error::Arity)?;
-    let seconds = parse_float(last).map_err(|_| INVALID)?;
+    let seconds = parse_float(text).map_err(|_| INVALID)?;
 
     if seconds < 0.0 {
         return Err(Error::Other("ERR timeout is negative"));
@@ -434,7 +456,19 @@ pub fn block_timeout(args: &[Bytes]) -> std::result::Result<Option<Duration>, Er
         return Err(INVALID);
     }
 
-    Ok((seconds > 0.0).then(|| Duration::from_secs_f64(seconds)))
+    Ok(if seconds > 0.0 {
+        Timeout::After(Duration::from_secs_f64(seconds))
+    } else {
+        Timeout::Never
+    })
+}
+
+/// Puts what `args` leaves to be looked up when it first runs into `args`
+/// itself, as a waiting command runs again.
+pub(crate) fn settle(db: &Db, command: Command, args: &mut [Bytes]) {
+    if command == Command::Stream(table::StreamCmd::Xread) {
+        stream::settle(db, args);
+    }
 }
 
 /// The reply to a command that does not exist.
@@ -470,6 +504,7 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::List(c) => list::execute(ctx, c, args),
         Command::Set(c) => set::execute(ctx, c, args),
         Command::ZSet(c) => zset::execute(ctx, c, args),
+        Command::Stream(c) => stream::execute(ctx, c, args),
         Command::Markdown(c) => markdown::execute(ctx, c, args),
         Command::Memory(c) => recall::execute(ctx, c, args),
         // The server narrows what a script may do to what its user may.

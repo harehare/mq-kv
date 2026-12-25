@@ -1,0 +1,160 @@
+//! Streams and consumer groups, and that replaying what a command logs gives the
+//! same data as running it did.
+
+use mq_kv::command::{self, Context, Log};
+use mq_kv::db::{Db, Value};
+use mq_kv::resp::Reply;
+use mq_kv::stream::{Stream, StreamId};
+
+/// A database, and another that only gets what the first logs.
+#[derive(Default)]
+struct Pair {
+    db: Db,
+    replayed: Db,
+    now: u64,
+}
+
+impl Pair {
+    fn run(&mut self, line: &str) -> Reply {
+        let args: Vec<Vec<u8>> = line.split(' ').map(|a| a.as_bytes().to_vec()).collect();
+        let mut log = Log::recording();
+        let reply = command::execute(&mut Context::new(&mut self.db, self.now, &mut log), &args);
+
+        for command in log.take() {
+            let mut none = Log::default();
+            // Replaying has no clock.
+            let reply = command::execute(
+                &mut Context::new(&mut self.replayed, 0, &mut none),
+                &command,
+            );
+            assert!(!matches!(reply, Reply::Error(_)), "{command:?}: {reply:?}");
+        }
+
+        reply
+    }
+
+    fn assert_same(&self, key: &str) {
+        let (a, b) = (stream(&self.db, key), stream(&self.replayed, key));
+        assert_eq!(shape(a), shape(b));
+    }
+}
+
+fn stream<'a>(db: &'a Db, key: &str) -> &'a Stream {
+    match db.value(key.as_bytes()) {
+        Some(Value::Stream(stream)) => stream,
+        _ => panic!("{key} is not a stream"),
+    }
+}
+
+fn shape(stream: &Stream) -> String {
+    let log = &stream.log;
+    let entries: Vec<_> = log.range(StreamId::MIN, StreamId::MAX).collect();
+    let groups: Vec<_> = stream
+        .groups
+        .iter()
+        .map(|(name, g)| {
+            let consumers: Vec<_> = g
+                .consumers()
+                .iter()
+                .map(|(name, c)| (name, c.pending()))
+                .collect();
+            (
+                name,
+                g.last_delivered,
+                g.entries_read,
+                g.pending(),
+                consumers,
+            )
+        })
+        .collect();
+    format!(
+        "{entries:?} {} {} {} {groups:?}",
+        log.last_id(),
+        log.added(),
+        log.max_deleted()
+    )
+}
+
+fn text(reply: &Reply) -> String {
+    match reply {
+        Reply::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+        Reply::Int(n) => n.to_string(),
+        Reply::Error(e) => e.to_string(),
+        Reply::Null | Reply::NullArray => "nil".into(),
+        Reply::Simple(s) => s.to_string(),
+        Reply::Array(items) | Reply::Map(items) => {
+            let items: Vec<_> = items.iter().map(text).collect();
+            format!("[{}]", items.join(" "))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn ids_go_up_whatever_the_clock_does() {
+    let mut pair = Pair {
+        now: 100,
+        ..Pair::default()
+    };
+    assert_eq!(text(&pair.run("XADD s * f v")), "100-0");
+    assert_eq!(text(&pair.run("XADD s * f v")), "100-1");
+    pair.now = 50;
+    assert_eq!(text(&pair.run("XADD s * f v")), "100-2");
+    assert!(text(&pair.run("XADD s 100-2 f v")).starts_with("ERR"));
+    assert_eq!(text(&pair.run("XADD s 100-* f v")), "100-3");
+    assert_eq!(text(&pair.run("XADD s MAXLEN 2 200-* f v")), "200-0");
+    assert_eq!(text(&pair.run("XLEN s")), "2");
+    pair.assert_same("s");
+    assert_eq!(text(&pair.run("XADD none NOMKSTREAM * f v")), "nil");
+    assert!(pair.db.value(b"none").is_none());
+}
+
+#[test]
+fn replaying_the_log_of_a_group_gives_the_same_group() {
+    let mut pair = Pair {
+        now: 1000,
+        ..Pair::default()
+    };
+
+    for i in 1..=20 {
+        pair.run(&format!("XADD s {i}-0 n {i}"));
+    }
+
+    for line in [
+        "XGROUP CREATE s g 0",
+        "XREADGROUP GROUP g alice COUNT 5 STREAMS s >",
+        "XREADGROUP GROUP g bob COUNT 5 STREAMS s >",
+        "XREADGROUP GROUP g carol NOACK COUNT 3 STREAMS s >",
+        "XACK s g 1-0 2-0 99-0",
+        "XDEL s 3-0 7-0",
+        "XREADGROUP GROUP g alice STREAMS s 0",
+        "XCLAIM s g carol 0 3-0 4-0 5-0",
+        "XCLAIM s g carol 0 15-0 FORCE",
+        "XAUTOCLAIM s g dave 0 0 COUNT 3",
+        "XGROUP DELCONSUMER s g bob",
+        "XGROUP SETID s g 10-0",
+        "XREADGROUP GROUP g erin COUNT 2 STREAMS s >",
+        "XTRIM s MINID 9",
+        "XSETID s 500-0 ENTRIESADDED 90 MAXDELETEDID 7-0",
+    ] {
+        let reply = pair.run(line);
+        assert!(!matches!(reply, Reply::Error(_)), "{line}: {reply:?}");
+        pair.assert_same("s");
+        pair.now += 10;
+    }
+
+    assert_eq!(
+        text(&pair.run("XREADGROUP GROUP none a STREAMS s >")),
+        "NOGROUP No such key 's' or consumer group 'none'"
+    );
+}
+
+#[test]
+fn a_stream_stays_when_emptied() {
+    let mut pair = Pair::default();
+    pair.run("XADD s 1-1 f v");
+    pair.run("XDEL s 1-1");
+    assert_eq!(text(&pair.run("TYPE s")), "stream");
+    assert_eq!(text(&pair.run("XLEN s")), "0");
+    pair.assert_same("s");
+}

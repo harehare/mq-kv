@@ -42,6 +42,43 @@ pub enum Keys {
     CountedPairs,
     /// The first argument, then as many as the second says.
     Stored,
+    /// The argument after the subcommand.
+    Second,
+    /// The first half of what follows `STREAMS`.
+    Streams,
+}
+
+/// Where a command that may wait is told for how long.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Blocks {
+    /// The last argument, in seconds.
+    Last,
+    /// The first argument, in seconds.
+    First,
+    /// The `BLOCK` option, in ms, without which it does not wait.
+    Option,
+}
+
+/// Where `STREAMS` is in `XREAD` and `XREADGROUP`, passing over the options,
+/// whose values may be that word too.
+pub(crate) fn streams_at(args: &[Vec<u8>]) -> Option<usize> {
+    let mut at = 1;
+
+    loop {
+        let word = args.get(at)?;
+
+        if word.eq_ignore_ascii_case(b"STREAMS") {
+            return Some(at);
+        }
+
+        at += if word.eq_ignore_ascii_case(b"GROUP") {
+            3
+        } else if word.eq_ignore_ascii_case(b"NOACK") {
+            1
+        } else {
+            2
+        };
+    }
 }
 
 /// Which arguments are Pub/Sub channels.
@@ -77,8 +114,8 @@ pub struct Spec {
     pub grows: bool,
     /// Whether it is in `@dangerous`.
     pub dangerous: bool,
-    /// Whether it waits when it finds nothing. The last argument is the timeout.
-    pub blocks: bool,
+    /// Whether it may wait when it finds nothing, and where it says how long.
+    pub blocks: Option<Blocks>,
 }
 
 impl Spec {
@@ -125,6 +162,14 @@ impl Spec {
                 skip = 3;
                 counted(2)
             }
+            Keys::Second => {
+                skip = 2;
+                1
+            }
+            Keys::Streams => streams_at(args).map_or(0, |at| {
+                skip = at + 1;
+                (args.len() - skip) / 2
+            }),
         };
 
         destination
@@ -143,7 +188,7 @@ struct Shape {
     channels: Channels,
     grows: bool,
     dangerous: bool,
-    blocks: bool,
+    blocks: Option<Blocks>,
 }
 
 impl Shape {
@@ -155,7 +200,7 @@ impl Shape {
             channels: Channels::None,
             grows: false,
             dangerous: matches!(category, Category::Admin),
-            blocks: false,
+            blocks: None,
         }
     }
 
@@ -179,8 +224,8 @@ impl Shape {
         self
     }
 
-    const fn blocks(mut self) -> Self {
-        self.blocks = true;
+    const fn blocks(mut self, timeout: Blocks) -> Self {
+        self.blocks = Some(timeout);
         self
     }
 
@@ -401,12 +446,12 @@ commands! {
         Linsert = "LINSERT": write(5).grows(),
         Lmove = "LMOVE": write(5).keys(Keys::Two).grows(),
         Rpoplpush = "RPOPLPUSH": write(3).keys(Keys::Two).grows(),
-        Blpop = "BLPOP": write(-3).keys(Keys::AllButLast).blocks(),
-        Brpop = "BRPOP": write(-3).keys(Keys::AllButLast).blocks(),
-        Blmove = "BLMOVE": write(6).keys(Keys::Two).grows().blocks(),
-        Brpoplpush = "BRPOPLPUSH": write(4).keys(Keys::Two).grows().blocks(),
+        Blpop = "BLPOP": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last),
+        Brpop = "BRPOP": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last),
+        Blmove = "BLMOVE": write(6).keys(Keys::Two).grows().blocks(Blocks::Last),
+        Brpoplpush = "BRPOPLPUSH": write(4).keys(Keys::Two).grows().blocks(Blocks::Last),
         Lmpop = "LMPOP": write(-4).keys(Keys::Counted(1)),
-        Blmpop = "BLMPOP": write(-5).keys(Keys::Counted(2)).blocks(),
+        Blmpop = "BLMPOP": write(-5).keys(Keys::Counted(2)).blocks(Blocks::First),
     }
     Set(SetCmd) {
         Sadd = "SADD": write(-3).grows(),
@@ -452,10 +497,10 @@ commands! {
         Zrevrank = "ZREVRANK": read(3),
         Zremrangebyrank = "ZREMRANGEBYRANK": write(4),
         Zremrangebyscore = "ZREMRANGEBYSCORE": write(4),
-        Bzpopmin = "BZPOPMIN": write(-3).keys(Keys::AllButLast).blocks(),
-        Bzpopmax = "BZPOPMAX": write(-3).keys(Keys::AllButLast).blocks(),
+        Bzpopmin = "BZPOPMIN": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last),
+        Bzpopmax = "BZPOPMAX": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last),
         Zmpop = "ZMPOP": write(-4).keys(Keys::Counted(1)),
-        Bzmpop = "BZMPOP": write(-5).keys(Keys::Counted(2)).blocks(),
+        Bzmpop = "BZMPOP": write(-5).keys(Keys::Counted(2)).blocks(Blocks::First),
         Zrandmember = "ZRANDMEMBER": read(-2),
         Zrangestore = "ZRANGESTORE": write(-5).keys(Keys::Two).grows(),
         Zlexcount = "ZLEXCOUNT": read(4),
@@ -463,6 +508,23 @@ commands! {
         Zrevrangebylex = "ZREVRANGEBYLEX": read(-4),
         Zremrangebylex = "ZREMRANGEBYLEX": write(4),
         Zintercard = "ZINTERCARD": read(-3).keys(Keys::Counted(1)),
+    }
+    Stream(StreamCmd) {
+        Xadd = "XADD": write(-5).grows(),
+        Xlen = "XLEN": read(2),
+        Xrange = "XRANGE": read(-4),
+        Xrevrange = "XREVRANGE": read(-4),
+        Xdel = "XDEL": write(-3),
+        Xtrim = "XTRIM": write(-4),
+        Xsetid = "XSETID": write(-3),
+        Xread = "XREAD": read(-4).keys(Keys::Streams).blocks(Blocks::Option),
+        Xgroup = "XGROUP": write(-2).keys(Keys::Second).grows(),
+        Xreadgroup = "XREADGROUP": write(-7).keys(Keys::Streams).blocks(Blocks::Option),
+        Xack = "XACK": write(-4),
+        Xpending = "XPENDING": read(-3),
+        Xclaim = "XCLAIM": write(-6),
+        Xautoclaim = "XAUTOCLAIM": write(-6),
+        Xinfo = "XINFO": read(-2).keys(Keys::Second),
     }
     Markdown(MarkdownCmd) {
         Set = "MD.SET": write(3).grows(),

@@ -1,4 +1,4 @@
-//! Clients waiting for a list or sorted set to get something. A blocking command
+//! Clients waiting for a list, sorted set or stream to get something. A blocking command
 //! first runs like any other; if it finds nothing, its client waits, and it is
 //! run again when one of its keys is written.
 
@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use super::session::Blocked;
 use super::{ClientId, Store};
-use crate::command::table::{self, Command, ListCmd, Spec};
-use crate::command::{self};
+use crate::command::table::{self, Command, ListCmd, Spec, StreamCmd};
+use crate::command::{self, Timeout};
 use crate::db::{Bytes, Value};
 use crate::resp::{Args, Reply};
 
@@ -72,12 +72,15 @@ impl Store {
     }
 
     /// Makes a client wait. `empty` is what it gets if it times out.
-    pub(super) fn block(&mut self, id: ClientId, spec: Spec, args: Args, empty: Reply) {
-        // Already checked when the command ran.
-        let Ok(timeout) = command::block_timeout(&args) else {
-            return;
-        };
-
+    pub(super) fn block(
+        &mut self,
+        id: ClientId,
+        spec: Spec,
+        mut args: Args,
+        timeout: Timeout,
+        empty: Reply,
+    ) {
+        command::settle(&self.db, spec.command, &mut args);
         let keys = sources(&spec, &args);
 
         let Some(session) = self.sessions.get_mut(&id) else {
@@ -95,7 +98,10 @@ impl Store {
             keys,
             empty,
             wait: None,
-            deadline: timeout.map(|t| Instant::now() + t),
+            deadline: match timeout {
+                Timeout::Never => None,
+                Timeout::After(time) => Some(Instant::now() + time),
+            },
         });
     }
 
@@ -140,9 +146,14 @@ impl Store {
         };
 
         // A key of another type is not an error for a waiter: it goes on waiting.
-        let wanted = match blocked.spec.command {
-            Command::List(_) => matches!(self.db.value(key), Some(Value::List(_))),
-            _ => matches!(self.db.value(key), Some(Value::ZSet(_))),
+        let command = blocked.spec.command;
+        let wanted = match self.db.value(key) {
+            Some(Value::List(_)) => matches!(command, Command::List(_)),
+            Some(Value::ZSet(_)) => matches!(command, Command::ZSet(_)),
+            Some(Value::Stream(_)) => matches!(command, Command::Stream(_)),
+            // A group reader learns that its group went with the key.
+            None => command == Command::Stream(StreamCmd::Xreadgroup),
+            Some(_) => false,
         };
 
         if !wanted {

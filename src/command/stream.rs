@@ -1,0 +1,553 @@
+//! Adding to streams and reading them by position. Each command's arguments are
+//! read into types first, so that nothing is changed if one is wrong.
+
+mod group;
+
+use super::table::{StreamCmd, streams_at};
+use super::{Context, Error, Result, Timeout, bulks, parse_int, typed, typed_or_insert};
+use crate::db::{Bytes, Db, Value};
+use crate::pack::Pack;
+use crate::resp::Reply;
+use crate::stream::{EntryLog, MAX_FIELDS, StreamId, Trim};
+
+const INVALID_ID: Error =
+    Error::Other("ERR Invalid stream ID specified as stream command argument");
+
+/// A whole number without a sign, as the parts of an ID are.
+fn unsigned(text: &[u8]) -> Option<u64> {
+    if !text.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+
+    std::str::from_utf8(text).ok()?.parse().ok()
+}
+
+/// `ms-seq`, or `ms` alone with `seq` for the rest.
+fn parse_id_or(text: &[u8], seq: u64) -> std::result::Result<StreamId, Error> {
+    let mut parts = text.splitn(2, |&b| b == b'-');
+    let ms = parts.next().and_then(unsigned);
+    let seq = match parts.next() {
+        Some(part) => unsigned(part),
+        None => Some(seq),
+    };
+    Ok(StreamId::new(ms.ok_or(INVALID_ID)?, seq.ok_or(INVALID_ID)?))
+}
+
+fn parse_id(text: &[u8]) -> std::result::Result<StreamId, Error> {
+    parse_id_or(text, 0)
+}
+
+/// One end of a range of IDs.
+#[derive(Clone, Copy)]
+enum End {
+    Start,
+    Finish,
+}
+
+/// `-`, `+`, an ID, or `(` and an ID that is left out.
+fn parse_bound(text: &[u8], end: End) -> std::result::Result<StreamId, Error> {
+    let seq = match end {
+        End::Start => 0,
+        End::Finish => u64::MAX,
+    };
+
+    match text {
+        b"-" => Ok(StreamId::MIN),
+        b"+" => Ok(StreamId::MAX),
+        [b'(', rest @ ..] => {
+            let id = parse_id_or(rest, seq)?;
+
+            match end {
+                End::Start => id
+                    .next()
+                    .ok_or(Error::Other("ERR invalid start ID for the interval")),
+                End::Finish => id
+                    .previous()
+                    .ok_or(Error::Other("ERR invalid end ID for the interval")),
+            }
+        }
+        text => parse_id_or(text, seq),
+    }
+}
+
+/// An entry as `[id, [field, value, ...]]`.
+fn entry_reply(id: StreamId, fields: &Pack) -> Reply {
+    let fields = fields.iter().map(|item| Reply::Bulk(item.to_vec()));
+    Reply::Array(vec![id_reply(id), Reply::Array(fields.collect())])
+}
+
+fn id_reply(id: StreamId) -> Reply {
+    Reply::Bulk(id.to_string().into_bytes())
+}
+
+fn entries_reply<'a>(entries: impl Iterator<Item = (StreamId, &'a Pack)>) -> Reply {
+    Reply::Array(
+        entries
+            .map(|(id, fields)| entry_reply(id, fields))
+            .collect(),
+    )
+}
+
+fn at_least_zero(text: &[u8]) -> std::result::Result<u64, Error> {
+    u64::try_from(parse_int(text)?).map_err(|_| Error::Other("ERR value is out of range"))
+}
+
+/// `MAXLEN|MINID [=|~] threshold [LIMIT count]` from the start of `args`,
+/// returning it and what follows.
+///
+/// `~` allows cutting less than asked for; here it is always cut exactly.
+fn parse_trim(args: &[Bytes]) -> std::result::Result<Option<(Trim, &[Bytes])>, Error> {
+    let Some((word, mut rest)) = args.split_first() else {
+        return Ok(None);
+    };
+    let by_length = word.eq_ignore_ascii_case(b"MAXLEN");
+
+    if !by_length && !word.eq_ignore_ascii_case(b"MINID") {
+        return Ok(None);
+    }
+
+    let approximate = rest.first().is_some_and(|w| w == b"~");
+
+    if approximate || rest.first().is_some_and(|w| w == b"=") {
+        rest = &rest[1..];
+    }
+
+    let (threshold, mut rest) = rest.split_first().ok_or(Error::Syntax)?;
+    let trim = if by_length {
+        let len = u64::try_from(parse_int(threshold)?)
+            .map_err(|_| Error::Other("ERR The MAXLEN argument must be >= 0."))?;
+        Trim::MaxLen(len)
+    } else {
+        Trim::MinId(parse_id(threshold)?)
+    };
+
+    if let [word, limit, after @ ..] = rest
+        && word.eq_ignore_ascii_case(b"LIMIT")
+    {
+        if !approximate {
+            return Err(Error::Other(
+                "ERR syntax error, LIMIT cannot be used without the special ~ option",
+            ));
+        }
+
+        at_least_zero(limit)?;
+        rest = after;
+    }
+
+    Ok(Some((trim, rest)))
+}
+
+/// The ID `XADD` asks for.
+#[derive(Clone, Copy)]
+enum NewId {
+    /// `*`
+    Auto,
+    /// `ms-*`
+    AutoSeq(u64),
+    Exact(StreamId),
+}
+
+impl NewId {
+    fn parse(text: &[u8]) -> std::result::Result<Self, Error> {
+        if text == b"*" {
+            return Ok(Self::Auto);
+        }
+
+        if let Some(ms) = text.strip_suffix(b"-*") {
+            return Ok(Self::AutoSeq(unsigned(ms).ok_or(INVALID_ID)?));
+        }
+
+        let id = parse_id(text)?;
+
+        if id == StreamId::MIN {
+            return Err(Error::Other(
+                "ERR The ID specified in XADD must be greater than 0-0",
+            ));
+        }
+
+        Ok(Self::Exact(id))
+    }
+
+    /// The ID an entry added to `log` at `now` gets.
+    fn resolve(self, log: &EntryLog, now: u64) -> std::result::Result<StreamId, Error> {
+        const SMALLER: Error = Error::Other(
+            "ERR The ID specified in XADD is equal or smaller than the target stream top item",
+        );
+        const FULL: Error = Error::Other(
+            "ERR The stream has exhausted the last possible ID, unable to add more items",
+        );
+        let last = log.last_id();
+
+        match self {
+            _ if last == StreamId::MAX => Err(FULL),
+            Self::Auto => log.next_id(now).ok_or(FULL),
+            Self::AutoSeq(ms) if ms > last.ms => Ok(StreamId::new(ms, 0)),
+            Self::AutoSeq(ms) if ms == last.ms => {
+                let seq = last.seq.checked_add(1).ok_or(SMALLER)?;
+                Ok(StreamId::new(ms, seq))
+            }
+            Self::Exact(id) if id > last => Ok(id),
+            Self::AutoSeq(_) | Self::Exact(_) => Err(SMALLER),
+        }
+    }
+}
+
+/// `XADD key [NOMKSTREAM] [MAXLEN|MINID ...] *|id field value [field value ...]`
+struct Add<'a> {
+    create: bool,
+    trim: Option<Trim>,
+    id: NewId,
+    fields: &'a [Bytes],
+}
+
+impl<'a> Add<'a> {
+    fn parse(mut args: &'a [Bytes]) -> std::result::Result<Self, Error> {
+        let (mut create, mut trim) = (true, None);
+
+        loop {
+            if let Some((found, rest)) = parse_trim(args)? {
+                (trim, args) = (Some(found), rest);
+                continue;
+            }
+
+            let (word, rest) = args.split_first().ok_or(Error::Arity)?;
+            args = rest;
+
+            if word.eq_ignore_ascii_case(b"NOMKSTREAM") {
+                create = false;
+                continue;
+            }
+
+            let id = NewId::parse(word)?;
+
+            if args.is_empty() || !args.len().is_multiple_of(2) {
+                return Err(Error::Arity);
+            }
+
+            if args.len() / 2 > MAX_FIELDS {
+                return Err(Error::Other("ERR too many fields in one entry"));
+            }
+
+            return Ok(Self {
+                create,
+                trim,
+                id,
+                fields: args,
+            });
+        }
+    }
+}
+
+fn add(ctx: &mut Context, key: &[u8], args: &[Bytes]) -> Result {
+    let wanted = Add::parse(args)?;
+    let now = ctx.now;
+    // Settled before anything is made, so that a refused ID changes nothing.
+    let id = match typed!(ctx, key, Stream) {
+        Some(stream) => wanted.id.resolve(&stream.log, now)?,
+        None if wanted.create => wanted.id.resolve(&EntryLog::default(), now)?,
+        None => return Ok(Reply::Null),
+    };
+
+    let stream = typed_or_insert!(ctx, key, Stream);
+    stream
+        .log
+        .append(id, wanted.fields.iter().map(Vec::as_slice));
+    let cut = wanted.trim.map_or(0, |trim| stream.log.trim(trim));
+    let len = stream.log.len();
+
+    ctx.log.xadd(key, id, wanted.fields);
+
+    if cut > 0 {
+        ctx.log.xtrim(key, len);
+    }
+
+    Ok(id_reply(id))
+}
+
+/// `XRANGE key start end [COUNT n]`, or reversed with the ends swapped.
+fn range(ctx: &mut Context, args: &[Bytes], reverse: bool) -> Result {
+    let [_, key, first, second, options @ ..] = args else {
+        return Err(Error::Arity);
+    };
+    let (start, end) = if reverse {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let (start, end) = (
+        parse_bound(start, End::Start)?,
+        parse_bound(end, End::Finish)?,
+    );
+    let count = match options {
+        [] => None,
+        [word, n] if word.eq_ignore_ascii_case(b"COUNT") => {
+            Some(usize::try_from(parse_int(n)?.max(0)).map_err(|_| Error::Syntax)?)
+        }
+        _ => return Err(Error::Syntax),
+    };
+    let Some(stream) = typed!(ctx, key, Stream) else {
+        return Ok(Reply::Array(Vec::new()));
+    };
+
+    if count == Some(0) {
+        return Ok(Reply::NullArray);
+    }
+
+    let found = stream.log.range(start, end);
+    let count = count.unwrap_or(usize::MAX);
+    Ok(if reverse {
+        entries_reply(found.rev().take(count))
+    } else {
+        entries_reply(found.take(count))
+    })
+}
+
+/// What `XREAD` and `XREADGROUP` are asked.
+struct Read<'a> {
+    /// The group and the consumer, for `XREADGROUP`.
+    group: Option<(&'a Bytes, &'a Bytes)>,
+    count: usize,
+    block: Option<Timeout>,
+    no_ack: bool,
+    keys: &'a [Bytes],
+    /// One for each key.
+    ids: &'a [Bytes],
+}
+
+impl<'a> Read<'a> {
+    fn parse(args: &'a [Bytes]) -> std::result::Result<Self, Error> {
+        let streams = streams_at(args).ok_or(Error::Syntax)?;
+        let (options, rest) = args.split_at(streams);
+        let rest = &rest[1..];
+
+        if rest.is_empty() || !rest.len().is_multiple_of(2) {
+            return Err(Error::Other(
+                "ERR Unbalanced list of streams: for each stream key an ID or '$' must be \
+                 specified.",
+            ));
+        }
+
+        let (keys, ids) = rest.split_at(rest.len() / 2);
+        let mut read = Self {
+            group: None,
+            count: usize::MAX,
+            block: None,
+            no_ack: false,
+            keys,
+            ids,
+        };
+        let mut options = options.iter().skip(1);
+
+        while let Some(option) = options.next() {
+            if option.eq_ignore_ascii_case(b"COUNT") {
+                let count = parse_int(options.next().ok_or(Error::Syntax)?)?;
+                // None or less means all.
+                read.count = usize::try_from(count)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .unwrap_or(usize::MAX);
+            } else if option.eq_ignore_ascii_case(b"BLOCK") {
+                read.block = Some(timeout(options.next().ok_or(Error::Syntax)?)?);
+            } else if option.eq_ignore_ascii_case(b"NOACK") {
+                read.no_ack = true;
+            } else if option.eq_ignore_ascii_case(b"GROUP") {
+                let group = options.next().ok_or(Error::Syntax)?;
+                read.group = Some((group, options.next().ok_or(Error::Syntax)?));
+            } else {
+                return Err(Error::Syntax);
+            }
+        }
+
+        Ok(read)
+    }
+}
+
+/// A `BLOCK` time in ms, where 0 is for ever.
+fn timeout(text: &[u8]) -> std::result::Result<Timeout, Error> {
+    let millis = parse_int(text)
+        .map_err(|_| Error::Other("ERR timeout is not an integer or out of range"))?;
+    let millis = u64::try_from(millis).map_err(|_| Error::Other("ERR timeout is negative"))?;
+
+    Ok(match millis {
+        0 => Timeout::Never,
+        // Bounded, so that adding it to the clock cannot overflow.
+        millis => Timeout::After(std::time::Duration::from_millis(millis.min(1 << 50))),
+    })
+}
+
+/// The `BLOCK` option of a read.
+pub(super) fn block_option(args: &[Bytes]) -> std::result::Result<Option<Timeout>, Error> {
+    Ok(Read::parse(args)?.block)
+}
+
+/// Replaces each `$` of an `XREAD` with the ID it stands for now.
+pub(super) fn settle(db: &Db, args: &mut [Bytes]) {
+    let Ok(read) = Read::parse(args) else {
+        return;
+    };
+    let count = read.keys.len();
+    let first_id = args.len() - count;
+
+    for i in first_id..args.len() {
+        if args[i] == b"$" {
+            let last = match db.value(&args[i - count]) {
+                Some(Value::Stream(stream)) => stream.log.last_id(),
+                _ => StreamId::MIN,
+            };
+            args[i] = last.to_string().into_bytes();
+        }
+    }
+}
+
+/// `XREAD [COUNT n] [BLOCK ms] STREAMS key... id...`
+fn read(ctx: &mut Context, args: &[Bytes]) -> Result {
+    let wanted = Read::parse(args)?;
+
+    if wanted.group.is_some() || wanted.no_ack {
+        return Err(Error::Syntax);
+    }
+
+    let mut found = Vec::new();
+
+    for (key, id) in wanted.keys.iter().zip(wanted.ids) {
+        // `$` is only what is added from now on: nothing, the first time.
+        let after = (id.as_slice() != b"$").then(|| parse_id(id)).transpose()?;
+        let (Some(stream), Some(after)) = (typed!(ctx, key, Stream), after) else {
+            continue;
+        };
+        let mut entries = stream.log.after(after).take(wanted.count).peekable();
+
+        if entries.peek().is_some() {
+            found.push(Reply::Array(vec![
+                Reply::Bulk(key.clone()),
+                entries_reply(entries),
+            ]));
+        }
+    }
+
+    Ok(if found.is_empty() {
+        Reply::NullArray
+    } else {
+        Reply::Array(found)
+    })
+}
+
+fn delete(ctx: &mut Context, args: &[Bytes], key: &[u8], ids: &[Bytes]) -> Result {
+    let ids = ids
+        .iter()
+        .map(|id| parse_id(id))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let Some(stream) = typed!(ctx, key, Stream) else {
+        return Ok(Reply::Int(0));
+    };
+    let deleted = ids.into_iter().filter(|&id| stream.log.delete(id)).count();
+
+    if deleted > 0 {
+        ctx.record(args);
+    }
+
+    Ok(Reply::Int(deleted as i64))
+}
+
+/// `XTRIM key MAXLEN|MINID [=|~] threshold [LIMIT count]`
+fn trim(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
+    let Some((trim, [])) = parse_trim(options)? else {
+        return Err(Error::Syntax);
+    };
+    let Some(stream) = typed!(ctx, key, Stream) else {
+        return Ok(Reply::Int(0));
+    };
+    let (cut, len) = (stream.log.trim(trim), stream.log.len());
+
+    if cut > 0 {
+        ctx.log.xtrim(key, len);
+    }
+
+    Ok(Reply::Int(cut as i64))
+}
+
+/// `XSETID key last-id [ENTRIESADDED n] [MAXDELETEDID id]`
+fn set_id(ctx: &mut Context, args: &[Bytes], key: &[u8], last: &[u8], rest: &[Bytes]) -> Result {
+    let last = parse_id(last)?;
+    let (mut added, mut max_deleted) = (None, None);
+
+    for option in rest.chunks(2) {
+        let [name, value] = option else {
+            return Err(Error::Syntax);
+        };
+
+        if name.eq_ignore_ascii_case(b"ENTRIESADDED") {
+            added = Some(at_least_zero(value)?);
+        } else if name.eq_ignore_ascii_case(b"MAXDELETEDID") {
+            max_deleted = Some(parse_id(value)?);
+        } else {
+            return Err(Error::Syntax);
+        }
+    }
+
+    let Some(stream) = typed!(ctx, key, Stream) else {
+        return Err(Error::Other("ERR no such key"));
+    };
+
+    if added.is_some_and(|added| added < stream.log.len() as u64) {
+        return Err(Error::Other(
+            "ERR The entries_added specified in XSETID is smaller than the target stream length",
+        ));
+    }
+
+    if max_deleted.is_some_and(|id| id > last) {
+        return Err(Error::Other(
+            "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id",
+        ));
+    }
+
+    if last < stream.log.max_deleted() {
+        return Err(Error::Other(
+            "ERR The ID specified in XSETID is smaller than current max_deleted_entry_id",
+        ));
+    }
+
+    if !stream.log.set_counters(last, added, max_deleted) {
+        return Err(Error::Other(
+            "ERR The ID specified in XSETID is smaller than the target stream top item",
+        ));
+    }
+
+    ctx.record(args);
+    Ok(Reply::ok())
+}
+
+/// Runs one command of this group.
+pub(super) fn execute(ctx: &mut Context, command: StreamCmd, args: &[Bytes]) -> Result {
+    use StreamCmd as C;
+
+    match (command, args) {
+        (C::Xadd, [_, key, rest @ ..]) => add(ctx, key, rest),
+        (C::Xlen, [_, key]) => Ok(Reply::Int(
+            typed!(ctx, key, Stream).map_or(0, |s| s.log.len() as i64),
+        )),
+        (C::Xrange, _) => range(ctx, args, false),
+        (C::Xrevrange, _) => range(ctx, args, true),
+        (C::Xdel, [_, key, ids @ ..]) => delete(ctx, args, key, ids),
+        (C::Xtrim, [_, key, options @ ..]) => trim(ctx, key, options),
+        (C::Xsetid, [_, key, last, rest @ ..]) => set_id(ctx, args, key, last, rest),
+        (C::Xread, _) => read(ctx, args),
+        (C::Xreadgroup, _) => group::read(ctx, args),
+        (C::Xgroup, [_, sub, rest @ ..]) => group::manage(ctx, sub, rest),
+        (C::Xack, [_, key, name, ids @ ..]) => group::acknowledge(ctx, args, key, name, ids),
+        (C::Xpending, [_, key, name, rest @ ..]) => group::pending(ctx, key, name, rest),
+        (C::Xclaim, [_, key, name, consumer, idle, rest @ ..]) => {
+            group::claim(ctx, key, name, consumer, idle, rest)
+        }
+        (C::Xautoclaim, [_, key, name, consumer, idle, start, rest @ ..]) => {
+            group::auto_claim(ctx, key, name, consumer, idle, start, rest)
+        }
+        (C::Xinfo, [_, sub, rest @ ..]) => group::info(ctx, sub, rest),
+        _ => Err(Error::Arity),
+    }
+}
+
+/// An array of IDs.
+fn ids_reply(ids: &[StreamId]) -> Reply {
+    bulks(&ids.iter().map(StreamId::to_string).collect::<Vec<_>>())
+}

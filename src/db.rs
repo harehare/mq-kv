@@ -8,6 +8,7 @@ use crate::eviction::{Access, Rng};
 use crate::keyspace::Keyspace;
 use crate::list::List;
 use crate::pack::Pack;
+use crate::stream::Stream;
 use crate::text::{Field, Str};
 
 /// A binary-safe string.
@@ -266,6 +267,8 @@ pub enum Value {
     Set(Set),
     /// A sorted set.
     ZSet(SortedSet),
+    /// A stream. Unlike the collections, it stays when emptied.
+    Stream(Box<Stream>),
     /// A Markdown document.
     Markdown(Box<crate::markdown::Document>),
     /// Agent memory.
@@ -283,6 +286,7 @@ impl Value {
             Self::List(_) => "list",
             Self::Set(_) => "set",
             Self::ZSet(_) => "zset",
+            Self::Stream(_) => "stream",
             Self::Markdown(_) => "markdown",
             Self::Memory(_) => "memory",
         }
@@ -291,7 +295,7 @@ impl Value {
     /// Whether this is a collection with nothing left in it.
     pub fn is_empty_collection(&self) -> bool {
         match self {
-            Self::Str(_) | Self::Markdown(_) => false,
+            Self::Str(_) | Self::Stream(_) | Self::Markdown(_) => false,
             Self::Memory(m) => m.is_empty(),
             Self::Hash(h) => h.is_empty(),
             Self::List(l) => l.is_empty(),

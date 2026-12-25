@@ -731,6 +731,111 @@ LPOS p z
 LPOS p z COUNT 1
 LPOS missing a
 LPOS p b RANK 0
+XADD x 1-1 a 1
+XADD x 1-2 b 2 c 3
+XADD x 2 d 4
+XADD x 2-* e 5
+XADD x 3-0 f 6
+XADD x 3-0 f 6
+XADD x 0-0 f 6
+XADD x 1 f
+XADD x abc f v
+XADD x 9-1
+XADD none NOMKSTREAM * f v
+XADD empty 0-* f v
+XLEN x
+XLEN none
+TYPE x
+XRANGE x - +
+XRANGE x 1 2
+XRANGE x (1-1 (3-0
+XRANGE x - + COUNT 2
+XRANGE x - + COUNT 0
+XRANGE x + -
+XRANGE none - +
+XREVRANGE x + -
+XREVRANGE x 2 1 COUNT 1
+XRANGE x (18446744073709551615-18446744073709551615 +
+XREAD STREAMS x 0
+XREAD COUNT 2 STREAMS x none 1-1 0
+XREAD STREAMS x $
+XREAD STREAMS x 3
+XREAD STREAMS x
+XREAD STREAMS k 0
+XGROUP CREATE x g 0
+XGROUP CREATE x g 0
+XGROUP CREATE none g $
+XGROUP CREATE made g $ MKSTREAM
+XLEN made
+XGROUP CREATE x tail $
+XREADGROUP GROUP g alice COUNT 2 STREAMS x >
+XREADGROUP GROUP g bob COUNT 1 STREAMS x >
+XREADGROUP GROUP g alice STREAMS x 0
+XREADGROUP GROUP g carol STREAMS x 0
+XREADGROUP GROUP nog alice STREAMS x >
+XREADGROUP GROUP g alice STREAMS none >
+XREADGROUP GROUP g alice STREAMS x $
+XINFO GROUPS x
+XPENDING x g
+XPENDING x tail
+XPENDING x nog
+XPENDING x g - + 0
+XACK x g 1-1
+XACK x g 1-1
+XACK x nog 1-1
+XACK x g bad
+XPENDING x g
+XDEL x 1-2
+XDEL x 1-2 9-9
+XINFO GROUPS x
+XREADGROUP GROUP g alice STREAMS x 0
+XCLAIM x g carol 0 1-2 JUSTID
+XCLAIM x g carol 0 2-0 JUSTID
+XCLAIM x g carol 0 2-1
+XCLAIM x g carol 0 2-1 FORCE JUSTID
+XCLAIM x g carol 100000 2-0 JUSTID
+XPENDING x g
+XAUTOCLAIM x g dave 0 0
+XAUTOCLAIM x g dave 0 0 COUNT 1 JUSTID
+XAUTOCLAIM x g dave 0 0 COUNT 0
+XREADGROUP GROUP g alice NOACK STREAMS x >
+XPENDING x g
+XGROUP CREATECONSUMER x g erin
+XGROUP CREATECONSUMER x g erin
+XGROUP DELCONSUMER x g dave
+XGROUP DELCONSUMER x g dave
+XGROUP SETID x g 0
+XINFO GROUPS x
+XGROUP SETID x g $
+XINFO GROUPS x
+XGROUP SETID x nog 0
+XGROUP DESTROY x tail
+XGROUP DESTROY x tail
+XGROUP DESTROY none tail
+XTRIM x MAXLEN 2
+XTRIM x MINID = 3
+XTRIM x MAXLEN ~ 0 LIMIT 10
+XTRIM x MAXLEN 0 LIMIT 10
+XTRIM x MAXLEN -1
+XLEN x
+TYPE x
+XINFO STREAM x
+XSETID x 1-0
+XSETID x 100-0
+XSETID x 100-0 ENTRIESADDED 50 MAXDELETEDID 3-0
+XSETID none 1-0
+XADD x 100-0 f v
+XINFO STREAM x
+XINFO STREAM none
+XINFO GROUPS none
+XADD y MAXLEN 1 1-1 a 1
+XADD y MAXLEN = 1 2-2 b 2
+XADD y MINID 3 3-3 c 3
+XRANGE y - +
+GET x
+LPUSH x a
+XREAD BLOCK 10 STREAMS x $
+XREAD BLOCK -1 STREAMS x $
 """.strip().splitlines()
 
 
@@ -766,7 +871,19 @@ def connect(port):
     return run
 
 
+def without_radix_tree(reply):
+    """XINFO STREAM without what tells how Valkey lays out a stream."""
+    if isinstance(reply, tuple) and reply[0] == "%":
+        return ("%", [p for p in reply[1] if not p[0].startswith(b"radix-tree")])
+    if isinstance(reply, list) and b"radix-tree-keys" in reply:
+        at = reply.index(b"radix-tree-keys")
+        return reply[:at] + reply[at + 4 :]
+    return reply
+
+
 def normalize(name, reply):
+    if name == "XINFO":
+        reply = without_radix_tree(reply)
     # Fields and members come in no particular order.
     if name in ("SSCAN", "HSCAN") and isinstance(reply, list):
         items = reply[1]

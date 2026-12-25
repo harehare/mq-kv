@@ -8,6 +8,7 @@ use mq_kv::aof::{Aof, Fsync};
 use mq_kv::command::{self, Context, Log};
 use mq_kv::db::{Db, Value};
 use mq_kv::resp::Reply;
+use mq_kv::stream::{Stream, StreamId};
 
 fn temp(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("mq-kv-{}-{name}.aof", std::process::id()));
@@ -163,6 +164,34 @@ fn finish(aof: &mut Aof) {
     }
 }
 
+/// A stream's entries, counters and groups. When a consumer was last heard
+/// from is not kept.
+fn stream_items(stream: &Stream) -> Vec<String> {
+    let log = &stream.log;
+    let mut items: Vec<String> = log
+        .range(StreamId::MIN, StreamId::MAX)
+        .map(|(id, fields)| format!("{id} {:?}", fields.iter().collect::<Vec<_>>()))
+        .collect();
+    items.push(format!(
+        "last {} added {} deleted {}",
+        log.last_id(),
+        log.added(),
+        log.max_deleted()
+    ));
+
+    for (name, group) in &stream.groups {
+        items.push(format!(
+            "group {name:?} {} {:?} {:?}",
+            group.last_delivered,
+            group.entries_read,
+            group.consumers().keys().collect::<Vec<_>>()
+        ));
+        items.extend(group.pending().iter().map(|(id, p)| format!("{id} {p:?}")));
+    }
+
+    items
+}
+
 /// Every key, value and expiry, in a comparable order.
 fn dump(db: &Db) -> Vec<String> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -185,6 +214,7 @@ fn dump(db: &Db) -> Vec<String> {
                 Value::List(l) => l.iter().map(&text).collect(),
                 Value::Set(s) => s.iter().map(&text).collect(),
                 Value::ZSet(z) => z.iter().map(|(m, s)| format!("{}={s}", text(m))).collect(),
+                Value::Stream(s) => stream_items(s),
             };
 
             if matches!(value, Value::Hash(_) | Value::Set(_)) {
@@ -232,6 +262,27 @@ fn rewrite_keeps_the_data_and_what_came_after() {
     }
 
     for line in ["ZADD z inf top", "PEXPIREAT l 9000", "SET e v PXAT 8000"] {
+        run(&mut db, &mut aof, line);
+    }
+
+    for line in [
+        "XADD x 1-1 a 1",
+        "XADD x * b 2",
+        "XADD x * c 3",
+        "XADD x * d 4",
+        "XGROUP CREATE x g 0",
+        "XGROUP CREATE x empty $ ENTRIESREAD 4",
+        "XREADGROUP GROUP g alice COUNT 2 STREAMS x >",
+        "XREADGROUP GROUP g bob COUNT 1 STREAMS x >",
+        "XCLAIM x g bob 0 1-1",
+        "XACK x g 1-1",
+        "XDEL x 1-1",
+        // Still pending: it must stay so.
+        "XDEL x 1000-0",
+        "XGROUP CREATECONSUMER x g idle",
+        "XGROUP CREATE emptied g $ MKSTREAM",
+        "XADD trimmed MAXLEN 0 5-5 f v",
+    ] {
         run(&mut db, &mut aof, line);
     }
 

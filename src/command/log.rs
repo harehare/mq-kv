@@ -4,6 +4,7 @@
 use super::Side;
 use crate::db::Bytes;
 use crate::resp::Args;
+use crate::stream::StreamId;
 
 /// Changes waiting to be written out.
 #[derive(Default)]
@@ -23,6 +24,36 @@ fn args<const N: usize>(parts: [&[u8]; N]) -> Args {
 
 fn number(n: u64) -> Bytes {
     n.to_string().into_bytes()
+}
+
+/// How `ENTRIESREAD` spells a count that may not be known.
+pub(crate) fn entries_read(read: Option<u64>) -> Bytes {
+    read.map_or_else(|| b"-1".to_vec(), number)
+}
+
+/// `XCLAIM ... FORCE JUSTID`, which makes `id` pending just so.
+pub(crate) fn claim_command(
+    key: &[u8],
+    group: &[u8],
+    consumer: &[u8],
+    id: StreamId,
+    delivered_at: u64,
+    deliveries: u64,
+) -> Args {
+    args([
+        b"XCLAIM",
+        key,
+        group,
+        consumer,
+        b"0",
+        id.to_string().as_bytes(),
+        b"TIME",
+        &number(delivered_at),
+        b"RETRYCOUNT",
+        &number(deliveries),
+        b"FORCE",
+        b"JUSTID",
+    ])
 }
 
 impl Log {
@@ -172,6 +203,88 @@ impl Log {
             command.extend(members);
             command
         });
+    }
+
+    /// `XADD key id field value...`
+    pub fn xadd(&mut self, key: &[u8], id: StreamId, fields: &[Bytes]) {
+        self.push(|| {
+            let mut command = args([b"XADD", key, id.to_string().as_bytes()]);
+            command.extend_from_slice(fields);
+            command
+        });
+    }
+
+    /// `XTRIM key MAXLEN len`
+    pub fn xtrim(&mut self, key: &[u8], len: usize) {
+        self.push(|| args([b"XTRIM", key, b"MAXLEN", &number(len as u64)]));
+    }
+
+    /// `claim_command`
+    pub fn xclaim(
+        &mut self,
+        key: &[u8],
+        group: &[u8],
+        consumer: &[u8],
+        id: StreamId,
+        delivered_at: u64,
+        deliveries: u64,
+    ) {
+        self.push(|| claim_command(key, group, consumer, id, delivered_at, deliveries));
+    }
+
+    /// `XACK key group id...`
+    pub fn xack(&mut self, key: &[u8], group: &[u8], ids: &[StreamId]) {
+        self.push(|| {
+            let mut command = args([b"XACK", key, group]);
+            command.extend(ids.iter().map(|id| id.to_string().into_bytes()));
+            command
+        });
+    }
+
+    /// `XGROUP CREATE key group id MKSTREAM ENTRIESREAD n`
+    pub fn xgroup_create(&mut self, key: &[u8], group: &[u8], id: StreamId, read: Option<u64>) {
+        self.push(|| {
+            args([
+                b"XGROUP",
+                b"CREATE",
+                key,
+                group,
+                id.to_string().as_bytes(),
+                b"MKSTREAM",
+                b"ENTRIESREAD",
+                &entries_read(read),
+            ])
+        });
+    }
+
+    /// `XGROUP SETID key group id ENTRIESREAD n`
+    pub fn xgroup_set_id(&mut self, key: &[u8], group: &[u8], id: StreamId, read: Option<u64>) {
+        self.push(|| {
+            args([
+                b"XGROUP",
+                b"SETID",
+                key,
+                group,
+                id.to_string().as_bytes(),
+                b"ENTRIESREAD",
+                &entries_read(read),
+            ])
+        });
+    }
+
+    /// `XGROUP DESTROY key group`
+    pub fn xgroup_destroy(&mut self, key: &[u8], group: &[u8]) {
+        self.push(|| args([b"XGROUP", b"DESTROY", key, group]));
+    }
+
+    /// `XGROUP CREATECONSUMER key group consumer`
+    pub fn xgroup_create_consumer(&mut self, key: &[u8], group: &[u8], consumer: &[u8]) {
+        self.push(|| args([b"XGROUP", b"CREATECONSUMER", key, group, consumer]));
+    }
+
+    /// `XGROUP DELCONSUMER key group consumer`
+    pub fn xgroup_delete_consumer(&mut self, key: &[u8], group: &[u8], consumer: &[u8]) {
+        self.push(|| args([b"XGROUP", b"DELCONSUMER", key, group, consumer]));
     }
 
     /// `LPOP key count` or `RPOP key count`

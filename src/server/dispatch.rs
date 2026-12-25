@@ -71,12 +71,22 @@ impl Store {
             Err(reply) => Some(reply),
             Ok(()) if self.queues(id, spec.command) => Some(self.queue(id, spec, args.clone())),
             Ok(()) => match self.run_noting_writes(id, &spec, &args)? {
-                // Nothing there yet: the reply comes later.
-                Some(empty @ (Reply::Null | Reply::NullArray)) if spec.blocks => {
-                    self.block(id, spec, args.clone(), empty);
-                    // There is no reply to hold yet.
-                    self.hold = None;
-                    None
+                // Nothing there yet: the reply may come later.
+                Some(empty @ (Reply::Null | Reply::NullArray)) => {
+                    // Already checked when the command ran.
+                    let timeout = spec
+                        .blocks
+                        .and_then(|b| command::block_timeout(b, &args).ok().flatten());
+
+                    match timeout {
+                        Some(timeout) => {
+                            self.block(id, spec, args.clone(), timeout, empty);
+                            // There is no reply to hold yet.
+                            self.hold = None;
+                            None
+                        }
+                        None => Some(empty),
+                    }
                 }
                 reply => reply,
             },

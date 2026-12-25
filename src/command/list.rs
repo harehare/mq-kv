@@ -1,6 +1,6 @@
 use super::table::ListCmd;
 use super::{
-    Context, Error, MultiPop, Result, block_timeout, bulks, parse_int, range, typed,
+    Blocks, Context, Error, MultiPop, Result, block_timeout, bulks, parse_int, range, typed,
     typed_or_insert,
 };
 use crate::db::Bytes;
@@ -246,21 +246,21 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
         }
         (C::Rpoplpush, [_, from, to]) => move_item(ctx, from, to, Side::Right, Side::Left),
         (C::Blpop | C::Brpop, [_, keys @ .., _]) => {
-            block_timeout(args)?;
+            block_timeout(Blocks::Last, args)?;
             pop_first(ctx, keys, Side::of(command))
         }
         (C::Blmove, [_, from, to, take, put, _]) => {
             let (take, put) = (Side::parse(take)?, Side::parse(put)?);
-            block_timeout(args)?;
+            block_timeout(Blocks::Last, args)?;
             move_item(ctx, from, to, take, put)
         }
         (C::Brpoplpush, [_, from, to, _]) => {
-            block_timeout(args)?;
+            block_timeout(Blocks::Last, args)?;
             move_item(ctx, from, to, Side::Right, Side::Left)
         }
         (C::Lmpop, [_, rest @ ..]) => pop_many(ctx, MultiPop::parse(rest, ["LEFT", "RIGHT"])?),
         (C::Blmpop, [_, _, rest @ ..]) => {
-            block_timeout(args)?;
+            block_timeout(Blocks::First, args)?;
             pop_many(ctx, MultiPop::parse(rest, ["LEFT", "RIGHT"])?)
         }
         (C::Lpos, [_, key, item, options @ ..]) => position(ctx, key, item, options),

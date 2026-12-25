@@ -12,6 +12,8 @@
 //! The allocation is just as large as what it holds, so that a pack is only a
 //! pointer and a length, and fits in a value.
 
+use std::fmt;
+
 /// Bytes of the count of items, before the first.
 const HEADER: usize = 2;
 /// Items below this length have one byte for each of their two lengths.
@@ -38,6 +40,27 @@ fn varint(mut n: usize) -> ([u8; LENGTHS / 2], usize) {
         }
 
         out[used - 1] |= 0x80;
+    }
+}
+
+/// Bytes `item` takes with its two lengths.
+fn encoded_len(item: &[u8]) -> usize {
+    let head = varint(item.len()).1;
+    head + item.len() + varint(head + item.len()).1
+}
+
+/// Writes `item` and its lengths to `out`, which is `encoded_len` long.
+fn encode(item: &[u8], out: &mut [u8]) {
+    let (head, head_len) = varint(item.len());
+    let (tail, _) = varint(head_len + item.len());
+    let (head_at, rest) = out.split_at_mut(head_len);
+    let (item_at, tail_at) = rest.split_at_mut(item.len());
+    head_at.copy_from_slice(&head[..head_len]);
+    item_at.copy_from_slice(item);
+
+    // Backwards, as it is read from its end.
+    for (to, byte) in tail_at.iter_mut().rev().zip(tail) {
+        *to = byte;
     }
 }
 
@@ -103,9 +126,7 @@ impl Pack {
     /// where the new one is. Panics at 65,536 items, far more than packs are
     /// filled with.
     pub fn insert(&mut self, at: usize, item: &[u8]) -> usize {
-        let (head, head_len) = varint(item.len());
-        let (tail, tail_len) = varint(head_len + item.len());
-        let size = head_len + item.len() + tail_len;
+        let size = encoded_len(item);
         let count = u16::try_from(self.len() + 1).expect("fewer items in a pack");
 
         self.edit(|bytes| {
@@ -114,16 +135,7 @@ impl Pack {
             bytes.resize(len + size, 0);
             bytes[..HEADER].copy_from_slice(&count.to_le_bytes());
             bytes.copy_within(at..len, at + size);
-
-            let (head_at, rest) = bytes[at..at + size].split_at_mut(head_len);
-            let (item_at, tail_at) = rest.split_at_mut(item.len());
-            head_at.copy_from_slice(&head[..head_len]);
-            item_at.copy_from_slice(item);
-
-            // Backwards, as it is read from its end.
-            for (to, byte) in tail_at.iter_mut().rev().zip(tail) {
-                *to = byte;
-            }
+            encode(item, &mut bytes[at..at + size]);
         });
         at
     }
@@ -293,10 +305,32 @@ impl DoubleEndedIterator for Pairs<'_> {
     }
 }
 
+/// The items, as a slice of byte strings would print.
+impl fmt::Debug for Pack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 impl<'a> FromIterator<&'a [u8]> for Pack {
+    /// Allocates once, however many there are. Panics as `insert` does.
     fn from_iter<I: IntoIterator<Item = &'a [u8]>>(items: I) -> Self {
-        let mut pack = Self::default();
-        items.into_iter().for_each(|item| pack.push_back(item));
-        pack
+        let mut bytes = vec![0; HEADER];
+        let mut count = 0_usize;
+
+        for item in items {
+            let from = bytes.len();
+            bytes.resize(from + encoded_len(item), 0);
+            encode(item, &mut bytes[from..]);
+            count += 1;
+        }
+
+        if count == 0 {
+            return Self::default();
+        }
+
+        let count = u16::try_from(count).expect("fewer items in a pack");
+        bytes[..HEADER].copy_from_slice(&count.to_le_bytes());
+        Self(bytes.into_boxed_slice())
     }
 }

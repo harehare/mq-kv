@@ -1,7 +1,7 @@
 use super::table::ZSetCmd;
 use super::{
-    Context, Error, MultiPop, Result, ScanArgs, block_timeout, parse_float, parse_int, range,
-    sample, scan_page, typed, typed_or_insert,
+    Blocks, Context, Error, MultiPop, Result, ScanArgs, block_timeout, parse_float, parse_int,
+    range, sample, scan_page, typed, typed_or_insert,
 };
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -829,7 +829,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         }
         (C::Zmpop, [_, rest @ ..]) => pop_many(ctx, MultiPop::parse(rest, ["MIN", "MAX"])?),
         (C::Bzmpop, [_, _, rest @ ..]) => {
-            block_timeout(args)?;
+            block_timeout(Blocks::First, args)?;
             pop_many(ctx, MultiPop::parse(rest, ["MIN", "MAX"])?)
         }
         (C::Zrandmember, [_, key, options @ ..]) => random_member(ctx, key, options),
@@ -851,11 +851,11 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         }
         (C::Zintercard, [_, rest @ ..]) => intersection_size(ctx, rest),
         (C::Bzpopmin, [_, keys @ .., _]) => {
-            block_timeout(args)?;
+            block_timeout(Blocks::Last, args)?;
             pop_first(ctx, keys, End::Lowest)
         }
         (C::Bzpopmax, [_, keys @ .., _]) => {
-            block_timeout(args)?;
+            block_timeout(Blocks::Last, args)?;
             pop_first(ctx, keys, End::Highest)
         }
         (C::Zincrby, [_, key, by, member]) => {

@@ -1,0 +1,414 @@
+//! An append-only log of entries, read by position or through consumer groups,
+//! which remember what each of their consumers has been given and not yet
+//! acknowledged.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Bound;
+
+use crate::db::Bytes;
+use crate::pack::Pack;
+
+/// The most fields an entry may have, as many as its pack can count.
+pub const MAX_FIELDS: usize = u16::MAX as usize / 2;
+
+/// Where an entry is in its stream: the time it was added, and a number that
+/// tells apart those added in the same millisecond.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamId {
+    /// Milliseconds since the Unix epoch.
+    pub ms: u64,
+    /// Order within the millisecond.
+    pub seq: u64,
+}
+
+impl StreamId {
+    /// Before every entry; no entry has it.
+    pub const MIN: Self = Self::new(0, 0);
+    /// The last there could be.
+    pub const MAX: Self = Self::new(u64::MAX, u64::MAX);
+
+    /// The ID `ms-seq`.
+    pub const fn new(ms: u64, seq: u64) -> Self {
+        Self { ms, seq }
+    }
+
+    /// The one right after, unless this is `MAX`.
+    pub fn next(self) -> Option<Self> {
+        match self.seq.checked_add(1) {
+            Some(seq) => Some(Self { seq, ..self }),
+            None => Some(Self::new(self.ms.checked_add(1)?, 0)),
+        }
+    }
+
+    /// The one right before, unless this is `MIN`.
+    pub fn previous(self) -> Option<Self> {
+        match self.seq.checked_sub(1) {
+            Some(seq) => Some(Self { seq, ..self }),
+            None => Some(Self::new(self.ms.checked_sub(1)?, u64::MAX)),
+        }
+    }
+}
+
+impl fmt::Display for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.ms, self.seq)
+    }
+}
+
+/// An entry given to a consumer and not yet acknowledged.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    /// Who has it.
+    pub consumer: Bytes,
+    /// When it was last given out, in ms.
+    pub delivered_at: u64,
+    /// How often it has been given out.
+    pub deliveries: u64,
+}
+
+/// One reader of a group.
+#[derive(Debug, Clone, Default)]
+pub struct Consumer {
+    /// When it last asked for anything, in ms.
+    pub seen_at: u64,
+    /// When it last got an entry, if ever.
+    pub active_at: Option<u64>,
+    /// The entries it has, as in the group's `pending`.
+    pending: BTreeSet<StreamId>,
+}
+
+impl Consumer {
+    /// The entries it has not acknowledged, oldest first.
+    pub fn pending(&self) -> &BTreeSet<StreamId> {
+        &self.pending
+    }
+}
+
+/// Readers that share a stream between them.
+#[derive(Debug, Clone, Default)]
+pub struct Group {
+    /// New entries are those after this one.
+    pub last_delivered: StreamId,
+    /// How many entries of the stream's whole life are up to
+    /// `last_delivered`, if that is known.
+    pub entries_read: Option<u64>,
+    /// Kept with each consumer's set, so changed only through methods.
+    pending: BTreeMap<StreamId, Pending>,
+    consumers: BTreeMap<Bytes, Consumer>,
+}
+
+impl Group {
+    /// A group that has been given entries up to `last_delivered`.
+    pub fn new(last_delivered: StreamId, entries_read: Option<u64>) -> Self {
+        Self {
+            last_delivered,
+            entries_read,
+            ..Self::default()
+        }
+    }
+
+    /// Every entry not acknowledged, oldest first.
+    pub fn pending(&self) -> &BTreeMap<StreamId, Pending> {
+        &self.pending
+    }
+
+    /// The consumers, by name.
+    pub fn consumers(&self) -> &BTreeMap<Bytes, Consumer> {
+        &self.consumers
+    }
+
+    /// Finds or adds a consumer, noting that it was heard from. True if new.
+    pub fn touch(&mut self, name: &[u8], now: u64) -> bool {
+        if let Some(consumer) = self.consumers.get_mut(name) {
+            consumer.seen_at = now;
+            return false;
+        }
+
+        let consumer = Consumer {
+            seen_at: now,
+            ..Consumer::default()
+        };
+        self.consumers.insert(name.to_vec(), consumer);
+        true
+    }
+
+    /// Makes `id` pending for a consumer, taking it from whoever had it.
+    pub fn assign(&mut self, id: StreamId, consumer: &[u8], delivered_at: u64, deliveries: u64) {
+        self.acknowledge(id);
+        let held = self.consumers.entry(consumer.to_vec()).or_default();
+        held.pending.insert(id);
+        let pending = Pending {
+            consumer: consumer.to_vec(),
+            delivered_at,
+            deliveries,
+        };
+        self.pending.insert(id, pending);
+    }
+
+    /// Notes that a consumer was given something.
+    pub fn mark_active(&mut self, name: &[u8], now: u64) {
+        if let Some(consumer) = self.consumers.get_mut(name) {
+            consumer.active_at = Some(now);
+        }
+    }
+
+    /// Forgets a pending entry; false if it was not pending.
+    pub fn acknowledge(&mut self, id: StreamId) -> bool {
+        let Some(pending) = self.pending.remove(&id) else {
+            return false;
+        };
+
+        if let Some(consumer) = self.consumers.get_mut(&pending.consumer) {
+            consumer.pending.remove(&id);
+        }
+
+        true
+    }
+
+    /// Removes a consumer and what it had pending, returning how much that was.
+    pub fn remove_consumer(&mut self, name: &[u8]) -> usize {
+        let Some(consumer) = self.consumers.remove(name) else {
+            return 0;
+        };
+
+        for id in &consumer.pending {
+            self.pending.remove(id);
+        }
+
+        consumer.pending.len()
+    }
+}
+
+/// What to cut a stream down to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Trim {
+    /// At most this many of the newest.
+    MaxLen(u64),
+    /// Nothing older than this.
+    MinId(StreamId),
+}
+
+/// A stream: its entries, and the groups reading them.
+#[derive(Clone, Default)]
+pub struct Stream {
+    /// What has been added.
+    pub log: EntryLog,
+    /// The consumer groups, by name.
+    pub groups: BTreeMap<Bytes, Group>,
+}
+
+impl Stream {
+    /// A group to change, with the entries it reads.
+    pub fn group_mut(&mut self, name: &[u8]) -> Option<(&EntryLog, &mut Group)> {
+        Some((&self.log, self.groups.get_mut(name)?))
+    }
+}
+
+/// Entries in the order of their IDs, and what is remembered of those gone.
+#[derive(Clone, Default)]
+pub struct EntryLog {
+    /// Each entry's fields and values, one after another.
+    entries: BTreeMap<StreamId, Pack>,
+    /// The newest ID ever added, which new ones must be after.
+    last_id: StreamId,
+    /// The newest ID ever deleted by name, for working out how far behind a
+    /// group is.
+    max_deleted: StreamId,
+    /// Entries ever added.
+    added: u64,
+}
+
+impl EntryLog {
+    /// Entries now held.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether it holds no entry. It stays a stream all the same.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The newest ID ever added.
+    pub fn last_id(&self) -> StreamId {
+        self.last_id
+    }
+
+    /// The newest ID ever deleted by name.
+    pub fn max_deleted(&self) -> StreamId {
+        self.max_deleted
+    }
+
+    /// Entries ever added.
+    pub fn added(&self) -> u64 {
+        self.added
+    }
+
+    /// The ID an entry added at `now` gets: the time, or if the clock has not
+    /// passed the newest entry, the one after it.
+    pub fn next_id(&self, now: u64) -> Option<StreamId> {
+        if now > self.last_id.ms {
+            Some(StreamId::new(now, 0))
+        } else {
+            self.last_id.next()
+        }
+    }
+
+    /// Adds an entry after all others; false if `id` is not after them. `fields`
+    /// are names and values in turn, at most `MAX_FIELDS` of each.
+    pub fn append<'a>(&mut self, id: StreamId, fields: impl IntoIterator<Item = &'a [u8]>) -> bool {
+        if id <= self.last_id {
+            return false;
+        }
+
+        self.entries.insert(id, fields.into_iter().collect());
+        self.last_id = id;
+        self.added += 1;
+        true
+    }
+
+    /// Changes what `XSETID` changes. False if an entry is newer than `last`.
+    pub fn set_counters(
+        &mut self,
+        last: StreamId,
+        added: Option<u64>,
+        max_deleted: Option<StreamId>,
+    ) -> bool {
+        if self
+            .entries
+            .keys()
+            .next_back()
+            .is_some_and(|&top| last < top)
+        {
+            return false;
+        }
+
+        self.last_id = last;
+        self.added = added.unwrap_or(self.added);
+        self.max_deleted = max_deleted.unwrap_or(self.max_deleted);
+        true
+    }
+
+    /// Whether there is an entry with this ID.
+    pub fn contains(&self, id: StreamId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    /// The fields and values of an entry.
+    pub fn get(&self, id: StreamId) -> Option<&Pack> {
+        self.entries.get(&id)
+    }
+
+    /// The entries from `start` to `end`, both included.
+    pub fn range(
+        &self,
+        start: StreamId,
+        end: StreamId,
+    ) -> impl DoubleEndedIterator<Item = (StreamId, &Pack)> {
+        // `BTreeMap::range` panics if the start is after the end.
+        let range = (start <= end).then(|| self.entries.range(start..=end));
+        range
+            .into_iter()
+            .flatten()
+            .map(|(&id, fields)| (id, fields))
+    }
+
+    /// The entries after `id`.
+    pub fn after(&self, id: StreamId) -> impl Iterator<Item = (StreamId, &Pack)> {
+        let range = (Bound::Excluded(id), Bound::Unbounded);
+        self.entries.range(range).map(|(&id, fields)| (id, fields))
+    }
+
+    /// Removes an entry by name; false if there was none.
+    pub fn delete(&mut self, id: StreamId) -> bool {
+        let found = self.entries.remove(&id).is_some();
+
+        if found {
+            self.max_deleted = self.max_deleted.max(id);
+        }
+
+        found
+    }
+
+    /// Removes the oldest entries as `trim` asks, returning how many.
+    pub fn trim(&mut self, trim: Trim) -> usize {
+        let before = self.entries.len();
+
+        while let Some(&oldest) = self.entries.keys().next() {
+            let excess = match trim {
+                Trim::MaxLen(len) => self.entries.len() as u64 > len,
+                Trim::MinId(id) => oldest < id,
+            };
+
+            if !excess {
+                break;
+            }
+
+            self.entries.pop_first();
+        }
+
+        before - self.entries.len()
+    }
+
+    fn first_id(&self) -> StreamId {
+        self.entries.keys().next().copied().unwrap_or(StreamId::MIN)
+    }
+
+    /// Whether an entry from `from` on may have been deleted by name, so that
+    /// entries can no longer be counted from there.
+    fn deleted_from(&self, from: StreamId) -> bool {
+        !self.entries.is_empty() && self.max_deleted != StreamId::MIN && from <= self.max_deleted
+    }
+
+    /// How many entries of the stream's whole life are up to `id`, if that can
+    /// be told, as Valkey works it out.
+    pub fn entries_up_to(&self, id: StreamId) -> Option<u64> {
+        if self.added == 0 {
+            return Some(0);
+        }
+
+        if self.entries.is_empty() && id <= self.last_id {
+            return Some(self.added);
+        }
+
+        if id >= self.last_id {
+            return (id == self.last_id).then_some(self.added);
+        }
+
+        let (first, len) = (self.first_id(), self.entries.len() as u64);
+
+        if self.max_deleted >= first {
+            None
+        } else if id < first {
+            self.added.checked_sub(len)
+        } else if id == first {
+            self.added.checked_sub(len).map(|n| n + 1)
+        } else {
+            None
+        }
+    }
+
+    /// How many entries a group has yet to be given, if that can be told.
+    pub fn lag(&self, group: &Group) -> Option<u64> {
+        if self.added == 0 {
+            return Some(0);
+        }
+
+        let read = match group.entries_read {
+            Some(read) if !self.deleted_from(group.last_delivered) => read,
+            _ => self.entries_up_to(group.last_delivered)?,
+        };
+        Some(self.added.saturating_sub(read))
+    }
+
+    /// Records that `group` has now been given entries up to `id`.
+    pub fn advance(&self, group: &mut Group, id: StreamId) {
+        group.entries_read = match group.entries_read {
+            Some(read) if !self.deleted_from(group.last_delivered) => Some(read + 1),
+            _ if self.added > 0 => self.entries_up_to(id),
+            read => read,
+        };
+        group.last_delivered = id;
+    }
+}

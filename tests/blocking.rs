@@ -129,3 +129,47 @@ fn multi_pops_wait_with_the_timeout_first() {
 
     assert_eq!(waiter.run("BLMPOP 0.01 1 none LEFT"), "*-1");
 }
+
+#[test]
+fn an_added_entry_wakes_every_reader_of_a_stream() {
+    let addr = start(Config::default);
+    let (mut first, mut second) = (Client::new(addr), Client::new(addr));
+    let mut writer = Client::new(addr);
+    writer.run("XADD s 1-1 old 1");
+    // `$` is what is added from here on, however often the key changes.
+    first.send("XREAD BLOCK 0 STREAMS s $");
+    second.send("XREAD COUNT 1 BLOCK 0 STREAMS other s 0 1-1");
+    ran(&mut writer, "xread", 2);
+    writer.run("XADD s 2-1 new 2");
+    assert_eq!(first.read(), "[[s [[2-1 [new 2]]]]]");
+    assert_eq!(second.read(), "[[s [[2-1 [new 2]]]]]");
+
+    let started = Instant::now();
+    assert_eq!(first.run("XREAD BLOCK 50 STREAMS s $"), "*-1");
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    // Without BLOCK it does not wait.
+    assert_eq!(first.run("XREAD STREAMS s $"), "*-1");
+}
+
+#[test]
+fn each_new_entry_goes_to_one_reader_of_a_group() {
+    let addr = start(Config::default);
+    let (mut first, mut second) = (Client::new(addr), Client::new(addr));
+    let mut writer = Client::new(addr);
+    writer.run("XGROUP CREATE s g $ MKSTREAM");
+    first.send("XREADGROUP GROUP g a BLOCK 0 STREAMS s >");
+    ran(&mut writer, "xreadgroup", 1);
+    second.send("XREADGROUP GROUP g b BLOCK 0 STREAMS s >");
+    ran(&mut writer, "xreadgroup", 2);
+
+    writer.run("XADD s 1-1 n 1");
+    assert_eq!(first.read(), "[[s [[1-1 [n 1]]]]]");
+    writer.run("XADD s 2-1 n 2");
+    assert_eq!(second.read(), "[[s [[2-1 [n 2]]]]]");
+
+    // Whoever waits for a group that goes is told so.
+    first.send("XREADGROUP GROUP g a BLOCK 0 STREAMS s >");
+    ran(&mut writer, "xreadgroup", 3);
+    writer.run("DEL s");
+    assert!(first.read().starts_with("-NOGROUP"));
+}

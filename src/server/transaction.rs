@@ -32,6 +32,7 @@ fn queueable(command: Command) -> bool {
         | Command::List(_)
         | Command::Set(_)
         | Command::ZSet(_)
+        | Command::Stream(_)
         | Command::Markdown(_)
         | Command::Memory(_)
         | Command::Script(_) => true,
