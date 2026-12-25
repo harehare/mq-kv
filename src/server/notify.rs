@@ -3,8 +3,9 @@
 
 use super::Store;
 use crate::command::table::{
-    self, BitCmd as B, Command, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md,
-    MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
+    self, BitCmd as B, Command, GroupVerb, HashCmd as H, KeyCmd as K, ListCmd as L,
+    MarkdownCmd as Md, MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St,
+    ZSetCmd as Z,
 };
 use crate::db::Bytes;
 use crate::resp::{Args, Reply};
@@ -89,6 +90,11 @@ fn event(class: u16, name: &'static str, key: &[u8]) -> Event {
 
 fn has(args: &[Bytes], word: &str) -> bool {
     args.iter().any(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+}
+
+/// What a logged `XGROUP` did.
+fn group_verb(change: &Args) -> Option<GroupVerb> {
+    GroupVerb::parse(change.get(1)?)
 }
 
 /// Whether some logged change is called `name`.
@@ -306,22 +312,21 @@ fn events<'a>(
             X::Xreadgroup | X::Xclaim | X::Xautoclaim => (
                 changes
                     .iter()
-                    .filter(|c| c[0] == b"XGROUP" && c[1] == b"CREATECONSUMER")
-                    .map(|c| event(STREAM, "xgroup-createconsumer", &c[2]))
+                    .filter(|c| {
+                        c[0] == b"XGROUP" && group_verb(c) == Some(GroupVerb::CreateConsumer)
+                    })
+                    .map(|c| event(STREAM, GroupVerb::CreateConsumer.event(), &c[2]))
                     .collect(),
                 None,
             ),
             // The key comes after the subcommand.
-            X::Xgroup => changes.first().map_or((Vec::new(), None), |change| {
-                let name = match change[1].as_slice() {
-                    b"CREATE" => "xgroup-create",
-                    b"SETID" => "xgroup-setid",
-                    b"DESTROY" => "xgroup-destroy",
-                    b"CREATECONSUMER" => "xgroup-createconsumer",
-                    _ => "xgroup-delconsumer",
-                };
-                (vec![event(STREAM, name, &change[2])], None)
-            }),
+            X::Xgroup => {
+                let events = changes.first().and_then(|change| {
+                    let verb = group_verb(change)?;
+                    Some(event(STREAM, verb.event(), &change[2]))
+                });
+                (events.into_iter().collect(), None)
+            }
             _ => (Vec::new(), None),
         },
         Command::ZSet(c) => match c {

@@ -50,6 +50,60 @@ pub enum Keys {
     Streams,
 }
 
+/// What `XGROUP` can do to a group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GroupVerb {
+    /// Makes a group.
+    Create,
+    /// Moves where a group has read to.
+    SetId,
+    /// Removes a group.
+    Destroy,
+    /// Adds a consumer.
+    CreateConsumer,
+    /// Removes a consumer and what it had pending.
+    DeleteConsumer,
+}
+
+impl GroupVerb {
+    const ALL: [Self; 5] = [
+        Self::Create,
+        Self::SetId,
+        Self::Destroy,
+        Self::CreateConsumer,
+        Self::DeleteConsumer,
+    ];
+
+    /// How it is written after `XGROUP`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Create => "CREATE",
+            Self::SetId => "SETID",
+            Self::Destroy => "DESTROY",
+            Self::CreateConsumer => "CREATECONSUMER",
+            Self::DeleteConsumer => "DELCONSUMER",
+        }
+    }
+
+    /// The keyspace event of having done it.
+    pub fn event(self) -> &'static str {
+        match self {
+            Self::Create => "xgroup-create",
+            Self::SetId => "xgroup-setid",
+            Self::Destroy => "xgroup-destroy",
+            Self::CreateConsumer => "xgroup-createconsumer",
+            Self::DeleteConsumer => "xgroup-delconsumer",
+        }
+    }
+
+    /// Reads a name, in any case.
+    pub fn parse(name: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|verb| name.eq_ignore_ascii_case(verb.name().as_bytes()))
+    }
+}
+
 /// Where a command that may wait is told for how long.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Blocks {

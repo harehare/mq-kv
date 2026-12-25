@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::command::table::GroupVerb;
 use crate::command::{claim_command, entries_read};
 use crate::db::{Bytes, Db, Object, Value};
 use crate::resp;
@@ -136,8 +137,12 @@ fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
         command(out, "XADD", key, rest.map(<[u8]>::to_vec).to_vec());
     }
 
-    let group_command = |out: &mut Vec<u8>, sub: &str, rest: &[&[u8]]| {
-        let mut args = vec![b"XGROUP".to_vec(), sub.as_bytes().to_vec(), key.to_vec()];
+    let group_command = |out: &mut Vec<u8>, verb: GroupVerb, rest: &[&[u8]]| {
+        let mut args = vec![
+            b"XGROUP".to_vec(),
+            verb.name().as_bytes().to_vec(),
+            key.to_vec(),
+        ];
         args.extend(rest.iter().map(|a| a.to_vec()));
         resp::encode_command(&args, out);
     };
@@ -145,10 +150,10 @@ fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
     for (name, group) in &stream.groups {
         let id = text(group.last_delivered);
         let read = entries_read(group.entries_read);
-        group_command(out, "CREATE", &[name, &id, b"ENTRIESREAD", &read]);
+        group_command(out, GroupVerb::Create, &[name, &id, b"ENTRIESREAD", &read]);
 
         for consumer in group.consumers().keys() {
-            group_command(out, "CREATECONSUMER", &[name, consumer]);
+            group_command(out, GroupVerb::CreateConsumer, &[name, consumer]);
         }
 
         for (&id, pending) in group.pending() {

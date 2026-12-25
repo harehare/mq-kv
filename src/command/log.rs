@@ -2,6 +2,7 @@
 //! writes to the AOF or sends to a replica is built here.
 
 use super::Side;
+use super::table::GroupVerb;
 use crate::db::Bytes;
 use crate::resp::Args;
 use crate::stream::StreamId;
@@ -246,7 +247,7 @@ impl Log {
         self.push(|| {
             args([
                 b"XGROUP",
-                b"CREATE",
+                GroupVerb::Create.name().as_bytes(),
                 key,
                 group,
                 id.to_string().as_bytes(),
@@ -262,7 +263,7 @@ impl Log {
         self.push(|| {
             args([
                 b"XGROUP",
-                b"SETID",
+                GroupVerb::SetId.name().as_bytes(),
                 key,
                 group,
                 id.to_string().as_bytes(),
@@ -274,17 +275,33 @@ impl Log {
 
     /// `XGROUP DESTROY key group`
     pub fn xgroup_destroy(&mut self, key: &[u8], group: &[u8]) {
-        self.push(|| args([b"XGROUP", b"DESTROY", key, group]));
+        self.push(|| args([b"XGROUP", GroupVerb::Destroy.name().as_bytes(), key, group]));
     }
 
     /// `XGROUP CREATECONSUMER key group consumer`
     pub fn xgroup_create_consumer(&mut self, key: &[u8], group: &[u8], consumer: &[u8]) {
-        self.push(|| args([b"XGROUP", b"CREATECONSUMER", key, group, consumer]));
+        self.push(|| {
+            args([
+                b"XGROUP",
+                GroupVerb::CreateConsumer.name().as_bytes(),
+                key,
+                group,
+                consumer,
+            ])
+        });
     }
 
     /// `XGROUP DELCONSUMER key group consumer`
     pub fn xgroup_delete_consumer(&mut self, key: &[u8], group: &[u8], consumer: &[u8]) {
-        self.push(|| args([b"XGROUP", b"DELCONSUMER", key, group, consumer]));
+        self.push(|| {
+            args([
+                b"XGROUP",
+                GroupVerb::DeleteConsumer.name().as_bytes(),
+                key,
+                group,
+                consumer,
+            ])
+        });
     }
 
     /// `LPOP key count` or `RPOP key count`
