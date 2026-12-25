@@ -66,7 +66,11 @@ pub struct Client(BufReader<TcpStream>);
 impl Client {
     /// Connects to `addr`.
     pub fn new(addr: SocketAddr) -> Self {
-        let stream = TcpStream::connect(addr).unwrap();
+        Self::from(TcpStream::connect(addr).unwrap())
+    }
+
+    /// A client on a connection that there is.
+    pub fn from(stream: TcpStream) -> Self {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -106,6 +110,11 @@ impl Client {
         let mut out = Vec::new();
         mq_kv::resp::encode_command(&args, &mut out);
         self.0.get_mut().write_all(&out).unwrap();
+    }
+
+    /// Sends `bytes` as they are.
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.0.get_mut().write_all(bytes).unwrap();
     }
 
     /// Repeats `command` until the reply satisfies `want`.

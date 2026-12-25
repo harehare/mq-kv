@@ -32,6 +32,11 @@ impl Clock {
         self.wall + self.last.duration_since(self.began).as_millis() as u64
     }
 
+    /// Whether the last command ended at `time` or later.
+    pub fn reached(&self, time: Instant) -> bool {
+        self.last >= time
+    }
+
     /// Ends a command, returning how long it took in microseconds.
     pub fn lap(&mut self) -> u64 {
         let end = Instant::now();

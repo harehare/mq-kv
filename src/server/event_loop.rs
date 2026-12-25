@@ -18,6 +18,8 @@ use crate::transport::Transport;
 const LISTENER: Token = Token(0);
 const WAKER: Token = Token(1);
 const CRON_PERIOD: Duration = Duration::from_millis(100);
+/// How long one client is served before the others get their turn.
+const TURN: Duration = Duration::from_millis(1);
 /// A client this far behind on reading replies is dropped.
 const MAX_PENDING_OUTPUT: usize = 256 * 1024 * 1024;
 /// The same, for messages a subscriber did not ask for one by one.
@@ -44,6 +46,8 @@ struct Connection {
     counted: usize,
     stream: Transport,
     input: Vec<u8>,
+    /// Bytes of `input` already run.
+    used: usize,
     output: Vec<u8>,
     /// Bytes of `output` already written.
     sent: usize,
@@ -51,6 +55,11 @@ struct Connection {
     holds: VecDeque<Hold>,
     /// Unsent output past which the client is dropped.
     limit: usize,
+    /// Its turn ended before all that it sent was read and run, which no event
+    /// tells of again.
+    unfinished: bool,
+    /// The other side is done, so what it sent is to be read to the end.
+    ended: bool,
     closing: bool,
 }
 
@@ -61,10 +70,13 @@ impl Connection {
             counted: 0,
             stream,
             input: Vec::new(),
+            used: 0,
             output: Vec::new(),
             sent: 0,
             holds: VecDeque::new(),
             limit: MAX_PENDING_OUTPUT,
+            unfinished: false,
+            ended: false,
             closing: false,
         }
     }
@@ -94,24 +106,30 @@ impl Connection {
     /// Returns `false` once the connection should be dropped. An error is fatal
     /// to the server: the changes could not be logged.
     fn drive(&mut self, store: &mut Store, chunk: &mut [u8], ready: Ready) -> io::Result<bool> {
-        let mut more = ready != Ready::Write || self.stream.is_tls();
+        let until = Instant::now() + TURN;
+        let resumed = std::mem::take(&mut self.unfinished);
+        let mut more = resumed || ready != Ready::Write || self.stream.is_tls();
+        self.ended |= ready == Ready::Closed;
 
-        while more && !self.closing {
+        if resumed && !self.run(store, until)? {
+            return Ok(false);
+        }
+
+        while more && !self.closing && !self.unfinished {
             match self.stream.read(chunk) {
                 Ok(0) => self.closing = true,
                 Ok(n) => {
                     // A short read emptied the socket. What comes later, the end
                     // of the stream too, is a new event.
-                    more = n == chunk.len() || ready == Ready::Closed || self.stream.is_tls();
+                    more = n == chunk.len() || self.ended || self.stream.is_tls();
                     self.input.extend_from_slice(&chunk[..n]);
                     self.account(store);
-                    self.process(store)?;
-                    // Logged before the client can see the reply.
-                    store.commit()?;
 
-                    if self.flush().is_err() || self.unsent() > self.limit {
+                    if !self.run(store, until)? {
                         return Ok(false);
                     }
+
+                    self.unfinished |= more && Instant::now() >= until;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -127,15 +145,24 @@ impl Connection {
         Ok(!(self.closing && done))
     }
 
+    /// Runs what is in the input and sends the replies. Returns `false` once the
+    /// connection should be dropped.
+    fn run(&mut self, store: &mut Store, until: Instant) -> io::Result<bool> {
+        self.process(store, until)?;
+        // Logged before the client can see the reply.
+        store.commit()?;
+        Ok(self.flush().is_ok() && self.unsent() <= self.limit)
+    }
+
     fn account(&mut self, store: &mut Store) {
         let now = self.input.capacity() + self.output.capacity();
         store.client_bytes = store.client_bytes + now - self.counted;
         self.counted = now;
     }
 
-    /// Runs the whole commands in the input.
-    fn process(&mut self, store: &mut Store) -> io::Result<()> {
-        let mut used = 0;
+    /// Runs the whole commands in the input, stopping after the first to end past
+    /// `until`.
+    fn process(&mut self, store: &mut Store, until: Instant) -> io::Result<()> {
         store.clock.restart();
 
         // Parsed but not run yet. What is left of it when this stops early is
@@ -146,51 +173,36 @@ impl Connection {
         while !self.closing && !store.is_blocked(self.id) {
             if batch > 1 && ahead.is_empty() {
                 ahead.reserve(batch);
-                parse_ahead(&self.input[used..], batch, &mut ahead);
+                parse_ahead(&self.input[self.used..], batch, &mut ahead);
                 store.prefetch(&ahead);
             }
 
             let next = ahead.pop_front().map_or_else(
                 // Cut short or wrong.
-                || resp::parse(&self.input[used..]),
+                || resp::parse(&self.input[self.used..]),
                 |command| Ok(Some(command)),
             );
 
             match next {
                 Ok(Some((args, n))) => {
-                    used += n;
+                    self.used += n;
 
                     // A replica only reports how far it is.
                     if store.replicas.contains_key(&self.id) {
                         store.replica_ack(self.id, &args);
-                        continue;
+                        store.clock.lap();
+                    } else if args.is_empty() {
+                        store.clock.lap();
+                    } else {
+                        self.answer(store, args)?;
                     }
-
-                    if args.is_empty() {
-                        continue;
-                    }
-
-                    // Messages sent before this command come before its reply.
-                    store.pubsub.take_into(self.id, &mut self.output);
-
-                    if let Some(reply) = store.execute(self.id, args)? {
-                        let before = self.output.len();
-                        reply.encode(&mut self.output, store.protocol(self.id));
-
-                        if let Some(offset) = store.take_hold() {
-                            self.hold(before, offset);
-                        }
-
-                        // Encoding this much is not the next command's time.
-                        if self.output.len() - before > LARGE_REPLY {
-                            store.clock.restart();
-                        }
-                    }
-
-                    let session = store.sessions.get(&self.id);
-                    self.closing |= session.is_some_and(|s| s.quit);
 
                     if self.unsent() > self.limit {
+                        break;
+                    }
+
+                    if store.clock.reached(until) {
+                        self.unfinished = true;
                         break;
                     }
                 }
@@ -203,7 +215,12 @@ impl Connection {
             }
         }
 
-        self.input.drain(..used);
+        // Moving the rest down only once it is the smaller part.
+        if self.used >= self.input.len() - self.used {
+            self.input.drain(..self.used);
+            self.used = 0;
+        }
+
         let authenticated = store
             .sessions
             .get(&self.id)
@@ -214,10 +231,34 @@ impl Connection {
             MAX_UNAUTHENTICATED_BUFFER
         };
 
-        if self.input.len() > limit {
+        if self.input.len() - self.used > limit {
             self.closing = true;
         }
 
+        Ok(())
+    }
+
+    /// Runs a command and adds its reply, if it has one yet.
+    fn answer(&mut self, store: &mut Store, args: Args) -> io::Result<()> {
+        // Messages sent before this command come before its reply.
+        store.pubsub.take_into(self.id, &mut self.output);
+
+        if let Some(reply) = store.execute(self.id, args)? {
+            let before = self.output.len();
+            reply.encode(&mut self.output, store.protocol(self.id));
+
+            if let Some(offset) = store.take_hold() {
+                self.hold(before, offset);
+            }
+
+            // Encoding this much is not the next command's time.
+            if self.output.len() - before > LARGE_REPLY {
+                store.clock.restart();
+            }
+        }
+
+        let session = store.sessions.get(&self.id);
+        self.closing |= session.is_some_and(|s| s.quit);
         Ok(())
     }
 
@@ -300,6 +341,10 @@ struct Server {
     next_token: usize,
     /// Connections that may have replies held back.
     held: HashSet<Token>,
+    /// Connections to go on with in the next turn.
+    unfinished: HashSet<Token>,
+    /// Connections may be waiting that could not be accepted.
+    refused: bool,
 }
 
 impl Server {
@@ -308,12 +353,21 @@ impl Server {
             let (mut socket, addr) = match listener.accept() {
                 Ok(accepted) => accepted,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                // Only that one is gone.
+                Err(e) if e.kind() == ErrorKind::ConnectionAborted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    // Such as running out of file descriptors.
-                    eprintln!("mq-kv: accept: {e}");
+                    // Such as running out of file descriptors. No event tells
+                    // when there are some again.
+                    if !self.refused {
+                        eprintln!("mq-kv: accept: {e}");
+                    }
+
+                    self.refused = true;
                     return Ok(());
                 }
             };
+            self.refused = false;
 
             let store = &mut self.store;
             store.stats.connections += 1;
@@ -360,6 +414,10 @@ impl Server {
 
             if !connection.holds.is_empty() {
                 self.held.insert(token);
+            }
+
+            if connection.unfinished {
+                self.unfinished.insert(token);
             }
         } else {
             let id = connection.id;
@@ -410,7 +468,7 @@ impl Server {
                     connection.hold(before, offset);
                 }
 
-                connection.process(&mut self.store)?;
+                connection.process(&mut self.store, Instant::now() + TURN)?;
                 self.store.commit()?;
                 let failed = connection.flush().is_err()
                     || connection.unsent() > connection.limit
@@ -419,6 +477,10 @@ impl Server {
 
                 if !connection.holds.is_empty() {
                     self.held.insert(id.token());
+                }
+
+                if connection.unfinished {
+                    self.unfinished.insert(id.token());
                 }
 
                 if failed {
@@ -520,16 +582,20 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         connections: HashMap::new(),
         next_token: WAKER.0,
         held: HashSet::new(),
+        unfinished: HashSet::new(),
+        refused: false,
     };
     let mut last_cron = Instant::now();
 
     loop {
-        let copying = !server.copies_due().is_empty() || server.store.has_file_copies_due();
+        let busy = !server.unfinished.is_empty()
+            || !server.copies_due().is_empty()
+            || server.store.has_file_copies_due();
         let wait = server.store.next_deadline().map_or(CRON_PERIOD, |at| {
             at.saturating_duration_since(Instant::now())
                 .min(CRON_PERIOD)
         });
-        let wait = if copying { Duration::ZERO } else { wait };
+        let wait = if busy { Duration::ZERO } else { wait };
 
         if let Err(e) = server.poll.poll(&mut events, Some(wait)) {
             if e.kind() == ErrorKind::Interrupted {
@@ -538,6 +604,8 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
 
             return Err(e);
         }
+
+        let unfinished = std::mem::take(&mut server.unfinished);
 
         for event in &events {
             match event.token() {
@@ -552,8 +620,17 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
             }
         }
 
+        for token in unfinished {
+            server.ready(token, Ready::Read)?;
+        }
+
         if last_cron.elapsed() >= CRON_PERIOD {
             server.store.cron()?;
+
+            if server.refused {
+                server.accept(&listener)?;
+            }
+
             last_cron = Instant::now();
         }
 
