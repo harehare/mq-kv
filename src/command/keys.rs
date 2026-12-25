@@ -18,7 +18,7 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
             }
             _ => Err(Error::Arity),
         },
-        KeyCmd::Dbsize => Ok(Reply::Int(ctx.db.dict.len() as i64)),
+        KeyCmd::Dbsize => Ok(Reply::count(ctx.db.dict.len())),
         KeyCmd::Flushdb | KeyCmd::Flushall => {
             ctx.db.clear();
             ctx.record(args);
@@ -124,7 +124,7 @@ fn exists(ctx: &mut Context, args: &[Bytes]) -> Result {
     }
 
     let found = args[1..].iter().filter(|k| ctx.value(k).is_some()).count();
-    Ok(Reply::Int(found as i64))
+    Ok(Reply::count(found))
 }
 
 fn all_keys(ctx: &Context, pattern: &[u8]) -> Reply {

@@ -116,7 +116,7 @@ fn confirmation(word: &str, name: Option<&[u8]>, count: usize) -> Reply {
     Reply::Push(vec![
         Reply::Bulk(word.as_bytes().to_vec()),
         name.map_or(Reply::Null, |n| Reply::Bulk(n.to_vec())),
-        Reply::Int(count as i64),
+        Reply::count(count),
     ])
 }
 
@@ -149,7 +149,7 @@ impl Store {
                     self.log.set_enabled(self.logging());
                     self.log.verbatim(args);
                     self.drain_log();
-                    Reply::Int(reached as i64)
+                    Reply::count(reached)
                 }
                 _ => Reply::Error("ERR wrong number of arguments".into()),
             },
@@ -262,11 +262,11 @@ impl Store {
                     .iter()
                     .flat_map(|c| {
                         let count = self.pubsub.channels.get(c).map_or(0, BTreeSet::len);
-                        [Reply::Bulk(c.clone()), Reply::Int(count as i64)]
+                        [Reply::Bulk(c.clone()), Reply::count(count)]
                     })
                     .collect(),
             ),
-            (Some(b"NUMPAT"), []) => Reply::Int(self.pubsub.patterns.len() as i64),
+            (Some(b"NUMPAT"), []) => Reply::count(self.pubsub.patterns.len()),
             _ => Reply::Error("ERR PUBSUB takes CHANNELS, NUMSUB or NUMPAT".into()),
         }
     }

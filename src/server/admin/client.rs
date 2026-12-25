@@ -32,7 +32,7 @@ impl Store {
         let (sub, rest) = subcommand(args);
 
         match (sub.as_slice(), rest) {
-            (b"ID", []) => Reply::Int(id.number() as i64),
+            (b"ID", []) => Reply::count(id.number()),
             (b"GETNAME", []) => match self.sessions.get(&id) {
                 Some(s) if !s.name.is_empty() => bulk(&s.name),
                 _ => Reply::Null,

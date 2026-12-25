@@ -81,7 +81,7 @@ pub(crate) const EXPIRED_EVENT: u16 = 1 << 8;
 pub(crate) const EVICTED_EVENT: u16 = 1 << 9;
 
 /// The time while replaying, so that nothing expires.
-pub const REPLAY_TIME: u64 = 0;
+const REPLAY_TIME: u64 = 0;
 
 impl<'a> Context<'a> {
     /// A context for commands run at `now`.
@@ -93,6 +93,12 @@ impl<'a> Context<'a> {
     pub fn replaying(db: &'a mut Db, log: &'a mut Log) -> Self {
         Self::new(db, REPLAY_TIME, log)
     }
+    /// Whether this re-runs a log, which must accept whatever was accepted when
+    /// it was written.
+    pub fn is_replaying(&self) -> bool {
+        self.now == REPLAY_TIME
+    }
+
     /// Removes `key` if its time has passed.
     pub fn expire_if_due(&mut self, key: &[u8]) {
         if self.db.is_expired(key, self.now) {
@@ -175,10 +181,10 @@ pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
 
 /// Reads a number to add to, or to add. Refuses spellings that Valkey does, such
 /// as `007`, but not while replaying: older logs may have added to one.
-pub(crate) fn parse_term(text: &[u8], now: u64) -> std::result::Result<i64, Error> {
+pub(crate) fn parse_term(text: &[u8], replaying: bool) -> std::result::Result<i64, Error> {
     let plain = matches!(text, [b'0'] | [b'1'..=b'9', ..] | [b'-', b'1'..=b'9', ..]);
 
-    if plain || now == REPLAY_TIME {
+    if plain || replaying {
         parse_int(text)
     } else {
         Err(Error::NotInteger)

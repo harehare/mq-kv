@@ -162,7 +162,7 @@ impl Store {
         let fsynced = wait.aof.is_some();
         let replicas = self.replicas_with(written, fsynced);
         let enough = replicas >= wait.replicas;
-        let replicas = Reply::Int(replicas as i64);
+        let replicas = Reply::count(replicas);
 
         match wait.aof {
             None => (replicas, enough),

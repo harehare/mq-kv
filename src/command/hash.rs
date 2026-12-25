@@ -346,7 +346,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
                 .filter(|p| hash.insert(&p[0], &p[1]))
                 .count();
             ctx.record(args);
-            Ok(Reply::Int(added as i64))
+            Ok(Reply::count(added))
         }
         (C::Hget, [_, key, field]) => Ok(typed!(ctx, key, Hash)
             .and_then(|h| h.get(field))
@@ -367,11 +367,9 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
                 ctx.record(args);
             }
 
-            Ok(Reply::Int(removed as i64))
+            Ok(Reply::count(removed))
         }
-        (C::Hlen, [_, key]) => Ok(Reply::Int(
-            typed!(ctx, key, Hash).map_or(0, |h| h.len() as i64),
-        )),
+        (C::Hlen, [_, key]) => Ok(Reply::count(typed!(ctx, key, Hash).map_or(0, |h| h.len()))),
         (C::Hgetall, [_, key]) => Ok(typed!(ctx, key, Hash)
             .map_or(Reply::Array(Vec::new()), |h| {
                 bulks(h.iter().flat_map(|(k, v)| [k, v]))
@@ -387,11 +385,11 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             }),
         ),
         (C::Hincrby, [_, key, field, by]) => {
-            let now = ctx.now;
-            let by = parse_term(by, now)?;
+            let replaying = ctx.is_replaying();
+            let by = parse_term(by, replaying)?;
 
             let current = match typed!(ctx, key, Hash).and_then(|h| h.get(field)) {
-                Some(v) => parse_term(v, now)?,
+                Some(v) => parse_term(v, replaying)?,
                 None => 0,
             };
 

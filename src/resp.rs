@@ -152,6 +152,12 @@ impl Reply {
         Self::Simple("OK")
     }
 
+    /// A count, length, time or ID, which are never negative.
+    pub fn count(n: impl TryInto<i64>) -> Self {
+        // None reaches `i64::MAX` in memory or on a clock.
+        Self::Int(n.try_into().unwrap_or(i64::MAX))
+    }
+
     /// Appends the wire form to `out`.
     pub fn encode(&self, out: &mut Vec<u8>, protocol: Protocol) {
         let resp3 = protocol == Protocol::Resp3;

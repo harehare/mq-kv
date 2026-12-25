@@ -85,7 +85,7 @@ pub(super) fn execute(ctx: &mut Context, command: MarkdownCmd, args: &[Bytes]) -
             }
 
             ctx.record(args);
-            Ok(Reply::Int(length as i64))
+            Ok(Reply::count(length))
         }
         (C::Query, [_, key, program]) => {
             let program = text(program)?;

@@ -446,7 +446,7 @@ fn delete(ctx: &mut Context, args: &[Bytes], key: &[u8], ids: &[Bytes]) -> Resul
         ctx.record(args);
     }
 
-    Ok(Reply::Int(deleted as i64))
+    Ok(Reply::count(deleted))
 }
 
 /// `XTRIM key MAXLEN|MINID [=|~] threshold [LIMIT count]`
@@ -463,7 +463,7 @@ fn trim(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
         ctx.log.xtrim(key, len);
     }
 
-    Ok(Reply::Int(cut as i64))
+    Ok(Reply::count(cut))
 }
 
 /// `XSETID key last-id [ENTRIESADDED n] [MAXDELETEDID id]`
@@ -523,8 +523,8 @@ pub(super) fn execute(ctx: &mut Context, command: StreamCmd, args: &[Bytes]) -> 
 
     match (command, args) {
         (C::Xadd, [_, key, rest @ ..]) => add(ctx, key, rest),
-        (C::Xlen, [_, key]) => Ok(Reply::Int(
-            typed!(ctx, key, Stream).map_or(0, |s| s.log.len() as i64),
+        (C::Xlen, [_, key]) => Ok(Reply::count(
+            typed!(ctx, key, Stream).map_or(0, |s| s.log.len()),
         )),
         (C::Xrange, _) => range(ctx, args, false),
         (C::Xrevrange, _) => range(ctx, args, true),

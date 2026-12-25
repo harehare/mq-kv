@@ -6,7 +6,7 @@ use super::{
     End, Read, at_least_zero, entries_reply, entry_reply, id_reply, ids_reply, parse_bound,
     parse_id,
 };
-use crate::command::{Context, Error, REPLAY_TIME, Result, parse_int, typed, typed_or_insert};
+use crate::command::{Context, Error, Result, parse_int, typed, typed_or_insert};
 use crate::db::Bytes;
 use crate::resp::Reply;
 use crate::stream::{Group, Stream, StreamId};
@@ -263,7 +263,7 @@ pub(super) fn manage(ctx: &mut Context, sub: &[u8], args: &[Bytes]) -> Result {
                 ctx.log.xgroup_delete_consumer(key, name, consumer);
             }
 
-            Ok(Reply::Int(pending as i64))
+            Ok(Reply::count(pending))
         }
         _ => Err(Error::Syntax),
     }
@@ -322,7 +322,7 @@ pub(super) fn acknowledge(
         ctx.record(args);
     }
 
-    Ok(Reply::Int(count as i64))
+    Ok(Reply::count(count))
 }
 
 /// `XPENDING key group [[IDLE ms] start end count [consumer]]`
@@ -366,7 +366,7 @@ pub(super) fn pending(ctx: &mut Context, key: &[u8], name: &[u8], args: &[Bytes]
             })
             .collect();
         return Ok(Reply::Array(vec![
-            Reply::Int(group.pending().len() as i64),
+            Reply::count(group.pending().len()),
             edge(group.pending().keys().next()),
             edge(group.pending().keys().next_back()),
             if consumers.is_empty() {
@@ -391,8 +391,8 @@ pub(super) fn pending(ctx: &mut Context, key: &[u8], name: &[u8], args: &[Bytes]
             Reply::Array(vec![
                 id_reply(id),
                 Reply::Bulk(entry.consumer.clone()),
-                Reply::Int(now.saturating_sub(entry.delivered_at) as i64),
-                Reply::Int(entry.deliveries as i64),
+                Reply::count(now.saturating_sub(entry.delivered_at)),
+                Reply::count(entry.deliveries),
             ])
         });
     Ok(Reply::Array(rows.collect()))
@@ -449,12 +449,13 @@ impl ClaimOptions {
         Ok(parsed)
     }
 
-    fn delivered_at(&self, now: u64) -> u64 {
+    /// The delivery time to record. `TIME` is not let into the future, except
+    /// from a log, which is replayed without a clock.
+    fn delivered_at(&self, now: u64, replaying: bool) -> u64 {
         match self.time {
             None => now,
             Some(Delivered::Ago(ago)) => now.saturating_sub(ago),
-            // Not in the future, though a log is replayed without a clock.
-            Some(Delivered::At(at)) if now == REPLAY_TIME => at,
+            Some(Delivered::At(at)) if replaying => at,
             Some(Delivered::At(at)) => at.min(now),
         }
     }
@@ -479,11 +480,11 @@ pub(super) fn claim(
 
     let options = ClaimOptions::parse(&args[ids.len()..])?;
     let now = ctx.now;
+    let delivered_at = options.delivered_at(now, ctx.is_replaying());
     let stream = with_group(ctx, key, name)?;
     let Some((log, group)) = stream.group_mut(name) else {
         return Err(no_group(key, name));
     };
-    let delivered_at = options.delivered_at(now);
     // The consumer is made whether or not anything is claimed.
     let new_consumer = group.touch(consumer, now);
     let mut claimed = Vec::new();
@@ -642,12 +643,8 @@ fn field(name: &str, value: Reply) -> [Reply; 2] {
     [Reply::Bulk(name.as_bytes().to_vec()), value]
 }
 
-fn number(n: u64) -> Reply {
-    Reply::Int(n as i64)
-}
-
 fn known(n: Option<u64>) -> Reply {
-    n.map_or(Reply::Null, number)
+    n.map_or(Reply::Null, Reply::count)
 }
 
 /// `XINFO STREAM key`, `XINFO GROUPS key` or `XINFO CONSUMERS key group`
@@ -668,12 +665,12 @@ pub(super) fn info(ctx: &mut Context, sub: &[u8], args: &[Bytes]) -> Result {
             let first = log.range(StreamId::MIN, StreamId::MAX).next();
             let first_id = first.map_or(StreamId::MIN, |(id, _)| id);
             let fields = [
-                field("length", number(log.len() as u64)),
+                field("length", Reply::count(log.len() as u64)),
                 field("last-generated-id", id_reply(log.last_id())),
                 field("max-deleted-entry-id", id_reply(log.max_deleted())),
-                field("entries-added", number(log.added())),
+                field("entries-added", Reply::count(log.added())),
                 field("recorded-first-entry-id", id_reply(first_id)),
-                field("groups", number(stream.groups.len() as u64)),
+                field("groups", Reply::count(stream.groups.len() as u64)),
                 field("first-entry", edge(first)),
                 field(
                     "last-entry",
@@ -686,8 +683,8 @@ pub(super) fn info(ctx: &mut Context, sub: &[u8], args: &[Bytes]) -> Result {
             let groups = stream.groups.iter().map(|(name, group)| {
                 let fields = [
                     field("name", Reply::Bulk(name.clone())),
-                    field("consumers", number(group.consumers().len() as u64)),
-                    field("pending", number(group.pending().len() as u64)),
+                    field("consumers", Reply::count(group.consumers().len() as u64)),
+                    field("pending", Reply::count(group.pending().len() as u64)),
                     field("last-delivered-id", id_reply(group.last_delivered)),
                     field("entries-read", known(group.entries_read)),
                     field("lag", known(log.lag(group))),
@@ -706,8 +703,8 @@ pub(super) fn info(ctx: &mut Context, sub: &[u8], args: &[Bytes]) -> Result {
                     .map_or(-1, |at| now.saturating_sub(at) as i64);
                 let fields = [
                     field("name", Reply::Bulk(name.clone())),
-                    field("pending", number(consumer.pending().len() as u64)),
-                    field("idle", number(now.saturating_sub(consumer.seen_at))),
+                    field("pending", Reply::count(consumer.pending().len() as u64)),
+                    field("idle", Reply::count(now.saturating_sub(consumer.seen_at))),
                     field("inactive", Reply::Int(inactive)),
                 ];
                 Reply::Map(fields.into_iter().flatten().collect())

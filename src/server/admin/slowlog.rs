@@ -7,9 +7,9 @@ use crate::stats::Slow;
 
 fn entry(e: &Slow) -> Reply {
     Reply::Array(vec![
-        Reply::Int(e.id as i64),
-        Reply::Int((e.at / 1000) as i64),
-        Reply::Int(e.micros as i64),
+        Reply::count(e.id),
+        Reply::count(e.at / 1000),
+        Reply::count(e.micros),
         Reply::Array(e.args.iter().map(|a| Reply::Bulk(a.clone())).collect()),
         bulk(&e.addr),
         bulk(&e.name),
@@ -22,7 +22,7 @@ impl Store {
         let (sub, rest) = subcommand(args);
 
         match (sub.as_slice(), rest) {
-            (b"LEN", []) => Reply::Int(self.stats.slow.len() as i64),
+            (b"LEN", []) => Reply::count(self.stats.slow.len()),
             (b"RESET", []) => {
                 self.stats.slow.clear();
                 Reply::ok()

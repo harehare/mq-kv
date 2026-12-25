@@ -146,7 +146,7 @@ fn position(ctx: &mut Context, key: &Bytes, item: &[u8], options: &[Bytes]) -> R
             .filter(|&(_, held)| held == item)
             .skip(skip)
             .take(wanted)
-            .map(|(i, _)| Reply::Int(i as i64))
+            .map(|(i, _)| Reply::count(i))
             .collect();
     }
 
@@ -171,7 +171,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
 
             let len = list.len();
             ctx.record(args);
-            Ok(Reply::Int(len as i64))
+            Ok(Reply::count(len))
         }
         (C::Lpop | C::Rpop, [_, key, count @ ..]) if count.len() <= 1 => {
             let side = Side::of(command);
@@ -218,7 +218,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
 
             let len = list.len();
             ctx.record(args);
-            Ok(Reply::Int(len as i64))
+            Ok(Reply::count(len))
         }
         (C::Linsert, [_, key, place, pivot, item]) => {
             let after = match place.to_ascii_uppercase().as_slice() {
@@ -238,7 +238,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
             list.insert(at + after, item);
             let len = list.len();
             ctx.record(args);
-            Ok(Reply::Int(len as i64))
+            Ok(Reply::count(len))
         }
         (C::Lmove, [_, from, to, take, put]) => {
             let (take, put) = (Side::parse(take)?, Side::parse(put)?);
@@ -264,9 +264,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
             pop_many(ctx, MultiPop::parse(rest, ["LEFT", "RIGHT"])?)
         }
         (C::Lpos, [_, key, item, options @ ..]) => position(ctx, key, item, options),
-        (C::Llen, [_, key]) => Ok(Reply::Int(
-            typed!(ctx, key, List).map_or(0, |l| l.len() as i64),
-        )),
+        (C::Llen, [_, key]) => Ok(Reply::count(typed!(ctx, key, List).map_or(0, |l| l.len()))),
         (C::Lindex, [_, key, index]) => {
             let index = parse_int(index)?;
             Ok(typed!(ctx, key, List)
@@ -348,7 +346,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
                 ctx.record(args);
             }
 
-            Ok(Reply::Int(found.len() as i64))
+            Ok(Reply::count(found.len()))
         }
         (C::Ltrim, [_, key, start, stop]) => {
             let (start, stop) = (parse_int(start)?, parse_int(stop)?);

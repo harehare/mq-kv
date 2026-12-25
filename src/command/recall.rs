@@ -151,7 +151,7 @@ fn add(ctx: &mut Context, key: &Bytes, body: &[u8], options: &[Bytes]) -> Result
         ctx.log.mem_del(key, old);
     }
 
-    Ok(Reply::Int(id as i64))
+    Ok(Reply::count(id))
 }
 
 /// `MEM.SEARCH key query [BUDGET tokens] [LIMIT n] [TAG tag] [WITHIDS]`
@@ -219,7 +219,7 @@ fn search(ctx: &mut Context, key: &Bytes, query: &[u8], options: &[Bytes]) -> Re
             found
                 .into_iter()
                 .map(|(id, body)| {
-                    Reply::Array(vec![Reply::Int(id as i64), Reply::Bulk(body.into_bytes())])
+                    Reply::Array(vec![Reply::count(id), Reply::Bulk(body.into_bytes())])
                 })
                 .collect(),
         ));
@@ -264,7 +264,7 @@ pub(super) fn execute(ctx: &mut Context, command: MemoryCmd, args: &[Bytes]) -> 
                 drop_if_empty(ctx, key);
             }
 
-            Ok(Reply::Int(removed as i64))
+            Ok(Reply::count(removed))
         }
         (
             C::Restore,

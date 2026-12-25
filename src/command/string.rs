@@ -88,8 +88,10 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
         }
         (C::Incr, [_, key]) => add(ctx, args, key, 1),
         (C::Decr, [_, key]) => add(ctx, args, key, -1),
-        (C::Incrby, [_, key, by]) => parse_term(by, ctx.now).and_then(|by| add(ctx, args, key, by)),
-        (C::Decrby, [_, key, by]) => parse_term(by, ctx.now)
+        (C::Incrby, [_, key, by]) => {
+            parse_term(by, ctx.is_replaying()).and_then(|by| add(ctx, args, key, by))
+        }
+        (C::Decrby, [_, key, by]) => parse_term(by, ctx.is_replaying())
             .and_then(|by| by.checked_neg().ok_or(Error::NotInteger))
             .and_then(|by| add(ctx, args, key, by)),
         (C::Append, [_, key, tail]) => append(ctx, args, key, tail),
@@ -117,7 +119,7 @@ fn setrange(ctx: &mut Context, args: &[Bytes], key: &Bytes, offset: &[u8], patch
     let len = typed!(ctx, key, Str).map_or(0, |v| v.len());
 
     if patch.is_empty() {
-        return Ok(Reply::Int(len as i64));
+        return Ok(Reply::count(len));
     }
 
     let end = offset
@@ -135,7 +137,7 @@ fn setrange(ctx: &mut Context, args: &[Bytes], key: &Bytes, offset: &[u8], patch
     });
     let len = value.len();
     ctx.record(args);
-    Ok(Reply::Int(len as i64))
+    Ok(Reply::count(len))
 }
 
 fn get(ctx: &mut Context, key: &[u8]) -> Result {
@@ -417,12 +419,12 @@ fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, by: i64) -> Result {
             .ok_or(Error::Other("ERR increment or decrement would overflow"))
     };
 
-    let now = ctx.now;
+    let replaying = ctx.is_replaying();
 
     // Changed in place, so that the key is looked up once and keeps its expiry.
     let next = match typed!(ctx, key, Str) {
         Some(value) => {
-            let next = sum(parse_term(value, now)?)?;
+            let next = sum(parse_term(value, replaying)?)?;
             *value = next.to_string().as_bytes().into();
             next
         }
@@ -455,11 +457,9 @@ fn append(ctx: &mut Context, args: &[Bytes], key: &Bytes, tail: &[u8]) -> Result
     };
 
     ctx.record(args);
-    Ok(Reply::Int(len as i64))
+    Ok(Reply::count(len))
 }
 
 fn strlen(ctx: &mut Context, key: &[u8]) -> Result {
-    Ok(Reply::Int(
-        typed!(ctx, key, Str).map_or(0, |v| v.len() as i64),
-    ))
+    Ok(Reply::count(typed!(ctx, key, Str).map_or(0, |v| v.len())))
 }

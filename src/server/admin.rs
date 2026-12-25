@@ -58,7 +58,7 @@ impl Store {
             ServerCmd::Slowlog => self.slowlog(args),
             ServerCmd::Save => self.save(),
             ServerCmd::Bgsave => self.background_save(),
-            ServerCmd::Lastsave => Reply::Int((self.backups.last_saved() / 1000) as i64),
+            ServerCmd::Lastsave => Reply::count(self.backups.last_saved() / 1000),
             ServerCmd::Bgrewriteaof => self.rewrite(),
             ServerCmd::Role => self.role(),
             ServerCmd::Replicaof => self.replicaof(args),

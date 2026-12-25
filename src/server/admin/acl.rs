@@ -61,7 +61,7 @@ impl Store {
             }
         }
 
-        Reply::Int(removed as i64)
+        Reply::count(removed)
     }
 
     fn save_acl(&self) -> Reply {

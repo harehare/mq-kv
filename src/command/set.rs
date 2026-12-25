@@ -36,7 +36,7 @@ fn store(ctx: &mut Context, command: SetCmd, to: &Bytes, args: &[Bytes]) -> Resu
     if existed || size > 0 {
         ctx.record(args);
     }
-    Ok(Reply::Int(size as i64))
+    Ok(Reply::count(size))
 }
 
 fn move_member(ctx: &mut Context, from: &Bytes, to: &Bytes, args: &[Bytes]) -> Result {
@@ -152,7 +152,7 @@ fn intersection_size(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Resul
     };
     let size = combine(ctx, SetCmd::Sinter, keys)?.len();
     let size = if limit > 0 { size.min(limit) } else { size };
-    Ok(Reply::Int(size as i64))
+    Ok(Reply::count(size))
 }
 
 /// Runs one command of this group.
@@ -168,7 +168,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
                 ctx.record(args);
             }
 
-            Ok(Reply::Int(added as i64))
+            Ok(Reply::count(added))
         }
         (C::Srem, [_, key, members @ ..]) => {
             let removed = match typed!(ctx, key, Set) {
@@ -181,7 +181,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
                 ctx.record(args);
             }
 
-            Ok(Reply::Int(removed as i64))
+            Ok(Reply::count(removed))
         }
         (C::Smembers, [_, key]) => {
             Ok(typed!(ctx, key, Set).map_or(Reply::Array(Vec::new()), |s| bulks(s.iter())))
@@ -191,9 +191,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
                 .is_some_and(|s| s.contains(member))
                 .into(),
         )),
-        (C::Scard, [_, key]) => Ok(Reply::Int(
-            typed!(ctx, key, Set).map_or(0, |s| s.len() as i64),
-        )),
+        (C::Scard, [_, key]) => Ok(Reply::count(typed!(ctx, key, Set).map_or(0, |s| s.len()))),
         (C::Spop, [_, key, count @ ..]) => pop(ctx, key, count),
         (C::Sinter | C::Sunion | C::Sdiff, [_, keys @ ..]) => {
             Ok(bulks(combine(ctx, command, keys)?.iter()))
