@@ -94,6 +94,21 @@ fn read(member: &[u8]) -> i64 {
 pub struct IntSet(Box<[u8]>);
 
 impl IntSet {
+    /// Of `numbers`, which are in order and without repeats.
+    pub fn sorted(numbers: &[i64]) -> Self {
+        let ends = [numbers.first(), numbers.last()];
+        let widths = ends.into_iter().flatten().map(|&n| Width::of(n));
+        let Some(width) = widths.max() else {
+            return Self::default();
+        };
+        let mut bytes = Vec::with_capacity(1 + numbers.len() * width.bytes());
+        bytes.push(width as u8);
+        numbers
+            .iter()
+            .for_each(|n| bytes.extend_from_slice(&n.to_le_bytes()[..width.bytes()]));
+        Self(bytes.into_boxed_slice())
+    }
+
     /// How wide each member is.
     pub fn width(&self) -> Width {
         match self.0.first() {
@@ -252,6 +267,8 @@ mod tests {
         }
 
         assert!(set.iter().eq(model.iter().copied()));
+        let all: Vec<i64> = model.iter().copied().collect();
+        assert!(IntSet::sorted(&all).iter().eq(set.iter()));
         assert_eq!(set.width(), Width::Eight);
     }
 }

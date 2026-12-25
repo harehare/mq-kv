@@ -398,6 +398,76 @@ impl Set {
             .chain(strings.map(|(member, _)| Member::Bytes(member)))
     }
 
+    /// The integers, if that is how all of `sets` are kept.
+    fn all_integers<'a>(sets: &[&'a Set]) -> Option<Vec<&'a IntSet>> {
+        sets.iter()
+            .map(|set| match set {
+                Self::Integers(integers) => Some(integers),
+                Self::Strings(_) => None,
+            })
+            .collect()
+    }
+
+    /// The members of `from` that are in all of `others`, or else in none of
+    /// them.
+    fn filtered<'a>(
+        from: &'a Set,
+        others: Vec<&'a Set>,
+        in_all: bool,
+    ) -> Box<dyn Iterator<Item = Member<'a>> + 'a> {
+        // Numbers are compared as they are, and spelled only if kept.
+        if let (Self::Integers(from), Some(others)) = (from, Self::all_integers(&others)) {
+            let kept = from.iter().filter(move |&n| {
+                if in_all {
+                    others.iter().all(|set| set.contains(n))
+                } else {
+                    !others.iter().any(|set| set.contains(n))
+                }
+            });
+            return Box::new(kept.map(|n| Member::Integer(Digits::of(n))));
+        }
+
+        Box::new(from.iter().filter(move |m| {
+            if in_all {
+                others.iter().all(|set| set.contains(m))
+            } else {
+                !others.iter().any(|set| set.contains(m))
+            }
+        }))
+    }
+
+    /// What is in any of `sets`.
+    pub fn union(sets: &[&Set]) -> Set {
+        if let Some(integers) = Self::all_integers(sets) {
+            let mut all: Vec<i64> = integers.iter().flat_map(|set| set.iter()).collect();
+            all.sort_unstable();
+            all.dedup();
+
+            if all.len() <= MOST_INTEGERS {
+                return Self::Integers(IntSet::sorted(&all));
+            }
+        }
+
+        let mut union = Self::default();
+        sets.iter().for_each(|set| union.extend(set.iter()));
+        union
+    }
+
+    /// What is in every one of `sets`. The smallest is walked, so that the time
+    /// goes with its size.
+    pub fn intersection(mut sets: Vec<&Set>) -> impl Iterator<Item = Member<'_>> {
+        sets.sort_by_key(|set| set.len());
+        let smallest = (!sets.is_empty()).then(|| sets.remove(0));
+        smallest
+            .into_iter()
+            .flat_map(move |from| Self::filtered(from, sets.clone(), true))
+    }
+
+    /// What is in `from` and in none of `others`.
+    pub fn difference<'a>(from: &'a Set, others: Vec<&'a Set>) -> impl Iterator<Item = Member<'a>> {
+        Self::filtered(from, others, false)
+    }
+
     /// As `Table::scan`. Integers are all visited at once.
     pub fn scan(&self, cursor: u64, count: usize, mut visit: impl FnMut(&[u8], &[u8])) -> u64 {
         match self {

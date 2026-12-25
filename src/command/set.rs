@@ -4,24 +4,60 @@ use crate::collections::{Member, Set};
 use crate::db::{Bytes, Value};
 use crate::resp::Reply;
 
-fn combine(ctx: &mut Context, command: SetCmd, keys: &[Bytes]) -> std::result::Result<Set, Error> {
-    let mut result: Option<Set> = None;
-
+/// The sets in `keys`, where a missing one is `None`.
+fn sets<'a>(
+    ctx: &'a mut Context,
+    keys: &[Bytes],
+) -> std::result::Result<Vec<Option<&'a Set>>, Error> {
+    // Each is looked up first, to expire it and to check its type, and then
+    // all can be borrowed together.
     for key in keys {
-        let set = typed!(ctx, key, Set);
-        let has = |m: &[u8]| set.as_ref().is_some_and(|s| s.contains(m));
-
-        match &mut result {
-            None => result = Some(set.map(|s| Set::clone(s)).unwrap_or_default()),
-            Some(r) => match command {
-                SetCmd::Sinter | SetCmd::Sinterstore => *r = r.iter().filter(|m| has(m)).collect(),
-                SetCmd::Sdiff | SetCmd::Sdiffstore => *r = r.iter().filter(|m| !has(m)).collect(),
-                _ => r.extend(set.iter().flat_map(|s| s.iter())),
-            },
-        }
+        typed!(ctx, key, Set);
     }
 
-    Ok(result.unwrap_or_default())
+    let ctx: &'a Context = ctx;
+    Ok(keys
+        .iter()
+        .map(|key| match ctx.db.value(key) {
+            Some(Value::Set(set)) => Some(set),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The members of every one of `sets`, or of the first and none of the others
+/// for `SDIFF`, without copying any set.
+fn picked<'a>(
+    command: SetCmd,
+    sets: Vec<Option<&'a Set>>,
+) -> Box<dyn Iterator<Item = Member<'a>> + 'a> {
+    if matches!(command, SetCmd::Sdiff | SetCmd::Sdiffstore) {
+        let mut sets = sets.into_iter();
+        let from = sets.next().flatten();
+        let others: Vec<&Set> = sets.flatten().collect();
+        return Box::new(
+            from.into_iter()
+                .flat_map(move |from| Set::difference(from, others.clone())),
+        );
+    }
+
+    // One missing set leaves nothing in common.
+    match sets.into_iter().collect::<Option<Vec<_>>>() {
+        Some(all) => Box::new(Set::intersection(all)),
+        None => Box::new(std::iter::empty()),
+    }
+}
+
+/// What `command` makes of the sets in `keys`, as a set of its own.
+fn combine(ctx: &mut Context, command: SetCmd, keys: &[Bytes]) -> std::result::Result<Set, Error> {
+    let sets = sets(ctx, keys)?;
+
+    Ok(match command {
+        SetCmd::Sunion | SetCmd::Sunionstore => {
+            Set::union(&sets.into_iter().flatten().collect::<Vec<_>>())
+        }
+        _ => picked(command, sets).collect(),
+    })
 }
 
 fn store(ctx: &mut Context, command: SetCmd, to: &Bytes, args: &[Bytes]) -> Result {
@@ -150,8 +186,9 @@ fn intersection_size(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Resul
             .map_err(|_| Error::Other("ERR LIMIT can't be negative"))?,
         _ => return Err(Error::Syntax),
     };
-    let size = combine(ctx, SetCmd::Sinter, keys)?.len();
-    let size = if limit > 0 { size.min(limit) } else { size };
+    // Stops counting at the limit.
+    let limit = if limit > 0 { limit } else { usize::MAX };
+    let size = picked(SetCmd::Sinter, sets(ctx, keys)?).take(limit).count();
     Ok(Reply::count(size))
 }
 
@@ -193,9 +230,8 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         )),
         (C::Scard, [_, key]) => Ok(Reply::count(typed!(ctx, key, Set).map_or(0, |s| s.len()))),
         (C::Spop, [_, key, count @ ..]) => pop(ctx, key, count),
-        (C::Sinter | C::Sunion | C::Sdiff, [_, keys @ ..]) => {
-            Ok(bulks(combine(ctx, command, keys)?.iter()))
-        }
+        (C::Sunion, [_, keys @ ..]) => Ok(bulks(combine(ctx, command, keys)?.iter())),
+        (C::Sinter | C::Sdiff, [_, keys @ ..]) => Ok(bulks(picked(command, sets(ctx, keys)?))),
         (C::Sinterstore | C::Sunionstore | C::Sdiffstore, [_, to, _, ..]) => {
             store(ctx, command, to, args)
         }
