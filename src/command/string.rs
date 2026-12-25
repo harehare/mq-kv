@@ -405,21 +405,26 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
 
 /// Keeps the key's expiry.
 fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, by: i64) -> Result {
-    let (current, exists) = match typed!(ctx, key, Str) {
-        Some(v) => (parse_int(v)?, true),
-        None => (0, false),
+    let sum = |current: i64| {
+        current
+            .checked_add(by)
+            .ok_or(Error::Other("ERR increment or decrement would overflow"))
     };
 
-    let next = current
-        .checked_add(by)
-        .ok_or(Error::Other("ERR increment or decrement would overflow"))?;
-    let value = next.to_string().into_bytes();
-
-    match typed!(ctx, key, Str) {
-        // In place, keeping the expiry.
-        Some(v) if exists => *v = value,
-        _ => ctx.db.set(key.clone(), Value::Str(value), ctx.now),
-    }
+    // Changed in place, so that the key is looked up once and keeps its expiry.
+    let next = match typed!(ctx, key, Str) {
+        Some(value) => {
+            let next = sum(parse_int(value)?)?;
+            *value = next.to_string().into_bytes();
+            next
+        }
+        None => {
+            let next = sum(0)?;
+            let value = Value::Str(next.to_string().into_bytes());
+            ctx.db.set(key.clone(), value, ctx.now);
+            next
+        }
+    };
 
     ctx.record(args);
     Ok(Reply::Int(next))

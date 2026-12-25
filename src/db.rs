@@ -414,6 +414,12 @@ impl Db {
     /// Removes the fields of the hash at `key` whose time has passed, and the
     /// key if none are left.
     pub fn expire_fields(&mut self, key: &[u8], now: u64) -> Vec<Bytes> {
+        // Few keys have fields that expire, and this is asked of every key used:
+        // those without are not looked up twice.
+        if self.field_keys.peek(key).is_none() {
+            return Vec::new();
+        }
+
         let Some(Value::Hash(hash)) = self.dict.get_mut(key).map(|o| &mut o.value) else {
             return Vec::new();
         };
