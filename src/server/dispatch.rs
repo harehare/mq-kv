@@ -322,7 +322,7 @@ impl Store {
 
     /// `HELLO [2|3]`
     fn hello(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
-        let replica = self.primary.is_some();
+        let replica = self.is_replica() || self.primary.is_some();
         let mut reply = self.run_on_data(Command::Connection(ConnectionCmd::Hello), args);
 
         // Not an error, so the version asked for is one we speak.

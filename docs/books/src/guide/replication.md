@@ -4,11 +4,12 @@
 mq-kv --replicaof 10.0.0.1 6380 127.0.0.1:6381
 ```
 
-To fail over, run `REPLICAOF NO ONE` on a replica and `REPLICAOF host port` on the others.
+To fail over by hand, run `REPLICAOF NO ONE` on a replica and `REPLICAOF host port` on the
+others. A [group](#automatic-failover) does it by itself.
 
 - Replication is asynchronous, so a failover can lose the latest writes. `WAIT` narrows
   that window; see below.
-- Nothing promotes a replica by itself.
+- Outside a group, nothing promotes a replica by itself.
 - A replica serves reads and cannot have replicas of its own.
 - While it takes a new copy it holds both, needing twice the memory.
 - The protocol is `mq-kv`'s own: it cannot replicate with Valkey or Redis.
@@ -55,7 +56,7 @@ keep running meanwhile and replies keep their order. These are `mq-kv`'s own opt
   - you compare enough replicas to include one that has them: with R replicas and
     `--sync-replicas N`, at least R - N + 1;
   - a replica restarted since the primary was lost is counted only if it has an AOF. It
-    keeps its offset beside it, in `<aof>.offset`; without one it reports 0. A power cut
+    keeps its offset beside it, in `<aof>.position`; without one it reports 0. A power cut
     with `--appendfsync` other than `always` can leave that offset ahead of the data.
 - Replicas apply a write before the primary knows, so reading from them can see it early.
 - Pub/Sub messages and keyspace notifications are not held, nor is the nil a blocked
@@ -80,6 +81,32 @@ Promotion is still by hand: wait more than a second after the old primary was la
 reachable, or it may still answer reads with old data for the rest of that second.
 Replicas go on serving reads, which may be old.
 
+## Automatic failover
+
+Start every server with the same list, and without `--replicaof`:
+
+```sh
+mq-kv --aof a.aof --group 10.0.0.1:6380,10.0.0.2:6380,10.0.0.3:6380 10.0.0.1:6380
+```
+
+The servers choose a primary among themselves, after Raft, and replace one that is lost.
+All that is said of `--group-size` above holds too; the size is that of the list.
+
+- A server is known by its place in the list. If it listens on another address, such as
+  `0.0.0.0:6380`, say which it is with `--group-me 10.0.0.1:6380`.
+- A replica that hears nothing for 1.5 to 3 seconds asks for votes. It wins with those of
+  a majority, which go only to a server whose data is as new as the voter's.
+- `--aof` is needed: a vote and how far the data goes must outlast a restart. With
+  `--appendfsync` other than `always`, a power cut can still lose answered writes if it
+  hits enough servers.
+- Give a password for the others with `--primaryauth`, and TLS with `--repl-tls-ca`. The
+  user needs `SYNC`, `VOTE` and `LEADER`.
+- Clients must find the primary: `role:master` with `master_quorum:1` in
+  `INFO replication`. Others answer writes with `READONLY`.
+- The list cannot change while servers run, and `REPLICAOF` is refused.
+- A copy that takes the primary longer than a second to make stalls it long enough for
+  the others to replace it. Keep the data small enough for that.
+
 ## Terms
 
 Each promotion starts a new term (`master_repl_term`), which replicas take on with their
@@ -87,7 +114,7 @@ copy. A primary asked to `SYNC` by a node with data of a later term has been rep
 lets its replicas go and refuses writes (`master_replaced:1`) until `REPLICAOF` says what
 it should be.
 
-This is not automatic failover, and it does not by itself stop two primaries: the old one
-only learns of the new term when such a node reaches it. Two replicas promoted without
-knowing of each other get the same term. Terms are kept in `<aof>.term`, so a server
+Without a group, this does not by itself stop two primaries: the old one only learns of
+the new term when such a node reaches it. Two replicas promoted without knowing of each
+other get the same term. Terms are kept in `<aof>.position` and `<aof>.vote`, so a server
 without an AOF forgets its term when it restarts.

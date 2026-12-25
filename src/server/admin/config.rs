@@ -86,6 +86,11 @@ impl Store {
                 })
             }
             "group-size" => {
+                // Follows from the members.
+                if self.group.is_some() {
+                    return None;
+                }
+
                 let n = usize::try_from(number()?).ok()?;
                 Box::new(move |s| {
                     // Writes made so far were not tracked.

@@ -3,12 +3,15 @@
 every write that was answered, and every value that was read, is on the replica
 promoted in place of a killed primary.
 
-usage: faults.py [ROUNDS] [SEED] [--group]   (needs `cargo build --release`)
+usage: faults.py [ROUNDS] [SEED] [--group | --elect]   (needs `cargo build --release`)
 
+With --elect, servers form a `--group` and replace a lost primary themselves.
+Runs with different seeds can go on at once: the seed picks the ports.
 With --group, servers run with `--group-size 3` instead of `--sync-replicas 1`.
 """
 
 import random
+import signal
 import shutil
 import subprocess
 import sys
@@ -21,20 +24,23 @@ sys.dont_write_bytecode = True
 from compat import connect  # noqa: E402
 
 BINARY = str(Path(__file__).resolve().parent.parent / "target/release/mq-kv")
-PORTS = (6391, 6392, 6393)
+ELECT = "--elect" in sys.argv
 GROUP = "--group" in sys.argv
 
 
 class Node:
-    def __init__(self, port, directory):
+    def __init__(self, port, ports, directory):
         self.port = port
+        self.members = ",".join(f"127.0.0.1:{p}" for p in ports)
         self.aof = f"{directory}/{port}.aof"
         self.process = None
 
     def start(self, primary=None):
         mode = ["--group-size", "3"] if GROUP else ["--sync-replicas", "1"]
+        if ELECT:
+            mode = ["--group", self.members]
         args = [BINARY, "--aof", self.aof, *mode, "--sync-timeout", "1000"]
-        if primary:
+        if primary and not ELECT:
             args += ["--replicaof", "127.0.0.1", str(primary.port)]
         args.append(f"127.0.0.1:{self.port}")
         self.process = subprocess.Popen(args, stderr=subprocess.DEVNULL)
@@ -159,12 +165,14 @@ def promote(candidates):
 
 
 class Cluster:
-    def __init__(self, directory):
-        self.nodes = [Node(port, directory) for port in PORTS]
+    def __init__(self, directory, ports):
+        self.nodes = [Node(port, ports, directory) for port in ports]
         self.primary = self.nodes[0]
-        self.primary.start()
+        for node in self.nodes:
+            node.start(None if ELECT or node is self.primary else self.primary)
+        if ELECT:
+            self.primary = self.elected(self.nodes)
         for node in self.replicas():
-            node.start(self.primary)
             up(node)
         self.traffic = Traffic()
         self.traffic.primary = self.primary
@@ -229,6 +237,77 @@ class Cluster:
         self.check(f"after leaving {behind.port} behind, with offsets {offsets}")
         self.traffic.primary = self.primary
 
+    # With --elect, no one is told who the primary is.
+
+    def elected(self, nodes):
+        def leads(node):
+            return node.info("role") == "master" and node.info("master_quorum") == "1"
+
+        until(lambda: any(leads(n) for n in nodes), 20)
+        return next(n for n in nodes if leads(n))
+
+    def back(self, what):
+        self.check(what)
+        self.traffic.primary = self.primary
+
+    def lose_primary(self):
+        old = self.primary
+        old.kill()
+        self.traffic.pause()
+        self.primary = self.elected([n for n in self.nodes if n is not old])
+        # The two left serve on without it.
+        self.traffic.primary = self.primary
+        time.sleep(random.uniform(0, 1))
+        old.start()
+        self.back("after losing the primary")
+
+    def bounce_primary(self):
+        """Back before, while or after the others elect."""
+        self.primary.kill()
+        self.traffic.pause()
+        time.sleep(random.uniform(0, 2.5))
+        self.primary.start()
+        self.primary = self.elected(self.nodes)
+        self.back("after a quick restart of the primary")
+
+    def crash_all(self):
+        for node in self.nodes:
+            node.kill()
+        self.traffic.pause()
+        for node in random.sample(self.nodes, 3):
+            node.start()
+            time.sleep(random.uniform(0, 0.5))
+        self.primary = self.elected(self.nodes)
+        self.back("after crashing all")
+
+    def pause_primary(self):
+        """It wakes up not knowing that it was replaced."""
+        old = self.primary
+        old.process.send_signal(signal.SIGSTOP)
+        self.traffic.pause()
+        self.primary = self.elected([n for n in self.nodes if n is not old])
+        run = connect(self.primary.port)
+        assert run([b"SET", b"news", str(self.primary.port).encode()]) == ("+", "OK")
+        old.process.send_signal(signal.SIGCONT)
+        # It must refuse, or have become a replica, which says so.
+        answer = old.run("GET news")
+        if old.info("role") == "master":
+            assert not isinstance(answer, bytes) and answer is not None, answer
+        self.back("after pausing the primary")
+
+    def lose_two_in_turn(self):
+        """What the last one standing has decides who may win."""
+        first, second = random.sample(self.replicas(), 2)
+        first.kill()
+        time.sleep(random.uniform(0.2, 0.6))
+        self.primary.kill()
+        self.traffic.pause()
+        old = self.primary
+        first.start()
+        self.primary = self.elected([first, second])
+        old.start()
+        self.back("after a stale replica voted")
+
     def stop(self):
         self.traffic.stop()
         for node in self.nodes:
@@ -237,19 +316,29 @@ class Cluster:
 
 
 def main():
-    numbers = [int(arg) for arg in sys.argv[1:] if arg != "--group"]
+    numbers = [int(arg) for arg in sys.argv[1:] if not arg.startswith("--")]
     rounds = numbers[0] if numbers else 20
     seed = numbers[1] if len(numbers) > 1 else random.randrange(1 << 30)
     random.seed(seed)
     print(f"seed {seed}")
     directory = tempfile.mkdtemp(prefix="mq-kv-faults-")
-    cluster = Cluster(directory)
+    base = 20000 + seed % 1000 * 3
+    cluster = Cluster(directory, (base, base + 1, base + 2))
     faults = [
         cluster.restart_replica,
         cluster.fail_over,
         cluster.restart_primary,
         cluster.fail_over_twice_leaving_one_behind,
     ]
+    if ELECT:
+        faults = [
+            cluster.lose_primary,
+            cluster.lose_two_in_turn,
+            cluster.pause_primary,
+            cluster.bounce_primary,
+            cluster.crash_all,
+            cluster.restart_replica,
+        ]
     try:
         for n in range(rounds):
             time.sleep(random.uniform(0.3, 1.0))

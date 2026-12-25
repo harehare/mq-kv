@@ -283,9 +283,14 @@ impl Store {
         }
     }
 
-    /// A server that starts following another has no replicas to wait for.
+    /// A server that is no longer the primary has no replicas to wait for, and no
+    /// writes that would end a `BLPOP`.
     pub(super) fn abort_waits(&mut self) {
-        for id in self.blocking.acks.clone() {
+        let sessions = self.sessions.iter();
+        let blocked = sessions.filter(|(_, s)| s.blocked.is_some());
+        let ids: Vec<ClientId> = blocked.map(|(&id, _)| id).collect();
+
+        for id in ids {
             if self.unblock(id).is_some() {
                 let reply = error(
                     "UNBLOCKED force unblock from blocking operation, instance state changed",

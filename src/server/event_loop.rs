@@ -481,6 +481,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
                     server.store.apply_upstream();
                     server.store.commit()?;
                     server.store.acknowledge();
+                    server.store.count_votes();
                 }
                 token => server.ready(token)?,
             }

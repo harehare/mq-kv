@@ -4,78 +4,135 @@
 //! The term of the data is kept apart from a newer one only heard of, so that an
 //! old primary never passes its data off as new.
 
+use std::io;
+
 use super::{Close, Store};
 use crate::resp::Reply;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Terms {
-    /// The term the data was written in.
+    /// The term the data was written in. Kept with the offset it goes up to.
     pub data: u64,
-    /// A newer term this primary has been told of, or 0.
-    pub replaced_by: u64,
+    /// The newest term heard of, never less than `data`.
+    pub heard: u64,
+    /// Whom this server voted for in the term `heard`.
+    pub voted: Option<String>,
 }
 
 impl Store {
-    /// Whether a newer primary has taken this one's place.
+    /// Whether a newer primary has taken this one's place. In a group, a primary
+    /// that hears of one becomes a replica instead.
     pub(super) fn is_replaced(&self) -> bool {
-        self.primary.is_none() && self.terms.replaced_by > self.terms.data
+        self.group.is_none() && self.primary.is_none() && self.terms.heard > self.terms.data
     }
 
-    /// Keeps the new terms, on disk before anyone is told of them.
-    pub(super) fn set_terms(&mut self, terms: Terms) {
-        self.terms = terms;
+    /// Whether the server copies a primary, or in a group, would if it had one.
+    pub(super) fn is_replica(&self) -> bool {
+        self.upstream.is_some() || self.group.as_ref().is_some_and(|g| !g.leading)
+    }
 
-        if let Some(aof) = &mut self.aof
-            && let Err(e) = aof.save_terms(terms.data, terms.replaced_by)
-        {
+    /// How far the data goes: its term, and the offset within.
+    pub(super) fn data_position(&self) -> (u64, u64) {
+        let offset = match &self.upstream {
+            Some(upstream) => upstream.applied(),
+            None if self.is_replica() => self.held,
+            None => self.offset,
+        };
+        (self.terms.data, offset)
+    }
+
+    /// Keeps the newest term heard of and the vote in it, synced to disk.
+    pub(super) fn save_vote(&mut self) -> io::Result<()> {
+        match &mut self.aof {
+            Some(aof) => aof.save_vote(self.terms.heard, self.terms.voted.as_deref()),
+            None => Ok(()),
+        }
+    }
+
+    fn save_vote_or_warn(&mut self) {
+        if let Err(e) = self.save_vote() {
             eprintln!("mq-kv: cannot save the term: {e}");
         }
     }
 
-    /// The term after every one heard of, for a server taking over as primary.
+    /// Writes down how far the data goes, once the AOF holds that much. Until
+    /// then a restart claims less than there is, never more.
+    pub(super) fn save_position(&mut self) -> io::Result<()> {
+        let position = match self.data_position() {
+            // Counts nothing without replicas, so it could mislead later.
+            (term, _) if self.group.is_none() && !self.is_replica() => (term, 0),
+            position => position,
+        };
+
+        if position != self.saved
+            && let Some(aof) = &mut self.aof
+        {
+            aof.save_position(position.0, position.1)?;
+            self.saved = position;
+        }
+
+        Ok(())
+    }
+
+    /// The term after every one heard of, for a server promoted by hand.
     pub(super) fn start_term(&mut self) {
-        let data = self.terms.data.max(self.terms.replaced_by) + 1;
-        self.set_terms(Terms {
-            data,
-            replaced_by: 0,
-        });
+        self.terms.heard += 1;
+        self.terms.data = self.terms.heard;
+        self.terms.voted = None;
+        self.save_vote_or_warn();
     }
 
     /// Takes on the term of the primary just copied.
     pub(super) fn adopt_term(&mut self, term: u64) {
-        let replaced_by = match self.terms.replaced_by {
-            newer if newer > term => newer,
-            _ => 0,
-        };
-        self.set_terms(Terms {
-            data: term,
-            replaced_by,
-        });
+        self.terms.data = term;
+
+        if term > self.terms.heard {
+            self.terms.heard = term;
+            self.terms.voted = None;
+            self.save_vote_or_warn();
+        }
     }
 
-    /// Refuses a replica that has data of a newer term than ours, which means we
-    /// have been replaced: nothing more is written here.
+    /// Learns of a newer term. What is known of the primary was for an older one:
+    /// from here on nothing may be taken from it, nor reported to it.
+    pub(super) fn hear_of(&mut self, term: u64) {
+        if term <= self.terms.heard {
+            return;
+        }
+
+        let was_primary = !self.is_replica();
+        self.held = self.data_position().1;
+        self.terms.heard = term;
+        self.terms.voted = None;
+        self.save_vote_or_warn();
+
+        if let Some(group) = &mut self.group {
+            group.stop_leading();
+            self.primary = None;
+            self.upstream = None;
+        }
+
+        if was_primary {
+            self.step_down();
+        }
+    }
+
+    /// Refuses a replica that has heard of a newer term than ours, which means
+    /// we have been replaced: nothing more is written here.
     pub(super) fn check_term(&mut self, theirs: u64) -> Result<(), Reply> {
         if theirs <= self.terms.data {
             return Ok(());
         }
 
-        if theirs > self.terms.replaced_by {
-            self.set_terms(Terms {
-                replaced_by: theirs,
-                ..self.terms
-            });
-            self.step_down();
-        }
-
+        self.hear_of(theirs);
         Err(Reply::Error(format!(
-            "STALETERM this primary is of term {}, you have {theirs}",
+            "STALETERM this primary is of term {}, you know of {theirs}",
             self.terms.data
         )))
     }
 
     /// Lets go of everything that counted on this server being the primary.
-    fn step_down(&mut self) {
+    pub(super) fn step_down(&mut self) {
         for id in self.replicas.keys() {
             if let Some(session) = self.sessions.get_mut(id) {
                 session.close = Some(Close::Now);

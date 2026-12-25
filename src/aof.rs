@@ -84,7 +84,7 @@ struct Rewriting {
 /// The append-only file.
 pub struct Aof {
     path: PathBuf,
-    offset_file: Option<File>,
+    position_file: Option<File>,
     /// Shared with the syncing thread, which must follow a rewrite.
     file: Arc<Mutex<Arc<File>>>,
     /// Held for as long as the AOF is open; the AOF itself gets replaced.
@@ -239,7 +239,7 @@ impl Aof {
 
         let mut aof = Self {
             path,
-            offset_file: None,
+            position_file: None,
             file: Arc::new(Mutex::new(Arc::new(file))),
             _lock: lock,
             policy,
@@ -263,49 +263,49 @@ impl Aof {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// How far a replica had got in its primary's stream, if it was one.
-    pub fn replica_offset(&self) -> Option<u64> {
-        let text = std::fs::read_to_string(sibling(&self.path, ".offset")).ok()?;
-        text.trim().parse().ok()
+    /// What `save_position` last wrote.
+    pub fn saved_position(&self) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(sibling(&self.path, ".position")).ok()?;
+        let (term, offset) = text.trim().split_once(' ')?;
+        Some((term.parse().ok()?, offset.parse().ok()?))
     }
 
-    /// Keeps the offset for after a restart. To be called once the commands up
-    /// to it are written, so that it never says more than the file holds. It is
-    /// not synced: a power cut may leave it ahead of an unsynced file.
-    pub fn save_replica_offset(&mut self, offset: u64) -> io::Result<()> {
-        let file = match &mut self.offset_file {
+    /// Keeps how far the data goes, as a term and an offset in it. To be called
+    /// once the commands up to it are written, so that it never says more than
+    /// the file holds. Synced only under `always`: otherwise a power cut may
+    /// leave it ahead of the file.
+    pub fn save_position(&mut self, term: u64, offset: u64) -> io::Result<()> {
+        let file = match &mut self.position_file {
             Some(file) => file,
-            none => none.insert(options().open(sibling(&self.path, ".offset"))?),
+            none => none.insert(options().open(sibling(&self.path, ".position"))?),
         };
         file.seek(io::SeekFrom::Start(0))?;
         // Of one length, so that it is written over whole.
-        file.write_all(format!("{offset:020}\n").as_bytes())
-    }
+        file.write_all(format!("{term:020} {offset:020}\n").as_bytes())?;
 
-    /// For a server that is no longer a replica.
-    pub fn forget_replica_offset(&mut self) -> io::Result<()> {
-        self.offset_file = None;
-
-        match std::fs::remove_file(sibling(&self.path, ".offset")) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        if self.policy == Fsync::Always {
+            file.sync_data()?;
         }
+
+        Ok(())
     }
 
-    /// The terms saved by `save_terms`: the data's, and a newer one heard of.
-    pub fn saved_terms(&self) -> Option<(u64, u64)> {
-        let text = std::fs::read_to_string(sibling(&self.path, ".term")).ok()?;
-        let (data, replaced_by) = text.trim().split_once(' ')?;
-        Some((data.parse().ok()?, replaced_by.parse().ok()?))
+    /// What `save_vote` last wrote.
+    pub fn saved_vote(&self) -> Option<(u64, Option<String>)> {
+        let text = std::fs::read_to_string(sibling(&self.path, ".vote")).ok()?;
+        let (term, voted) = text.trim_end_matches('\n').split_once(' ')?;
+        let voted = (!voted.is_empty()).then(|| voted.to_string());
+        Some((term.parse().ok()?, voted))
     }
 
-    /// Keeps the terms, synced whatever the policy, as they are rarely written.
-    pub fn save_terms(&mut self, data: u64, replaced_by: u64) -> io::Result<()> {
-        let temp = sibling(&self.path, ".term.new");
+    /// Keeps the newest term heard of and the vote in it, synced whatever the
+    /// policy, as they are rarely written.
+    pub fn save_vote(&mut self, term: u64, voted: Option<&str>) -> io::Result<()> {
+        let temp = sibling(&self.path, ".vote.new");
         let mut file = File::create(&temp)?;
-        file.write_all(format!("{data} {replaced_by}\n").as_bytes())?;
+        file.write_all(format!("{term} {}\n", voted.unwrap_or_default()).as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&temp, sibling(&self.path, ".term"))?;
+        std::fs::rename(&temp, sibling(&self.path, ".vote"))?;
         sync_dir(&self.path)
     }
 

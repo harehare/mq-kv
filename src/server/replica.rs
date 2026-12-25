@@ -28,6 +28,8 @@ pub(super) struct Upstream {
     offset: u64,
     /// The primary's offset when it took the copy.
     base: u64,
+    /// The offset and term of the copy still arriving.
+    next: (u64, u64),
     /// The offset known to be in the AOF on disk.
     synced: u64,
     /// An offset and the AOF position that must be on disk for it.
@@ -36,18 +38,20 @@ pub(super) struct Upstream {
     unacked: bool,
 }
 
-impl Store {
-    /// Whether this server copies a primary.
-    pub(super) fn is_replica(&self) -> bool {
-        self.upstream.is_some()
+impl Upstream {
+    /// The offset the data goes up to.
+    pub fn applied(&self) -> u64 {
+        self.base + self.offset
     }
+}
 
+impl Store {
     /// Starts following `host:port`.
     pub fn follow(&mut self, host: String, port: u16) {
         self.primary = Some((host, port));
         // The data stays until the new copy, so how far it got does too.
         if let Some(upstream) = self.upstream.take() {
-            self.held = upstream.base + upstream.offset;
+            self.held = upstream.applied();
         }
 
         // Replicas of a replica are not supported.
@@ -66,17 +70,19 @@ impl Store {
     /// Needs the event loop's waker, so waits for it.
     pub(super) fn connect_primary(&mut self) {
         if let (Some((host, port)), Some(waker)) = (self.primary.clone(), &self.waker) {
-            if self.held == 0 {
-                // What an earlier run saved.
-                let saved = self.aof.as_ref().and_then(|a| a.replica_offset());
-                self.held = saved.unwrap_or(0);
+            // The newest term this server knows of, not that of its data: an older
+            // primary must learn that it was replaced.
+            let mut hello = vec![b"SYNC".to_vec(), self.terms.heard.to_string().into_bytes()];
+
+            if let Some(group) = &self.group {
+                hello.push(group.me().as_bytes().to_vec());
             }
 
             let link = Link::start(
                 host,
                 port,
                 self.config.primary.clone(),
-                self.terms.data,
+                hello,
                 Arc::clone(waker),
             );
             self.upstream = Some(Upstream {
@@ -86,6 +92,7 @@ impl Store {
                 up: false,
                 offset: 0,
                 base: self.held,
+                next: (0, 0),
                 synced: 0,
                 syncing: None,
                 unacked: false,
@@ -105,6 +112,10 @@ impl Store {
             return Reply::Error("ERR wrong number of arguments".into());
         };
 
+        if self.group.is_some() {
+            return Reply::Error("ERR the group chooses its primary".into());
+        }
+
         if host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE") {
             // Keeps the data and starts taking writes, numbered on from what it
             // had, whatever the clocks say.
@@ -113,14 +124,8 @@ impl Store {
             }
 
             if let Some(upstream) = &self.upstream {
-                let had = upstream.base + upstream.offset;
+                let had = upstream.applied();
                 self.offset = had.max(first_offset());
-            }
-
-            if let Some(aof) = &mut self.aof
-                && let Err(e) = aof.forget_replica_offset()
-            {
-                eprintln!("mq-kv: cannot remove the replication offset: {e}");
             }
 
             self.held = 0;
@@ -146,15 +151,25 @@ impl Store {
             return Some(Reply::Error("ERR a replica cannot have replicas".into()));
         }
 
-        // `SYNC [term]`: the term of the data the replica holds.
-        let theirs = match args {
-            [_] => 0,
-            [_, term] => match std::str::from_utf8(term).ok().and_then(|t| t.parse().ok()) {
-                Some(term) => term,
-                None => return Some(Reply::Error("ERR invalid term".into())),
-            },
+        // `SYNC [term [member]]`: the newest term the replica knows of.
+        let (theirs, member) = match args {
+            [_] => (Some(0), None),
+            [_, term] => (parse(term), None),
+            [_, term, member] => (
+                parse(term),
+                Some(String::from_utf8_lossy(member).into_owned()),
+            ),
             _ => return Some(Reply::Error("ERR syntax error".into())),
         };
+        let Some(theirs) = theirs else {
+            return Some(Reply::Error("ERR invalid term".into()));
+        };
+
+        if let Some(group) = &self.group
+            && !member.as_ref().is_some_and(|m| group.has(m))
+        {
+            return Some(Reply::Error("ERR not in the same group".into()));
+        }
 
         if let Err(refused) = self.check_term(theirs) {
             return Some(refused);
@@ -166,17 +181,34 @@ impl Store {
             ));
         }
 
+        // One server must not count as two while its old connection lingers.
+        let older: Vec<ClientId> = self
+            .replicas
+            .iter()
+            .filter(|(_, r)| member.is_some() && r.member == member)
+            .map(|(&id, _)| id)
+            .collect();
+
+        for id in older {
+            self.replicas.remove(&id);
+
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.close = Some(Close::Now);
+            }
+        }
+
         let mut stream = Vec::new();
         resp::encode_command(&[b"FLUSHALL".to_vec()], &mut stream);
         stream.extend(snapshot(&self.db, now_ms()));
+        // So that replicas can tell which of them has more. Before the end, so that
+        // the copy and what it is called are taken on together.
+        for (what, value) in [("OFFSET", self.offset()), ("TERM", self.terms.data)] {
+            let value = value.to_string().into_bytes();
+            let command = [b"REPLCONF".to_vec(), what.into(), value];
+            resp::encode_command(&command, &mut stream);
+        }
+
         stream.extend_from_slice(SNAPSHOT_END);
-        // So that replicas can tell which of them has more.
-        let start = self.offset().to_string().into_bytes();
-        let numbering = vec![b"REPLCONF".to_vec(), b"OFFSET".to_vec(), start];
-        resp::encode_command(&numbering, &mut stream);
-        let term = self.terms.data.to_string().into_bytes();
-        let term = vec![b"REPLCONF".to_vec(), b"TERM".to_vec(), term];
-        resp::encode_command(&term, &mut stream);
         let copy = Some(stream.len());
         let replica = Replica {
             stream,
@@ -186,6 +218,7 @@ impl Store {
             synced: None,
             heard: None,
             confirmed: None,
+            member,
         };
         self.replicas.insert(id, replica);
         None
@@ -193,18 +226,22 @@ impl Store {
 
     /// The replication section of `INFO`.
     pub(super) fn replication_info(&self) -> String {
-        match (&self.primary, &self.upstream) {
-            (Some((host, port)), upstream) => format!(
-                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
+        let nobody = (String::from("?"), 0);
+        let mut info = match (&self.primary, &self.upstream) {
+            (primary, upstream) if self.is_replica() || primary.is_some() => {
+                let (host, port) = primary.as_ref().unwrap_or(&nobody);
+                format!(
+                    "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
                  master_link_status:{}\r\nslave_repl_offset:{}\r\nmaster_repl_term:{}\r\n",
-                if upstream.as_ref().is_some_and(|u| u.up) {
-                    "up"
-                } else {
-                    "down"
-                },
-                upstream.as_ref().map_or(0, |u| u.base + u.offset),
-                self.terms.data
-            ),
+                    if upstream.as_ref().is_some_and(|u| u.up) {
+                        "up"
+                    } else {
+                        "down"
+                    },
+                    self.data_position().1,
+                    self.terms.data
+                )
+            }
             _ => format!(
                 "role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n\
                  master_repl_term:{}\r\nmaster_replaced:{}\r\nmaster_quorum:{}\r\n",
@@ -214,7 +251,17 @@ impl Store {
                 u8::from(self.is_replaced()),
                 u8::from(!self.lacks_quorum())
             ),
+        };
+
+        if let Some(group) = &self.group {
+            info += &format!(
+                "group_me:{}\r\ngroup_heard_term:{}\r\n",
+                group.me(),
+                self.terms.heard
+            );
         }
+
+        info
     }
 
     /// Applies what has arrived from the primary.
@@ -225,34 +272,31 @@ impl Store {
             };
 
             match upstream.link.events.try_recv() {
-                Ok(Event::Connected) => upstream.loading = Some(Db::new()),
+                Ok(Event::Connected) => {
+                    upstream.loading = Some(Db::new());
+                    upstream.transaction = None;
+                    upstream.up = false;
+                }
                 Ok(Event::Commands(commands)) => {
                     upstream.unacked = true;
 
+                    if let Some(group) = &mut self.group {
+                        group.heard_primary();
+                    }
+
                     for (args, length) in commands {
-                        // Not part of the stream that offsets count.
-                        if let [name, what, base] = args.as_slice()
+                        // About the copy, not part of it.
+                        if let [name, what, value] = args.as_slice()
                             && name == b"REPLCONF"
-                            && what == b"OFFSET"
+                            && (what == b"OFFSET" || what == b"TERM")
                         {
-                            if let Some(upstream) = &mut self.upstream {
-                                upstream.base = std::str::from_utf8(base)
-                                    .ok()
-                                    .and_then(|n| n.parse().ok())
-                                    .unwrap_or(0);
-                            }
-
-                            continue;
-                        }
-
-                        if let [name, what, term] = args.as_slice()
-                            && name == b"REPLCONF"
-                            && what == b"TERM"
-                        {
-                            if let Some(term) =
-                                std::str::from_utf8(term).ok().and_then(|t| t.parse().ok())
+                            if let Some(upstream) = &mut self.upstream
+                                && let Some(value) = parse(value)
                             {
-                                self.adopt_term(term);
+                                match what.as_slice() {
+                                    b"OFFSET" => upstream.next.0 = value,
+                                    _ => upstream.next.1 = value,
+                                }
                             }
 
                             continue;
@@ -321,13 +365,6 @@ impl Store {
             offset: upstream.offset,
             synced: aof.map(|_| upstream.synced),
         });
-        if upstream.up
-            && let Some(aof) = &mut self.aof
-            && let Err(e) = aof.save_replica_offset(upstream.base + upstream.offset)
-        {
-            eprintln!("mq-kv: cannot save the replication offset: {e}");
-        }
-
         // Fails only if the link is gone, and then there is nobody to tell.
         let _ = upstream.link.acks.send(ack);
     }
@@ -381,6 +418,8 @@ impl Store {
         };
 
         upstream.up = true;
+        let (base, term) = upstream.next;
+        upstream.base = base;
         upstream.offset = 0;
         upstream.synced = 0;
         upstream.syncing = None;
@@ -389,10 +428,16 @@ impl Store {
         self.db.expired = expired;
         self.mark_all_watched();
 
+        // As one, so that a crash halfway leaves the old data, and not a part of
+        // the new under the old name.
         if let Some(aof) = &mut self.aof {
+            aof.append(&args_of(b"MULTI"));
             aof.append(&args_of(b"FLUSHALL"));
             aof.append_raw(&snapshot(&self.db, 0));
+            aof.append(&args_of(b"EXEC"));
         }
+
+        self.adopt_term(term);
     }
 
     fn apply_one(&mut self, args: Args) {
@@ -424,6 +469,10 @@ impl Store {
             _ => {}
         }
     }
+}
+
+fn parse(number: &[u8]) -> Option<u64> {
+    std::str::from_utf8(number).ok()?.parse().ok()
 }
 
 fn args_of(name: &[u8]) -> Args {

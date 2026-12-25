@@ -280,6 +280,8 @@ commands! {
         Bgrewriteaof = "BGREWRITEAOF": admin(1),
         Replicaof = "REPLICAOF": admin(3),
         Sync = "SYNC": admin(-1),
+        Vote = "VOTE": admin(6),
+        Leader = "LEADER": admin(3),
         Wait = "WAIT": connection(3),
         Waitaof = "WAITAOF": connection(4),
     }

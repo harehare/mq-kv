@@ -18,6 +18,8 @@ pub const SNAPSHOT_END: &[u8] = b"*1\r\n$12\r\nSNAPSHOT-END\r\n";
 
 /// The primary pings every second, so silence means the link is gone.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// For `ask`, where an answer later than this is of no use.
+const QUESTION_TIMEOUT: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(1);
 /// Batches waiting to be applied before the thread stops reading.
 const QUEUE: usize = 64;
@@ -68,14 +70,19 @@ pub struct Link {
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
-fn connect(host: &str, port: u16, credentials: &Credentials) -> io::Result<Box<dyn Stream>> {
+fn connect(
+    host: &str,
+    port: u16,
+    credentials: &Credentials,
+    timeout: Duration,
+) -> io::Result<Box<dyn Stream>> {
     let addr = (host, port)
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| io::Error::other("host has no address"))?;
-    let socket = TcpStream::connect_timeout(&addr, TIMEOUT)?;
-    socket.set_read_timeout(Some(TIMEOUT))?;
-    socket.set_write_timeout(Some(TIMEOUT))?;
+    let socket = TcpStream::connect_timeout(&addr, timeout)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
     Ok(match &credentials.tls {
         Some(config) => {
             let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
@@ -86,28 +93,71 @@ fn connect(host: &str, port: u16, credentials: &Credentials) -> io::Result<Box<d
     })
 }
 
+fn log_in(credentials: &Credentials, out: &mut Vec<u8>) {
+    if let Some(password) = &credentials.password {
+        let user = credentials.user.as_deref().unwrap_or("default");
+        let auth = ["AUTH", user, password].map(|s| s.as_bytes().to_vec());
+        resp::encode_command(&auth, out);
+    }
+}
+
+/// Puts one question to another server, which answers with an array of strings.
+pub fn ask(host: &str, port: u16, credentials: &Credentials, question: &Args) -> io::Result<Args> {
+    let mut stream = connect(host, port, credentials, QUESTION_TIMEOUT)?;
+    let mut out = Vec::new();
+    log_in(credentials, &mut out);
+    resp::encode_command(question, &mut out);
+    stream.write_all(&out)?;
+    stream.flush()?;
+
+    let (mut input, mut chunk) = (Vec::new(), [0; 1024]);
+
+    loop {
+        let n = stream.read(&mut chunk)?;
+
+        if n == 0 {
+            return Err(io::Error::other("closed the connection"));
+        }
+
+        input.extend_from_slice(&chunk[..n]);
+
+        // The reply to AUTH.
+        while input.first() == Some(&b'+')
+            && let Some(end) = input.iter().position(|&b| b == b'\n')
+        {
+            input.drain(..=end);
+        }
+
+        match input.first() {
+            Some(b'*') => {
+                let parsed = resp::parse(&input).map_err(|e| io::Error::other(e.0))?;
+
+                if let Some((reply, _)) = parsed {
+                    return Ok(reply);
+                }
+            }
+            Some(b'+') | None => {}
+            Some(_) => return Err(io::Error::other(String::from_utf8_lossy(&input))),
+        }
+    }
+}
+
 /// Reads until the link fails, returning `Ok` once the event loop lets go.
 fn follow(
     host: &str,
     port: u16,
     credentials: &Credentials,
-    term: u64,
+    sync: &Args,
     send: &SyncSender<Event>,
     acks: &Receiver<Option<Ack>>,
     waker: &Waker,
 ) -> io::Result<()> {
-    let mut stream = connect(host, port, credentials)?;
+    let mut stream = connect(host, port, credentials, TIMEOUT)?;
     let emit = |event| send.send(event).is_ok() && waker.wake().is_ok();
     let mut hello = Vec::new();
 
-    if let Some(password) = &credentials.password {
-        let user = credentials.user.as_deref().unwrap_or("default");
-        let auth = ["AUTH", user, password].map(|s| s.as_bytes().to_vec());
-        resp::encode_command(&auth, &mut hello);
-    }
-
-    let sync = [b"SYNC".to_vec(), term.to_string().into_bytes()];
-    resp::encode_command(&sync, &mut hello);
+    log_in(credentials, &mut hello);
+    resp::encode_command(sync, &mut hello);
     stream.write_all(&hello)?;
     stream.flush()?;
 
@@ -197,12 +247,13 @@ fn follow(
 }
 
 impl Link {
-    /// Follows `host:port`, reconnecting until the `Link` is dropped.
+    /// Follows `host:port`, starting with the command `sync` and reconnecting
+    /// until the `Link` is dropped.
     pub fn start(
         host: String,
         port: u16,
         credentials: Credentials,
-        term: u64,
+        sync: Args,
         waker: Arc<Waker>,
     ) -> Self {
         let (send, events) = sync_channel(QUEUE);
@@ -213,7 +264,7 @@ impl Link {
                 &target,
                 port,
                 &credentials,
-                term,
+                &sync,
                 &send,
                 &ack_receiver,
                 &waker,

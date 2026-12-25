@@ -15,7 +15,7 @@ struct Node {
     addr: SocketAddr,
     aof: PathBuf,
     process: Option<Child>,
-    options: [&'static str; 2],
+    options: Vec<String>,
 }
 
 impl Node {
@@ -29,14 +29,14 @@ impl Node {
             addr,
             aof: dir.join(name),
             process: None,
-            options: ["--sync-replicas", "1"],
+            options: ["--sync-replicas", "1"].map(String::from).to_vec(),
         }
     }
 
     fn start(&mut self, primary: Option<SocketAddr>) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mq-kv"));
         command.arg("--aof").arg(&self.aof);
-        command.args(self.options).args(["--sync-timeout", "5000"]);
+        command.args(&self.options).args(["--sync-timeout", "5000"]);
 
         if let Some(primary) = primary {
             command.arg("--replicaof");
@@ -258,7 +258,7 @@ fn a_primary_cut_off_from_its_group_stops_serving() {
     let mut nodes = ["p", "a", "b"].map(|name| Node::new(&dir, name));
 
     for node in &mut nodes {
-        node.options = ["--group-size", "3"];
+        node.options = ["--group-size", "3"].map(String::from).to_vec();
     }
 
     let [mut p, mut a, mut b] = nodes;
@@ -297,7 +297,7 @@ fn a_primary_that_was_paused_does_not_answer_with_old_data() {
     let mut nodes = ["p", "a", "b"].map(|name| Node::new(&dir, name));
 
     for node in &mut nodes {
-        node.options = ["--group-size", "3"];
+        node.options = ["--group-size", "3"].map(String::from).to_vec();
     }
 
     let [mut p, mut a, mut b] = nodes;
@@ -321,5 +321,130 @@ fn a_primary_that_was_paused_does_not_answer_with_old_data() {
     p.signal("-CONT");
     assert!(before.read().starts_with("-NOQUORUM"));
     assert_eq!(a.client().run("GET k"), "new");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Three servers that choose their primary themselves, not yet started.
+fn group(dir: &std::path::Path) -> [Node; 3] {
+    let mut nodes = ["a", "b", "c"].map(|name| Node::new(dir, name));
+    let members: Vec<String> = nodes.iter().map(|n| n.addr.to_string()).collect();
+
+    for node in &mut nodes {
+        node.options = vec!["--group".into(), members.join(",")];
+    }
+
+    nodes
+}
+
+/// The index of the running server that is the primary and may answer.
+fn elected(nodes: &[Node]) -> usize {
+    let leads = |n: &Node| {
+        n.process.is_some()
+            && n.info("role:").is_some_and(|r| r == "master")
+            && n.info("master_quorum:").is_some_and(|q| q == "1")
+    };
+    wait_until(|| nodes.iter().any(leads));
+    nodes.iter().position(leads).unwrap()
+}
+
+#[test]
+fn a_group_replaces_a_lost_primary_by_itself() {
+    let dir = temp("elects");
+    let mut nodes = group(&dir);
+
+    for node in &mut nodes {
+        node.start(None);
+    }
+
+    let first = elected(&nodes);
+    write(&nodes[first], "first", 50);
+    let term = nodes[first].term();
+    nodes[first].kill();
+
+    let second = elected(&nodes);
+    assert!(nodes[second].term() > term);
+    assert_has(&nodes[second], "first", 50);
+    write(&nodes[second], "second", 50);
+
+    // The old one comes back as a replica, with what it missed.
+    nodes[first].start(None);
+    nodes[first].up();
+    assert!(
+        nodes[first]
+            .client()
+            .run("SET k v")
+            .starts_with("-READONLY")
+    );
+    assert_has(&nodes[first], "second", 50);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_server_of_three_never_leads() {
+    let dir = temp("minority");
+    let mut nodes = group(&dir);
+    nodes[0].start(None);
+    // Several times as long as an election takes to be called.
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(nodes[0].info("role:").unwrap(), "slave");
+    // Nor does it bring the others a newer term when they are back.
+    assert_eq!(nodes[0].info("group_heard_term:").unwrap(), "0");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_vote_is_given_once_a_term_and_only_to_data_as_new() {
+    let dir = temp("votes");
+    let mut nodes = group(&dir);
+    let (b, c) = (nodes[1].addr, nodes[2].addr);
+    nodes[0].start(None);
+    let ask = |node: &Node, term: u64, who: SocketAddr, data: u64| {
+        node.client()
+            .run(&format!("VOTE {term} {who} {data} 0 VOTE"))
+    };
+    // It may have been in touch with a primary until just now.
+    assert_eq!(ask(&nodes[0], 7, b, 0), "[0 0]");
+    std::thread::sleep(Duration::from_millis(1600));
+
+    assert_eq!(ask(&nodes[0], 7, b, 0), "[1 7]");
+    assert_eq!(ask(&nodes[0], 7, c, 0), "[0 7]");
+    assert_eq!(ask(&nodes[0], 6, c, 0), "[0 7]");
+
+    // Remembered across a crash.
+    nodes[0].kill();
+    nodes[0].start(None);
+    std::thread::sleep(Duration::from_millis(1600));
+    assert_eq!(ask(&nodes[0], 7, c, 0), "[0 7]");
+    assert_eq!(ask(&nodes[0], 7, b, 0), "[1 7]");
+
+    // With data of term 3, nothing older will do, however new the election.
+    nodes[0].kill();
+    let position = nodes[0].aof.with_file_name("a.position");
+    std::fs::write(position, format!("{:020} {:020}\n", 3, 5)).unwrap();
+    nodes[0].start(None);
+    std::thread::sleep(Duration::from_millis(1600));
+    assert_eq!(ask(&nodes[0], 8, c, 2), "[0 8]");
+    assert_eq!(ask(&nodes[0], 8, c, 3), "[0 8]");
+    assert_eq!(ask(&nodes[0], 8, c, 4), "[1 8]");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_server_that_connects_again_is_not_counted_twice() {
+    let dir = temp("twice");
+    let mut nodes = group(&dir);
+    nodes[0].start(None);
+    nodes[1].start(None);
+    let leader = elected(&nodes);
+    let sync = format!("SYNC {} {}", nodes[leader].term(), nodes[2].addr);
+    let (mut old, mut new) = (nodes[leader].client(), nodes[leader].client());
+    old.send(&sync);
+    wait_until(|| nodes[leader].info("connected_slaves:").unwrap() == "2");
+    new.send(&sync);
+    assert!(old.closed());
+    assert_eq!(nodes[leader].info("connected_slaves:").unwrap(), "2");
+    // Someone from outside does not count at all.
+    let stranger = nodes[leader].client().run("SYNC 1 127.0.0.1:1");
+    assert!(stranger.starts_with("-ERR not in the same group"));
     std::fs::remove_dir_all(dir).unwrap();
 }

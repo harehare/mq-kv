@@ -8,6 +8,7 @@ mod admin;
 mod blocking;
 mod clock;
 mod dispatch;
+mod election;
 mod event_loop;
 mod notify;
 mod pubsub;
@@ -136,6 +137,8 @@ struct Replica {
     heard: Option<u64>,
     /// When the newest `PING` it has applied was sent.
     confirmed: Option<std::time::Instant>,
+    /// Which server of the group it is.
+    member: Option<String>,
 }
 
 /// The data, its log and everything shared between connections.
@@ -163,6 +166,9 @@ pub struct Store {
     /// How far the data got in a primary's stream, before the current link.
     held: u64,
     terms: term::Terms,
+    /// The term and offset last written to disk.
+    saved: (u64, u64),
+    group: Option<election::Group>,
     pings: quorum::Pings,
     unsynced: sync::Unsynced,
     /// The offset the reply being made must wait for.
@@ -212,6 +218,8 @@ impl Store {
             ask_acks: false,
             held: 0,
             terms: Default::default(),
+            saved: (0, 0),
+            group: None,
             pings: Default::default(),
             unsynced: Default::default(),
             hold: None,
@@ -229,8 +237,18 @@ impl Store {
 
     /// Logs to `aof` from now on, taking up what an earlier run kept beside it.
     pub fn set_aof(&mut self, aof: Aof) {
-        if let Some((data, replaced_by)) = aof.saved_terms() {
-            self.terms = term::Terms { data, replaced_by };
+        if let Some((term, offset)) = aof.saved_position() {
+            self.saved = (term, offset);
+            self.held = offset;
+            self.terms.data = term;
+            self.terms.heard = term;
+        }
+
+        if let Some((heard, voted)) = aof.saved_vote()
+            && heard >= self.terms.data
+        {
+            self.terms.heard = heard;
+            self.terms.voted = voted;
         }
 
         self.aof = Some(aof);
@@ -334,7 +352,8 @@ impl Store {
     }
 
     fn commit(&mut self) -> io::Result<()> {
-        self.aof.as_mut().map_or(Ok(()), Aof::commit)
+        self.aof.as_mut().map_or(Ok(()), Aof::commit)?;
+        self.save_position()
     }
 
     fn disconnect(&mut self, id: ClientId) {
@@ -395,6 +414,8 @@ impl Store {
             self.propagate(&vec![b"PING".to_vec()]);
             self.pings.sent(self.offset());
         }
+
+        self.tend_group();
 
         // An fsync may have finished on a replica since it last reported.
         self.ask_acks |= !self.blocking.acks.is_empty();

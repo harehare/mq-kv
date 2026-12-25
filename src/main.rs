@@ -22,6 +22,7 @@ replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
              --repl-tls-ca FILE
              --min-replicas-to-write N  --min-replicas-max-lag SECONDS
              --sync-replicas N  --sync-timeout MILLIS  --group-size N
+             --group HOST:PORT,HOST:PORT,...  --group-me HOST:PORT
 Passwords can also be set with MQKV_PASSWORD and MQKV_PRIMARY_PASSWORD, which
 other users cannot see in `ps`.";
 
@@ -36,6 +37,7 @@ fn number<T: std::str::FromStr>(text: &str) -> io::Result<T> {
 
 fn run() -> io::Result<()> {
     let mut addr = "127.0.0.1:6380".to_string();
+    let (mut group, mut group_me) = (None, None);
     let mut path = None;
     let mut policy = Fsync::default();
     let mut auto = AutoRewrite::default();
@@ -103,6 +105,11 @@ fn run() -> io::Result<()> {
             "--sync-replicas" => {
                 config.sync_replicas = number(&args.next().ok_or_else(usage)?)?;
             }
+            "--group" => {
+                let value = args.next().ok_or_else(usage)?;
+                group = Some(value.split(',').map(String::from).collect::<Vec<_>>());
+            }
+            "--group-me" => group_me = Some(args.next().ok_or_else(usage)?),
             "--group-size" => config.group_size = number(&args.next().ok_or_else(usage)?)?,
             "--sync-timeout" => config.sync_timeout = number(&args.next().ok_or_else(usage)?)?,
             "--replicaof" => {
@@ -164,6 +171,15 @@ fn run() -> io::Result<()> {
         let mut aof = Aof::open(&path, policy, &mut store.db)?;
         aof.auto = auto;
         store.set_aof(aof);
+    }
+
+    if let Some(members) = group {
+        if primary.is_some() {
+            return Err(io::Error::other("a --group chooses its primary itself"));
+        }
+
+        let me = group_me.as_deref().unwrap_or(&addr);
+        store.join_group(members, me).map_err(io::Error::other)?;
     }
 
     if !store.db.dict.is_empty() {
