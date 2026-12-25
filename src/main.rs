@@ -21,7 +21,8 @@ access       --requirepass PASSWORD  --aclfile PATH
 replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
              --repl-tls-ca FILE
              --min-replicas-to-write N  --min-replicas-max-lag SECONDS
-             --sync-replicas N  --sync-timeout MILLIS  --group-size N
+             --sync-replicas N  --sync-timeout MILLIS  --repl-backlog-size BYTES
+              --group-size N
              --group HOST:PORT,HOST:PORT,...  --group-me HOST:PORT
 Passwords can also be set with MQKV_PASSWORD and MQKV_PRIMARY_PASSWORD, which
 other users cannot see in `ps`.";
@@ -104,6 +105,9 @@ fn run() -> io::Result<()> {
             }
             "--sync-replicas" => {
                 config.sync_replicas = number(&args.next().ok_or_else(usage)?)?;
+            }
+            "--repl-backlog-size" => {
+                config.backlog_size = bytes(&args.next().ok_or_else(usage)?)?;
             }
             "--group" => {
                 let value = args.next().ok_or_else(usage)?;

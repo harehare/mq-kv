@@ -20,7 +20,8 @@ pub const SNAPSHOT_END: &[u8] = b"*1\r\n$12\r\nSNAPSHOT-END\r\n";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// For `ask`, where an answer later than this is of no use.
 const QUESTION_TIMEOUT: Duration = Duration::from_millis(500);
-const RETRY: Duration = Duration::from_secs(1);
+/// How long to wait before connecting again.
+pub const RETRY: Duration = Duration::from_secs(1);
 /// Batches waiting to be applied before the thread stops reading.
 const QUEUE: usize = 64;
 
@@ -37,12 +38,12 @@ pub struct Credentials {
 
 /// What the replication thread reports.
 pub enum Event {
-    /// A new copy of the data follows.
+    /// The stream begins.
     Connected,
-    /// Commands received from the primary, each with its length on the wire.
-    /// Nothing more is read until they are acknowledged.
-    Commands(Vec<(Args, usize)>),
-    /// The connection ended, and why.
+    /// Commands received from the primary. Nothing more is read until they are
+    /// acknowledged.
+    Commands(Vec<Args>),
+    /// The connection ended, and why. Nothing more comes from this link.
     Disconnected(String),
 }
 
@@ -213,7 +214,7 @@ fn follow(
             resp::parse(&input[used..]).map_err(|e| io::Error::other(e.0))?
         {
             used += n;
-            commands.push((args, n));
+            commands.push(args);
         }
         input.drain(..used);
 
@@ -247,20 +248,22 @@ fn follow(
 }
 
 impl Link {
-    /// Follows `host:port`, starting with the command `sync` and reconnecting
-    /// until the `Link` is dropped.
+    /// Follows `host:port` after `delay`, starting with the command `sync`, until
+    /// the connection ends or the `Link` is dropped.
     pub fn start(
         host: String,
         port: u16,
         credentials: Credentials,
         sync: Args,
         waker: Arc<Waker>,
+        delay: Duration,
     ) -> Self {
         let (send, events) = sync_channel(QUEUE);
         let (acks, ack_receiver) = channel();
         let target = host.clone();
         std::thread::spawn(move || {
-            while let Err(e) = follow(
+            std::thread::sleep(delay);
+            let ended = follow(
                 &target,
                 port,
                 &credentials,
@@ -268,12 +271,12 @@ impl Link {
                 &send,
                 &ack_receiver,
                 &waker,
-            ) {
-                if send.send(Event::Disconnected(e.to_string())).is_err() || waker.wake().is_err() {
-                    return;
-                }
+            );
 
-                std::thread::sleep(RETRY);
+            if let Err(e) = ended
+                && send.send(Event::Disconnected(e.to_string())).is_ok()
+            {
+                let _ = waker.wake();
             }
         });
         Self {

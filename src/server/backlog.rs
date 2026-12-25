@@ -1,0 +1,236 @@
+//! The end of the replication stream, kept so that a replica that was away for a
+//! moment is sent what it missed rather than everything.
+//!
+//! Every server keeps it, replicas too, as one of them may be the next primary.
+//! Each primary writes a history of its own, under an id drawn at random: terms
+//! chosen by hand may repeat, and so could an offset, but not the id.
+
+use std::collections::VecDeque;
+
+use crate::db::Bytes;
+use crate::resp;
+
+/// Tells a replica that it goes on from where it was.
+pub(super) const CONTINUE: &[u8] = b"*1\r\n$8\r\nCONTINUE\r\n";
+/// Histories remembered, however short.
+const MAX_SEGMENTS: usize = 64;
+
+/// What one primary wrote, as far as it is kept.
+struct Segment {
+    id: u64,
+    term: u64,
+    /// The offset of the first byte kept.
+    start: u64,
+    len: u64,
+}
+
+pub(super) struct Backlog {
+    bytes: VecDeque<u8>,
+    /// Oldest first, never empty. Their bytes follow each other in `bytes`.
+    segments: VecDeque<Segment>,
+    pub limit: usize,
+    /// How much of the end changes no data, such as pings.
+    quiet: u64,
+}
+
+/// An id for a new history. Never 0, which stands for none.
+pub(super) fn new_id() -> u64 {
+    std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0) | 1
+}
+
+/// Says where in which history the stream is from here on. `TERM` comes last, as
+/// the replica takes them on together then.
+pub(super) fn mark(out: &mut Vec<u8>, id: u64, term: u64, offset: u64) {
+    for (what, value) in [("OFFSET", offset), ("HISTORY", id), ("TERM", term)] {
+        let value = value.to_string().into_bytes();
+        resp::encode_command(&[b"REPLCONF".to_vec(), what.into(), value], out);
+    }
+}
+
+/// Whether a command of the stream leaves the data as it is.
+pub(super) fn is_quiet(command: &[Bytes]) -> bool {
+    matches!(command[0].as_slice(), b"PING" | b"REPLCONF")
+}
+
+impl Backlog {
+    pub fn new(id: u64, term: u64, offset: u64, limit: usize) -> Self {
+        let mut new = Self {
+            bytes: VecDeque::new(),
+            segments: VecDeque::new(),
+            limit,
+            quiet: 0,
+        };
+        new.begin(id, term, offset);
+        new
+    }
+
+    /// Goes on with another history, on top of the data so far.
+    pub fn begin(&mut self, id: u64, term: u64, offset: u64) {
+        self.quiet = 0;
+        self.segments.push_back(Segment {
+            id,
+            term,
+            start: offset,
+            len: 0,
+        });
+
+        if self.segments.len() > MAX_SEGMENTS
+            && let Some(oldest) = self.segments.pop_front()
+        {
+            self.bytes.drain(..oldest.len as usize);
+        }
+    }
+
+    fn last(&self) -> &Segment {
+        &self.segments[self.segments.len() - 1]
+    }
+
+    pub fn id(&self) -> u64 {
+        self.last().id
+    }
+
+    /// The offset the stream has reached.
+    pub fn end(&self) -> u64 {
+        self.last().start + self.last().len
+    }
+
+    pub fn size(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Adds whole commands, of which none changes data if `quiet`.
+    pub fn append(&mut self, commands: &[u8], quiet: bool) {
+        let added = commands.len() as u64;
+        self.quiet = if quiet { self.quiet + added } else { 0 };
+        self.bytes.extend(commands);
+        let last = self.segments.len() - 1;
+        self.segments[last].len += added;
+
+        while self.bytes.len() > self.limit {
+            // An emptied one still serves a replica that was at its very end, until
+            // the next is cut too.
+            if self.segments[0].len == 0 {
+                self.segments.pop_front();
+                continue;
+            }
+
+            let excess = (self.bytes.len() - self.limit) as u64;
+            let oldest = &mut self.segments[0];
+            let cut = excess.min(oldest.len);
+            oldest.start += cut;
+            oldest.len -= cut;
+            self.bytes.drain(..cut as usize);
+        }
+    }
+
+    /// Drops pings at the end. A primary cut off from the others goes on pinging,
+    /// and would otherwise seem to have something they lack. Returns the new end.
+    pub fn rewind(&mut self) -> u64 {
+        let last = self.segments.len() - 1;
+        let cut = self.quiet.min(self.segments[last].len);
+        self.segments[last].len -= cut;
+        self.bytes.truncate(self.bytes.len() - cut as usize);
+        self.quiet = 0;
+        self.end()
+    }
+
+    /// What follows `offset` of the history `id`, and how much of that counts as
+    /// stream. `None` if it is not kept, or if there is no such place: a primary
+    /// that was replaced may have written more than its successor ever got.
+    pub fn since(&self, id: u64, offset: u64) -> Option<(Vec<u8>, u64)> {
+        let mut at = 0;
+        let mut segments = self.segments.iter();
+        let found = segments.find(|s| {
+            let found = s.id == id;
+            at += if found { 0 } else { s.len };
+            found
+        })?;
+        let skip = offset
+            .checked_sub(found.start)
+            .filter(|&n| n <= found.len)?;
+        let mut out = CONTINUE.to_vec();
+        self.copy(at + skip, found.len - skip, &mut out);
+        let mut counted = found.len - skip;
+        at += found.len;
+
+        for segment in segments {
+            mark(&mut out, segment.id, segment.term, segment.start);
+            self.copy(at, segment.len, &mut out);
+            counted += segment.len;
+            at += segment.len;
+        }
+
+        Some((out, counted))
+    }
+
+    fn copy(&self, from: u64, len: u64, out: &mut Vec<u8>) {
+        let (from, to) = (from as usize, (from + len) as usize);
+        let (a, b) = self.bytes.as_slices();
+        out.extend_from_slice(&a[from.min(a.len())..to.min(a.len())]);
+        out.extend_from_slice(&b[from.saturating_sub(a.len())..to.saturating_sub(a.len())]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(found: Option<(Vec<u8>, u64)>) -> Option<(String, u64)> {
+        found.map(|(out, counted)| {
+            let out = out.strip_prefix(CONTINUE).unwrap().to_vec();
+            (String::from_utf8(out).unwrap(), counted)
+        })
+    }
+
+    #[test]
+    fn gives_what_follows_only_within_a_known_history() {
+        let mut log = Backlog::new(1, 1, 100, 1000);
+        log.append(b"abcdef", false);
+        assert_eq!(text(log.since(1, 104)), Some(("ef".into(), 2)));
+        assert_eq!(text(log.since(1, 106)), Some((String::new(), 0)));
+        // Ahead, before the start, or of another primary.
+        assert_eq!(log.since(1, 107), None);
+        assert_eq!(log.since(1, 99), None);
+        assert_eq!(log.since(2, 104), None);
+    }
+
+    #[test]
+    fn goes_on_into_the_next_history() {
+        let mut log = Backlog::new(1, 1, 100, 1000);
+        log.append(b"abc", false);
+        log.begin(2, 5, 900);
+        log.append(b"xyz", false);
+        let mut wanted = b"c".to_vec();
+        mark(&mut wanted, 2, 5, 900);
+        wanted.extend(b"xyz");
+        let wanted = String::from_utf8(wanted).unwrap();
+        assert_eq!(text(log.since(1, 102)), Some((wanted, 4)));
+        assert_eq!(text(log.since(2, 902)), Some(("z".into(), 1)));
+        // More than the next primary had of the first history.
+        assert_eq!(log.since(1, 104), None);
+    }
+
+    #[test]
+    fn forgets_the_oldest_beyond_the_limit() {
+        let mut log = Backlog::new(1, 1, 0, 4);
+        log.append(b"abcd", false);
+        log.begin(2, 2, 50);
+        log.append(b"wxyz", false);
+        assert_eq!(log.since(1, 3), None);
+        assert!(log.since(1, 4).is_some());
+        log.append(b"!", false);
+        assert_eq!(log.since(1, 4), None);
+        assert_eq!(text(log.since(2, 51)), Some(("xyz!".into(), 4)));
+    }
+
+    #[test]
+    fn takes_back_pings_but_no_data() {
+        let mut log = Backlog::new(1, 1, 0, 100);
+        log.append(b"data", false);
+        log.append(b"ping", true);
+        log.append(b"ping", true);
+        assert_eq!(log.rewind(), 4);
+        assert_eq!(log.rewind(), 4);
+        assert_eq!(text(log.since(1, 0)), Some(("data".into(), 4)));
+    }
+}

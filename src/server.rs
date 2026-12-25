@@ -5,8 +5,10 @@
 //! - `admin`, `pubsub`, `transaction`, `replica`: commands about the server
 
 mod admin;
+mod backlog;
 mod blocking;
 mod clock;
+mod copy;
 mod dispatch;
 mod election;
 mod event_loop;
@@ -33,7 +35,7 @@ pub use admin::config::parse_bytes;
 pub use event_loop::run;
 
 use crate::acl::Acl;
-use crate::aof::Aof;
+use crate::aof::{Aof, Position};
 use crate::backup::Backups;
 use crate::command::table::{self, Command, PubSubCmd};
 use crate::command::{Context, Log};
@@ -81,6 +83,8 @@ pub struct Config {
     /// Replicas that must have a write before anyone hears of it; 0 to not
     /// wait.
     pub sync_replicas: usize,
+    /// Bytes of the replication stream kept for replicas that were away.
+    pub backlog_size: usize,
     /// Servers in the replication group, this one included, or 0 for none.
     pub group_size: usize,
     /// Milliseconds a reply is held before its client is closed; 0 means for
@@ -117,6 +121,7 @@ impl Default for Config {
             min_replicas: 0,
             min_replicas_max_lag: 10,
             sync_replicas: 0,
+            backlog_size: 32 * 1024 * 1024,
             group_size: 0,
             sync_timeout: 5000,
             notify: 0,
@@ -126,9 +131,9 @@ impl Default for Config {
 
 struct Replica {
     stream: Vec<u8>,
-    /// Size of the initial copy, until it has been handed over.
-    copy: Option<usize>,
-    /// The offset at which its copy was taken.
+    /// The initial copy, until it is finished.
+    copying: Option<copy::Copying>,
+    /// The offset from which it counts what it has applied.
     start: u64,
     /// The offsets it has applied and fsynced, once it says.
     acked: Option<u64>,
@@ -166,8 +171,11 @@ pub struct Store {
     /// How far the data got in a primary's stream, before the current link.
     held: u64,
     terms: term::Terms,
-    /// The term and offset last written to disk.
-    saved: (u64, u64),
+    /// What was last written to disk.
+    saved: Position,
+    /// The end of the stream. There is one exactly when it is known how far the
+    /// data goes, and it goes as far.
+    backlog: Option<backlog::Backlog>,
     group: Option<election::Group>,
     pings: quorum::Pings,
     unsynced: sync::Unsynced,
@@ -218,7 +226,8 @@ impl Store {
             ask_acks: false,
             held: 0,
             terms: Default::default(),
-            saved: (0, 0),
+            saved: Position::default(),
+            backlog: None,
             group: None,
             pings: Default::default(),
             unsynced: Default::default(),
@@ -237,11 +246,22 @@ impl Store {
 
     /// Logs to `aof` from now on, taking up what an earlier run kept beside it.
     pub fn set_aof(&mut self, aof: Aof) {
-        if let Some((term, offset)) = aof.saved_position() {
-            self.saved = (term, offset);
-            self.held = offset;
-            self.terms.data = term;
-            self.terms.heard = term;
+        if let Some(position) = aof.saved_position() {
+            self.saved = position;
+            self.held = position.offset;
+            self.terms.data = position.term;
+            self.terms.heard = position.term;
+
+            // Otherwise it stopped between writing the one and the other.
+            if position.history != 0 && position.size == aof.size() {
+                self.offset = position.offset;
+                self.backlog = Some(backlog::Backlog::new(
+                    position.history,
+                    position.term,
+                    position.offset,
+                    self.config.backlog_size,
+                ));
+            }
         }
 
         if let Some((heard, voted)) = aof.saved_vote()
@@ -266,6 +286,7 @@ impl Store {
         let buffers = self.client_bytes
             + self.pubsub.pending_bytes()
             + self.aof.as_ref().map_or(0, Aof::buffered)
+            + self.backlog.as_ref().map_or(0, backlog::Backlog::size)
             + self
                 .replicas
                 .values()
@@ -302,6 +323,8 @@ impl Store {
     fn logging(&self) -> bool {
         self.aof.is_some()
             || !self.replicas.is_empty()
+            // What is not counted now would be missed by those that come back.
+            || self.backlog.is_some()
             || !self.watchers.is_empty()
             || !self.blocking.is_idle()
             || self.config.notify != 0
@@ -346,6 +369,10 @@ impl Store {
 
             self.propagate(command);
             self.note_unsynced(command);
+        }
+
+        if !replica {
+            self.follow_copies(&commands);
         }
 
         self.log.reuse(commands);

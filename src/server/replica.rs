@@ -1,16 +1,18 @@
 //! Replication as the event loop sees it, on both sides.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mio::Waker;
 
-use super::wait::first_offset;
+use super::backlog::{Backlog, is_quiet, new_id};
+use super::copy::Copying;
 use super::{ClientId, Close, Replica, Store};
 use crate::aof::snapshot;
 use crate::command::table::{self, Command, ConnectionCmd, PubSubCmd, TransactionCmd};
 use crate::command::{self, Context, Log};
-use crate::db::{Bytes, Db, now_ms};
-use crate::replication::{Ack, Event, Link, SNAPSHOT_END};
+use crate::db::{Bytes, Db};
+use crate::replication::{Ack, Event, Link, RETRY};
 use crate::resp::{self, Args, Reply};
 
 /// Batches applied before clients get another turn.
@@ -24,15 +26,18 @@ pub(super) struct Upstream {
     /// A transaction whose `EXEC` has not arrived.
     transaction: Option<Vec<Args>>,
     pub up: bool,
-    /// Bytes of the stream applied since the copy.
-    offset: u64,
-    /// The primary's offset when it took the copy.
-    base: u64,
-    /// The offset and term of the copy still arriving.
-    next: (u64, u64),
-    /// The offset known to be in the AOF on disk.
+    /// Commands of the stream not applied yet, encoded, and whether none of them
+    /// changes data. More than one only within a transaction.
+    unapplied: (Vec<u8>, bool),
+    /// Bytes of the stream applied over this connection, as reported.
+    count: u64,
+    /// The primary's offset that the data goes up to.
+    applied: u64,
+    /// The offset, history and term that the stream says come next.
+    next: (u64, u64, u64),
+    /// The count known to be in the AOF on disk.
     synced: u64,
-    /// An offset and the AOF position that must be on disk for it.
+    /// A count and the AOF position that must be on disk for it.
     syncing: Option<(u64, u64)>,
     /// A batch of commands has not been acknowledged.
     unacked: bool,
@@ -41,7 +46,7 @@ pub(super) struct Upstream {
 impl Upstream {
     /// The offset the data goes up to.
     pub fn applied(&self) -> u64 {
-        self.base + self.offset
+        self.applied
     }
 }
 
@@ -50,9 +55,11 @@ impl Store {
     pub fn follow(&mut self, host: String, port: u16) {
         self.primary = Some((host, port));
         // The data stays until the new copy, so how far it got does too.
-        if let Some(upstream) = self.upstream.take() {
-            self.held = upstream.applied();
+        if self.upstream.is_some() || self.backlog.is_some() {
+            self.held = self.data_position().1;
         }
+
+        self.upstream = None;
 
         // Replicas of a replica are not supported.
         for id in self.replicas.keys() {
@@ -64,18 +71,24 @@ impl Store {
         self.replicas.clear();
         self.abort_waits();
         self.abandon_unsynced();
-        self.connect_primary();
+        self.connect_primary(Duration::ZERO);
     }
 
-    /// Needs the event loop's waker, so waits for it.
-    pub(super) fn connect_primary(&mut self) {
+    /// Connects after `delay`. Needs the event loop's waker, so waits for it.
+    pub(super) fn connect_primary(&mut self, delay: Duration) {
         if let (Some((host, port)), Some(waker)) = (self.primary.clone(), &self.waker) {
             // The newest term this server knows of, not that of its data: an older
             // primary must learn that it was replaced.
             let mut hello = vec![b"SYNC".to_vec(), self.terms.heard.to_string().into_bytes()];
 
-            if let Some(group) = &self.group {
-                hello.push(group.me().as_bytes().to_vec());
+            let me = self.group.as_ref().map_or("", |g| g.me());
+            hello.push(me.as_bytes().to_vec());
+
+            // Where to go on from, if that is known.
+            if let Some(backlog) = &mut self.backlog {
+                self.held = backlog.rewind();
+                hello.push(backlog.id().to_string().into_bytes());
+                hello.push(self.held.to_string().into_bytes());
             }
 
             let link = Link::start(
@@ -84,15 +97,17 @@ impl Store {
                 self.config.primary.clone(),
                 hello,
                 Arc::clone(waker),
+                delay,
             );
             self.upstream = Some(Upstream {
                 link,
                 loading: None,
                 transaction: None,
                 up: false,
-                offset: 0,
-                base: self.held,
-                next: (0, 0),
+                unapplied: (Vec::new(), true),
+                count: 0,
+                applied: self.held,
+                next: (0, 0, 0),
                 synced: 0,
                 syncing: None,
                 unacked: false,
@@ -103,7 +118,14 @@ impl Store {
     /// Sets what wakes the event loop when replication data arrives.
     pub(super) fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(Arc::new(waker));
-        self.connect_primary();
+
+        // It may have been a replica until now, and a primary's stream must not go
+        // on under the id of another's.
+        if self.backlog.is_some() && self.primary.is_none() && self.group.is_none() {
+            self.begin_history();
+        }
+
+        self.connect_primary(Duration::ZERO);
     }
 
     /// `REPLICAOF`
@@ -117,15 +139,10 @@ impl Store {
         }
 
         if host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE") {
-            // Keeps the data and starts taking writes, numbered on from what it
-            // had, whatever the clocks say.
+            // Keeps the data and starts taking writes.
             if self.primary.is_some() || self.is_replaced() {
                 self.start_term();
-            }
-
-            if let Some(upstream) = &self.upstream {
-                let had = upstream.applied();
-                self.offset = had.max(first_offset());
+                self.begin_history();
             }
 
             self.held = 0;
@@ -151,16 +168,13 @@ impl Store {
             return Some(Reply::Error("ERR a replica cannot have replicas".into()));
         }
 
-        // `SYNC [term [member]]`: the newest term the replica knows of.
-        let (theirs, member) = match args {
-            [_] => (Some(0), None),
-            [_, term] => (parse(term), None),
-            [_, term, member] => (
-                parse(term),
-                Some(String::from_utf8_lossy(member).into_owned()),
-            ),
-            _ => return Some(Reply::Error("ERR syntax error".into())),
-        };
+        // `SYNC [term [member [history offset]]]`: the newest term the replica knows
+        // of, and where its data ends.
+        let number = |at: usize| args.get(at).map(|arg| parse(arg));
+        let theirs = number(1).unwrap_or(Some(0));
+        let member = args.get(2).filter(|m| !m.is_empty());
+        let member = member.map(|m| String::from_utf8_lossy(m).into_owned());
+        let place = number(3).flatten().zip(number(4).flatten());
         let Some(theirs) = theirs else {
             return Some(Reply::Error("ERR invalid term".into()));
         };
@@ -197,23 +211,33 @@ impl Store {
             }
         }
 
-        let mut stream = Vec::new();
-        resp::encode_command(&[b"FLUSHALL".to_vec()], &mut stream);
-        stream.extend(snapshot(&self.db, now_ms()));
-        // So that replicas can tell which of them has more. Before the end, so that
-        // the copy and what it is called are taken on together.
-        for (what, value) in [("OFFSET", self.offset()), ("TERM", self.terms.data)] {
-            let value = value.to_string().into_bytes();
-            let command = [b"REPLCONF".to_vec(), what.into(), value];
-            resp::encode_command(&command, &mut stream);
+        if self.backlog.is_none() {
+            let limit = self.config.backlog_size;
+            let (term, offset) = (self.terms.data, self.offset);
+            self.backlog = Some(Backlog::new(new_id(), term, offset, limit));
         }
 
-        stream.extend_from_slice(SNAPSHOT_END);
-        let copy = Some(stream.len());
+        let missed = place
+            .zip(self.backlog.as_ref())
+            .and_then(|((history, offset), backlog)| backlog.since(history, offset));
+        let (stream, counted, copying) = match missed {
+            Some((stream, counted)) => {
+                self.stats.sync_partial += 1;
+                (stream, counted, None)
+            }
+            None => {
+                self.stats.sync_full += 1;
+                let mut stream = Vec::new();
+                resp::encode_command(&args_of(b"FLUSHALL"), &mut stream);
+                (stream, 0, Some(Copying::default()))
+            }
+        };
         let replica = Replica {
             stream,
-            copy,
-            start: self.offset(),
+            copying,
+            // As the offset only jumps ahead, what it counts of older histories stays
+            // below where the present one begins.
+            start: self.offset.saturating_sub(counted),
             acked: None,
             synced: None,
             heard: None,
@@ -243,9 +267,10 @@ impl Store {
                 )
             }
             _ => format!(
-                "role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n\
+                "role:master\r\nconnected_slaves:{}\r\nslaves_being_copied_to:{}\r\nmaster_repl_offset:{}\r\n\
                  master_repl_term:{}\r\nmaster_replaced:{}\r\nmaster_quorum:{}\r\n",
                 self.replicas.len(),
+                self.copying().len(),
                 self.offset(),
                 self.terms.data,
                 u8::from(self.is_replaced()),
@@ -284,31 +309,32 @@ impl Store {
                         group.heard_primary();
                     }
 
-                    for (args, length) in commands {
-                        // About the copy, not part of it.
+                    for args in commands {
+                        // About the stream, not part of it.
                         if let [name, what, value] = args.as_slice()
                             && name == b"REPLCONF"
-                            && (what == b"OFFSET" || what == b"TERM")
+                            && let Some(value) = parse(value)
                         {
-                            if let Some(upstream) = &mut self.upstream
-                                && let Some(value) = parse(value)
-                            {
-                                match what.as_slice() {
-                                    b"OFFSET" => upstream.next.0 = value,
-                                    _ => upstream.next.1 = value,
-                                }
-                            }
-
+                            self.apply_mark(what, value);
                             continue;
                         }
 
-                        if let Some(upstream) = &mut self.upstream
-                            && upstream.up
-                        {
-                            upstream.offset += length as u64;
+                        let Some(upstream) = &mut self.upstream else {
+                            return;
+                        };
+                        let counts = upstream.up;
+
+                        if counts {
+                            let (bytes, quiet) = &mut upstream.unapplied;
+                            *quiet &= is_quiet(&args);
+                            resp::encode_command(&args, bytes);
                         }
 
                         self.apply(args);
+
+                        if counts {
+                            self.count_applied();
+                        }
                     }
                 }
                 Ok(Event::Disconnected(why)) => {
@@ -316,9 +342,11 @@ impl Store {
                         eprintln!("mq-kv: lost the primary: {why}");
                     }
 
-                    upstream.loading = None;
-                    upstream.transaction = None;
-                    upstream.up = false;
+                    // A new link, which says where the data ends now.
+                    self.held = upstream.applied();
+                    self.upstream = None;
+                    self.connect_primary(RETRY);
+                    return;
                 }
                 Err(_) => return,
             }
@@ -342,7 +370,7 @@ impl Store {
         }
 
         if let Some((position, synced)) = aof {
-            let offset = upstream.offset;
+            let offset = upstream.count;
 
             if synced >= position {
                 upstream.synced = offset;
@@ -362,11 +390,61 @@ impl Store {
         }
 
         let ack = upstream.up.then(|| Ack {
-            offset: upstream.offset,
+            offset: upstream.count,
             synced: aof.map(|_| upstream.synced),
         });
         // Fails only if the link is gone, and then there is nobody to tell.
         let _ = upstream.link.acks.send(ack);
+    }
+
+    /// Takes note of a command applied, or of a transaction once it is whole.
+    fn count_applied(&mut self) {
+        let Some(upstream) = &mut self.upstream else {
+            return;
+        };
+
+        if upstream.transaction.is_some() {
+            return;
+        }
+
+        let (bytes, quiet) = &mut upstream.unapplied;
+        upstream.count += bytes.len() as u64;
+        upstream.applied += bytes.len() as u64;
+
+        if let Some(backlog) = &mut self.backlog {
+            backlog.append(bytes, *quiet);
+        }
+
+        bytes.clear();
+        *quiet = true;
+    }
+
+    /// `REPLCONF OFFSET|HISTORY|TERM`: what the stream is from here on.
+    fn apply_mark(&mut self, what: &[u8], value: u64) {
+        let Some(upstream) = &mut self.upstream else {
+            return;
+        };
+
+        match what {
+            b"OFFSET" => upstream.next.0 = value,
+            b"HISTORY" => upstream.next.1 = value,
+            b"TERM" => {
+                upstream.next.2 = value;
+
+                // During a copy it is taken on at the end.
+                if upstream.up {
+                    let (offset, history, term) = upstream.next;
+                    upstream.applied = offset;
+
+                    if let Some(backlog) = &mut self.backlog {
+                        backlog.begin(history, term, offset);
+                    }
+
+                    self.adopt_term(term);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn apply(&mut self, args: Args) {
@@ -381,6 +459,11 @@ impl Store {
             // `REPLCONF GETACK`: every batch is acknowledged anyway.
             None if args.first().is_some_and(|a| a == b"REPLCONF") => {}
             None if args.first().is_some_and(|a| a == b"SNAPSHOT-END") => self.finish_copy(),
+            // Not a copy after all, but what was missed.
+            None if args.first().is_some_and(|a| a == b"CONTINUE") => {
+                upstream.loading = None;
+                upstream.up = true;
+            }
             Some(Command::Transaction(TransactionCmd::Multi)) => {
                 upstream.transaction = Some(Vec::new());
             }
@@ -418,9 +501,9 @@ impl Store {
         };
 
         upstream.up = true;
-        let (base, term) = upstream.next;
-        upstream.base = base;
-        upstream.offset = 0;
+        let (offset, history, term) = upstream.next;
+        upstream.applied = offset;
+        upstream.count = 0;
         upstream.synced = 0;
         upstream.syncing = None;
         let expired = self.db.expired;
@@ -437,7 +520,14 @@ impl Store {
             aof.append(&args_of(b"EXEC"));
         }
 
+        let limit = self.config.backlog_size;
+        self.backlog = Some(Backlog::new(history, term, offset, limit));
         self.adopt_term(term);
+
+        // Taking all this in may have been long.
+        if let Some(group) = &mut self.group {
+            group.heard_primary();
+        }
     }
 
     fn apply_one(&mut self, args: Args) {

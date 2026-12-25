@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token, Waker};
 
+use super::copy::COPY_AHEAD;
 use super::{ClientId, Close, Session, Store};
 use crate::db::now_ms;
-use crate::replication::SNAPSHOT_END;
 use crate::resp::{self, Reply};
 use crate::transport::Transport;
 
@@ -400,24 +400,28 @@ impl Server {
         }
     }
 
+    /// Replicas ready for more of their copy. The others are heard from once their
+    /// connection has taken what it has.
+    fn copies_due(&self) -> Vec<ClientId> {
+        let mut copying = self.store.copying();
+        copying.retain(|id| {
+            let connection = self.connections.get(&id.token());
+            connection.is_some_and(|c| c.unsent() < COPY_AHEAD)
+        });
+        copying
+    }
+
     /// Hands out what accumulated for replicas and subscribers.
     fn deliver(&mut self) {
-        let streams: Vec<(ClientId, Vec<u8>, Option<usize>)> = self
+        let streams: Vec<(ClientId, Vec<u8>)> = self
             .store
             .replicas
             .iter_mut()
             .filter(|(_, r)| !r.stream.is_empty())
-            .map(|(&id, r)| {
-                // The initial copy may be larger than the usual limit.
-                let limit = r.copy.take().map(|copy| {
-                    debug_assert!(r.stream.len() >= SNAPSHOT_END.len());
-                    copy + MAX_PENDING_OUTPUT
-                });
-                (id, std::mem::take(&mut r.stream), limit)
-            })
+            .map(|(&id, r)| (id, std::mem::take(&mut r.stream)))
             .collect();
-        for (id, mut stream, limit) in streams {
-            self.push(id, &mut stream, limit);
+        for (id, mut stream) in streams {
+            self.push(id, &mut stream, None);
         }
 
         for (id, mut messages) in self.store.pubsub.take_all() {
@@ -461,10 +465,12 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
     let mut last_cron = Instant::now();
 
     loop {
+        let copying = !server.copies_due().is_empty();
         let wait = server.store.next_deadline().map_or(CRON_PERIOD, |at| {
             at.saturating_duration_since(Instant::now())
                 .min(CRON_PERIOD)
         });
+        let wait = if copying { Duration::ZERO } else { wait };
 
         if let Err(e) = server.poll.poll(&mut events, Some(wait)) {
             if e.kind() == ErrorKind::Interrupted {
@@ -499,6 +505,11 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         server.resume()?;
         server.release();
         server.store.request_acks();
+
+        for id in server.copies_due() {
+            server.store.copy_more(id);
+        }
+
         server.deliver();
         server.close_requested();
     }

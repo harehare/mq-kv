@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::backlog::is_quiet;
 use super::session::Blocked;
 use super::{ClientId, Store};
 use crate::command::parse_int;
@@ -64,7 +65,9 @@ fn timeout(arg: &[u8]) -> Result<Option<Duration>, Reply> {
 impl Store {
     /// Sends a command to every replica, moving the offset on.
     pub(super) fn propagate(&mut self, command: &Args) {
-        if self.replicas.is_empty() {
+        // Counted while there are no replicas too, or one that comes back would not
+        // know that it missed something.
+        if self.is_replica() || (self.replicas.is_empty() && self.backlog.is_none()) {
             return;
         }
 
@@ -72,8 +75,14 @@ impl Store {
         resp::encode_command(command, &mut encoded);
         self.offset += encoded.len() as u64;
 
+        if let Some(backlog) = &mut self.backlog {
+            backlog.append(&encoded, is_quiet(command));
+        }
+
         for replica in self.replicas.values_mut() {
-            replica.stream.extend_from_slice(&encoded);
+            if replica.copying.is_none() || Self::is_for_copies(command) {
+                replica.stream.extend_from_slice(&encoded);
+            }
         }
     }
 
@@ -106,6 +115,11 @@ impl Store {
         let Some(replica) = self.replicas.get_mut(&id) else {
             return;
         };
+
+        if replica.copying.is_some() {
+            return;
+        }
+
         // Counted by the replica from the end of its initial copy.
         let absolute = |n: &Bytes| Some(replica.start + u64::try_from(parse_int(n).ok()?).ok()?);
 

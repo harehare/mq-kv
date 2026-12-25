@@ -63,12 +63,15 @@ impl Store {
     fn stats_info(&self) -> String {
         format!(
             "total_connections_received:{}\r\nrejected_connections:{}\r\n\
-             total_commands_processed:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n",
+             total_commands_processed:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
+             sync_full:{}\r\nsync_partial_ok:{}\r\n",
             self.stats.connections,
             self.stats.rejected,
             self.stats.commands,
             self.db.expired,
-            self.stats.evicted
+            self.stats.evicted,
+            self.stats.sync_full,
+            self.stats.sync_partial
         )
     }
 

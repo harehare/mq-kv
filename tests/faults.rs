@@ -73,6 +73,13 @@ impl Node {
         value.map(String::from)
     }
 
+    /// A number from `INFO stats`.
+    fn stat(&self, field: &str) -> u64 {
+        let info = self.client().run("INFO stats");
+        let value = info.lines().find_map(|l| l.strip_prefix(field));
+        value.unwrap().parse().unwrap()
+    }
+
     fn offset(&self) -> u64 {
         self.info("slave_repl_offset:").unwrap().parse().unwrap()
     }
@@ -446,5 +453,187 @@ fn a_server_that_connects_again_is_not_counted_twice() {
     // Someone from outside does not count at all.
     let stranger = nodes[leader].client().run("SYNC 1 127.0.0.1:1");
     assert!(stranger.starts_with("-ERR not in the same group"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A primary and a replica that answer without waiting for each other.
+fn pair(dir: &std::path::Path) -> [Node; 2] {
+    ["a", "b"].map(|name| {
+        let mut node = Node::new(dir, name);
+        node.options = Vec::new();
+        node
+    })
+}
+
+/// Waits until both hold the same under `keys`.
+fn assert_same(a: &Node, b: &Node, reads: &[String]) {
+    let all = |n: &Node| {
+        let mut client = n.client();
+        reads.iter().map(|r| client.run(r)).collect::<Vec<_>>()
+    };
+    let wanted = all(a);
+    let started = Instant::now();
+
+    while all(b) != wanted && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for ((read, got), wanted) in reads.iter().zip(all(b)).zip(wanted) {
+        assert!(got == wanted, "{read}: {got:.60} for {wanted:.60}");
+    }
+}
+
+#[test]
+fn a_copy_takes_in_what_changes_meanwhile() {
+    let dir = temp("copying");
+    let [mut a, mut b] = pair(&dir);
+    a.start(None);
+    b.start(None);
+    let mut client = a.client();
+    let large = "x".repeat(20_000);
+
+    // Far more than is sent ahead and than sockets hold.
+    for i in 0..2000 {
+        client.run(&format!("SET large:{i} {large}"));
+    }
+
+    // Spread over the slots, so that some are sent early and some late.
+    for i in 0..200 {
+        client.run(&format!("SET n:{i} {i}"));
+        client.run(&format!("RPUSH l:{i} a b c d e f"));
+    }
+
+    b.follow(&a);
+    wait_until(|| a.info("slaves_being_copied_to:").unwrap() == "1");
+    b.signal("-STOP");
+
+    for i in 0..200 {
+        let next = (i + 1) % 200;
+        client.run(&format!("INCR n:{i}"));
+        client.run(&format!("LMOVE l:{i} l:{next} LEFT RIGHT"));
+        // Needs both keys; one may have been sent and the other not.
+        client.run(&format!("RENAME n:{i} m:{i}"));
+        client.run(&format!("INCR m:{i}"));
+        client.run("MULTI");
+        client.run(&format!("RPUSH l:{i} in-transaction"));
+        client.run(&format!("COPY l:{i} c:{i}"));
+        client.run(&format!("RPUSH l:{i} after"));
+        client.run("EXEC");
+    }
+
+    assert_eq!(a.info("slaves_being_copied_to:").unwrap(), "1");
+    b.signal("-CONT");
+    b.up();
+
+    let reads: Vec<String> = (0..200)
+        .flat_map(|i| {
+            let get = ["n", "m"].map(|k| format!("GET {k}:{i}"));
+            let range = ["l", "c"].map(|k| format!("LRANGE {k}:{i} 0 -1"));
+            get.into_iter().chain(range)
+        })
+        .chain(["DBSIZE".into()])
+        .collect();
+    assert_same(&a, &b, &reads);
+
+    // And what the replica logged of it is the same again.
+    b.kill();
+    b.start(None);
+    assert_same(&a, &b, &reads);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_flush_during_a_copy_leaves_nothing_behind() {
+    let dir = temp("flushing");
+    let [mut a, mut b] = pair(&dir);
+    a.start(None);
+    b.start(None);
+    let mut client = a.client();
+    let large = "x".repeat(20_000);
+
+    for i in 0..2000 {
+        client.run(&format!("SET large:{i} {large}"));
+    }
+
+    b.follow(&a);
+    wait_until(|| a.info("slaves_being_copied_to:").unwrap() == "1");
+    b.signal("-STOP");
+    client.run("FLUSHALL");
+    client.run("SET after 1");
+    b.signal("-CONT");
+    b.up();
+    assert_same(&a, &b, &["DBSIZE".into(), "GET after".into()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_replica_away_for_a_moment_gets_only_what_it_missed() {
+    let dir = temp("missed");
+    let [mut a, mut b] = pair(&dir);
+    a.start(None);
+    b.start(Some(a.addr));
+    b.up();
+    let mut client = a.client();
+    client.run("RPUSH l 1 2 3");
+    wait_until(|| b.client().run("LLEN l") == ":3");
+
+    for restart in [true, false] {
+        if restart {
+            b.kill();
+        } else {
+            // The same process, over a new connection.
+            b.follow(&a);
+        }
+
+        client.run("RPUSH l more");
+
+        if restart {
+            b.start(Some(a.addr));
+        }
+
+        b.up();
+        assert_same(&a, &b, &["LRANGE l 0 -1".into()]);
+    }
+
+    assert_eq!(a.stat("sync_full:"), 1);
+    assert_eq!(a.stat("sync_partial_ok:"), 2);
+
+    // More than is kept.
+    client.run("CONFIG SET repl-backlog-size 1000");
+    b.kill();
+    client.run(&format!("RPUSH l {}", "x".repeat(2000)));
+    b.start(Some(a.addr));
+    b.up();
+    assert_same(&a, &b, &["LRANGE l 0 -1".into()]);
+    assert_eq!(a.stat("sync_full:"), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_replica_of_another_primary_is_not_taken_for_ones_own() {
+    let dir = temp("strangers");
+    let [mut a, mut b] = pair(&dir);
+    let mut c = Node::new(&dir, "c");
+    c.options = Vec::new();
+    a.start(None);
+    b.start(None);
+    c.start(Some(a.addr));
+    c.up();
+    a.client().run("SET of a");
+    wait_until(|| c.client().run("GET of") == "a");
+    b.client().run("SET of b");
+
+    // Both of term 0, and their offsets are close.
+    c.follow(&b);
+    c.up();
+    assert_same(&b, &c, &["GET of".into()]);
+
+    // A replica that became a primary does not write on in the old one's name.
+    c.kill();
+    c.start(None);
+    c.client().run("SET of c");
+    c.follow(&b);
+    c.up();
+    assert_same(&b, &c, &["GET of".into()]);
     std::fs::remove_dir_all(dir).unwrap();
 }

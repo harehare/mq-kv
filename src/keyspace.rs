@@ -63,6 +63,17 @@ impl<V> Keyspace<V> {
             .flat_map(|dict| dict.iter())
     }
 
+    /// The first slot from `slot` on that holds keys.
+    pub fn next_used(&self, slot: u16) -> Option<u16> {
+        self.used.range(slot..).next().copied()
+    }
+
+    /// The entries of one slot.
+    pub fn slot(&self, slot: u16) -> impl Iterator<Item = (&Bytes, &V)> {
+        let dict = self.slots[usize::from(slot)].as_ref();
+        dict.into_iter().flat_map(|dict| dict.iter())
+    }
+
     /// The value of `key`, without advancing a rehash.
     pub fn peek(&self, key: &[u8]) -> Option<&V> {
         // Skips hashing; the expiry table is often empty.

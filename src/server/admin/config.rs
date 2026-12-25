@@ -35,6 +35,7 @@ impl Store {
             ("min-replicas-to-write", c.min_replicas.to_string()),
             ("min-replicas-max-lag", c.min_replicas_max_lag.to_string()),
             ("sync-replicas", c.sync_replicas.to_string()),
+            ("repl-backlog-size", c.backlog_size.to_string()),
             ("sync-timeout", c.sync_timeout.to_string()),
             ("group-size", c.group_size.to_string()),
             (
@@ -104,6 +105,16 @@ impl Store {
             "sync-timeout" => {
                 let n = number()?;
                 Box::new(move |s| s.config.sync_timeout = n)
+            }
+            "repl-backlog-size" => {
+                let bytes = parse_bytes(value)?;
+                Box::new(move |s| {
+                    s.config.backlog_size = bytes;
+
+                    if let Some(backlog) = &mut s.backlog {
+                        backlog.limit = bytes;
+                    }
+                })
             }
             "maxmemory" => {
                 let bytes = parse_bytes(value)?;

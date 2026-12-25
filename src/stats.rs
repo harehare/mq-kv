@@ -34,6 +34,10 @@ pub struct Stats {
     pub connections: u64,
     /// Connections refused at `maxclients`.
     pub rejected: u64,
+    /// Replicas given all the data.
+    pub sync_full: u64,
+    /// Replicas given only what they had missed.
+    pub sync_partial: u64,
     /// Commands processed.
     pub commands: u64,
     /// Keys evicted.

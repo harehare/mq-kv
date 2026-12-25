@@ -104,8 +104,25 @@ All that is said of `--group-size` above holds too; the size is that of the list
 - Clients must find the primary: `role:master` with `master_quorum:1` in
   `INFO replication`. Others answer writes with `READONLY`.
 - The list cannot change while servers run, and `REPLICAOF` is refused.
-- A copy that takes the primary longer than a second to make stalls it long enough for
-  the others to replace it. Keep the data small enough for that.
+- Rewriting the AOF and making a backup still stall the primary for as long as it takes to
+  write out all data in memory. Beyond a second, the others may replace it.
+
+## Catching up
+
+A replica that was away for a moment is sent only what it missed. Every server keeps the
+last 32 MB of the stream for this (`--repl-backlog-size`), so it also works with a newly
+promoted primary, and after a restart of the replica if it has an AOF.
+
+All data is copied instead when
+
+- the replica missed more than is kept, or has no data yet;
+- it was a primary, and wrote something that its successor never got;
+- it stopped between writing its AOF and noting how far that goes (`<aof>.position`).
+
+The copy is made a little at a time, while the primary goes on serving clients. Keys that
+share a hash slot, as with `{tag}`, are sent in one go. The replica itself stalls for a
+moment at the end, when it takes on the copy. `sync_full` and `sync_partial_ok` in
+`INFO stats` count both kinds.
 
 ## Terms
 

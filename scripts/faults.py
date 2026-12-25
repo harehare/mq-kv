@@ -104,6 +104,10 @@ class Traffic:
                 node, run = self.client()
                 continue
             n += 1
+            if n % 8 == 0:
+                # Shows if a replica goes on from a wrong place.
+                run = self.change(run, writer, n)
+                continue
             key = f"k:{writer}:{n}"
             self.tried.append(key)
             try:
@@ -111,6 +115,27 @@ class Traffic:
                     self.answered[key] = str(n).encode()
             except (OSError, IndexError):
                 run = None
+
+    def change(self, run, writer, n):
+        """A write that must be applied exactly once and in order."""
+        a, b = random.randrange(50), random.randrange(50)
+        commands = random.choice(
+            [
+                [f"INCR n:{a}"],
+                [f"RPUSH l:{a} {writer}:{n}"],
+                [f"LMOVE l:{a} l:{b} LEFT RIGHT"],
+                [f"RENAME n:{a} n:{b}"],
+                [f"DEL l:{a}"],
+                [f"SET t:{a} {n} PX 300"],
+                ["MULTI", f"INCR n:{a}", f"RPUSH l:{b} {writer}:{n}", "EXEC"],
+            ]
+        )
+        try:
+            for command in commands:
+                run(command.encode().split())
+        except (OSError, IndexError):
+            return None
+        return run
 
     def read(self):
         node, run = None, None
@@ -134,6 +159,19 @@ class Traffic:
         self.stopping = True
         for thread in self.threads:
             thread.join()
+
+
+def contents(node):
+    """Everything a node holds, but for what expires."""
+    run, data = connect(node.port), {}
+    for key in run([b"KEYS", b"n:*"]):
+        data[key] = run([b"GET", key])
+    for key in run([b"KEYS", b"l:*"]):
+        data[key] = run([b"LRANGE", key, b"0", b"-1"])
+    keys = sorted(run([b"KEYS", b"k:*"]))
+    for i in range(0, len(keys), 1000):
+        data.update(zip(keys[i : i + 1000], run([b"MGET", *keys[i : i + 1000]])))
+    return data
 
 
 def missing(node, expected):
@@ -166,6 +204,7 @@ def promote(candidates):
 
 class Cluster:
     def __init__(self, directory, ports):
+        self.syncs = {}
         self.nodes = [Node(port, ports, directory) for port in ports]
         self.primary = self.nodes[0]
         for node in self.nodes:
@@ -188,6 +227,23 @@ class Cluster:
         expected = {**self.traffic.seen, **self.traffic.answered}
         lost = missing(self.primary, expected)
         assert not lost, f"{what}: {len(lost)} of {len(expected)} lost, such as {lost[:3]}"
+        if self.traffic.primary is None:
+            wanted = contents(self.primary)
+            for node in self.replicas():
+                got = contents(node)
+                differ = [k for k in wanted.keys() | got.keys() if wanted.get(k) != got.get(k)]
+                assert not differ, f"{what}: {node.port} differs in {len(differ)}: {differ[:3]}"
+        self.count_syncs()
+
+    def count_syncs(self):
+        for node in self.nodes:
+            text = (node.run("INFO stats") or b"").decode()
+            for kind in ("sync_full", "sync_partial_ok"):
+                count = int(text.split(kind + ":")[1].split()[0])
+                self.syncs[node.process.pid, kind] = count
+
+    def syncs_of(self, wanted):
+        return sum(n for (_, kind), n in self.syncs.items() if kind == wanted)
 
     def restart_replica(self):
         node = random.choice(self.replicas())
@@ -345,7 +401,10 @@ def main():
             fault = faults[n % len(faults)] if n < len(faults) else random.choice(faults)
             print(f"round {n + 1}: {fault.__name__}, {len(cluster.traffic.answered)} answered", flush=True)
             fault()
+        cluster.traffic.pause()
         cluster.check("at the end")
+        full, partial = map(cluster.syncs_of, ("sync_full", "sync_partial_ok"))
+        print(f"replicas took {full} whole copies and {partial} times only what they had missed")
         print(f"ok: {len(cluster.traffic.answered)} answered, {len(cluster.traffic.seen)} read, none lost")
     finally:
         cluster.stop()

@@ -6,7 +6,10 @@
 
 use std::io;
 
+use super::backlog::{Backlog, new_id};
+use super::wait::first_offset;
 use super::{Close, Store};
+use crate::aof::Position;
 use crate::resp::Reply;
 
 #[derive(Debug, Clone, Default)]
@@ -58,16 +61,29 @@ impl Store {
     /// Writes down how far the data goes, once the AOF holds that much. Until
     /// then a restart claims less than there is, never more.
     pub(super) fn save_position(&mut self) -> io::Result<()> {
-        let position = match self.data_position() {
+        let position = match (self.data_position(), &self.backlog, &self.aof) {
+            ((term, offset), Some(backlog), Some(aof)) => Position {
+                term,
+                offset,
+                history: backlog.id(),
+                size: aof.size(),
+            },
             // Counts nothing without replicas, so it could mislead later.
-            (term, _) if self.group.is_none() && !self.is_replica() => (term, 0),
-            position => position,
+            ((term, offset), ..) => Position {
+                term,
+                offset: if self.group.is_none() && !self.is_replica() {
+                    0
+                } else {
+                    offset
+                },
+                ..Position::default()
+            },
         };
 
         if position != self.saved
             && let Some(aof) = &mut self.aof
         {
-            aof.save_position(position.0, position.1)?;
+            aof.save_position(position)?;
             self.saved = position;
         }
 
@@ -80,6 +96,22 @@ impl Store {
         self.terms.data = self.terms.heard;
         self.terms.voted = None;
         self.save_vote_or_warn();
+    }
+
+    /// Starts a history of this server's own, on top of the data it has, numbered on
+    /// from what it had, whatever the clocks say.
+    pub(super) fn begin_history(&mut self) {
+        let had = self.data_position().1;
+        self.offset = had.max(first_offset());
+        let (id, term, offset) = (new_id(), self.terms.data, self.offset);
+
+        match &mut self.backlog {
+            Some(backlog) => backlog.begin(id, term, offset),
+            None => {
+                let limit = self.config.backlog_size;
+                self.backlog = Some(Backlog::new(id, term, offset, limit));
+            }
+        }
     }
 
     /// Takes on the term of the primary just copied.

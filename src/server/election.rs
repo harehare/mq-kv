@@ -15,7 +15,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use super::Store;
-use super::wait::first_offset;
 use crate::db::Bytes;
 use crate::eviction::Rng;
 use crate::replication;
@@ -285,6 +284,8 @@ impl Store {
 
     /// Becomes the primary of the term just won.
     fn lead(&mut self) {
+        self.terms.data = self.terms.heard;
+        self.begin_history();
         let Some(group) = &mut self.group else {
             return;
         };
@@ -292,9 +293,10 @@ impl Store {
         group.leading = true;
         group.asking = None;
         group.announced = None;
-        self.terms.data = self.terms.heard;
-        self.offset = self.held.max(first_offset());
-        // Until a majority has copied it, some of this data may be only here.
+        // Something of this term, so that a replica that has the older data but does
+        // not know yet that it is of this term does not count as having it.
+        self.propagate(&vec![b"PING".to_vec()]);
+        // Until a majority has all of it, some of this data may be only here.
         self.confirm_loaded_data();
         eprintln!("mq-kv: primary of term {}", self.terms.data);
         self.tend_group();

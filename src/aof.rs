@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub use rewrite::snapshot;
+pub use rewrite::{snapshot, write_entry};
 
 use crate::command::table::{self, Command, TransactionCmd};
 use crate::command::{self, Context, Log};
@@ -73,6 +73,19 @@ impl Default for AutoRewrite {
 
 /// Wait after a failed rewrite before trying again unasked.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How far the data goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Position {
+    /// The term it was written in.
+    pub term: u64,
+    /// The offset within the primary's stream.
+    pub offset: u64,
+    /// Which stream that is. 0 if this is not exact: the data may have more.
+    pub history: u64,
+    /// The size of the file that holds just this much.
+    pub size: u64,
+}
 
 struct Rewriting {
     done: Receiver<io::Result<File>>,
@@ -264,24 +277,38 @@ impl Aof {
     }
 
     /// What `save_position` last wrote.
-    pub fn saved_position(&self) -> Option<(u64, u64)> {
+    pub fn saved_position(&self) -> Option<Position> {
         let text = std::fs::read_to_string(sibling(&self.path, ".position")).ok()?;
-        let (term, offset) = text.trim().split_once(' ')?;
-        Some((term.parse().ok()?, offset.parse().ok()?))
+        let mut numbers = text.split_whitespace().map(|n| n.parse().ok());
+        let (term, offset) = (numbers.next()??, numbers.next()??);
+        let mut more = || numbers.next().flatten().unwrap_or(0);
+        Some(Position {
+            term,
+            offset,
+            history: more(),
+            size: more(),
+        })
     }
 
-    /// Keeps how far the data goes, as a term and an offset in it. To be called
+    /// Keeps how far the data goes. To be called
     /// once the commands up to it are written, so that it never says more than
     /// the file holds. Synced only under `always`: otherwise a power cut may
     /// leave it ahead of the file.
-    pub fn save_position(&mut self, term: u64, offset: u64) -> io::Result<()> {
+    pub fn save_position(&mut self, position: Position) -> io::Result<()> {
         let file = match &mut self.position_file {
             Some(file) => file,
             none => none.insert(options().open(sibling(&self.path, ".position"))?),
         };
         file.seek(io::SeekFrom::Start(0))?;
         // Of one length, so that it is written over whole.
-        file.write_all(format!("{term:020} {offset:020}\n").as_bytes())?;
+        let Position {
+            term,
+            offset,
+            history,
+            size,
+        } = position;
+        let line = format!("{term:020} {offset:020} {history:020} {size:020}\n");
+        file.write_all(line.as_bytes())?;
 
         if self.policy == Fsync::Always {
             file.sync_data()?;
