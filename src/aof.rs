@@ -329,7 +329,7 @@ impl Aof {
     /// policy, as they are rarely written.
     pub fn save_vote(&mut self, term: u64, voted: Option<&str>) -> io::Result<()> {
         let temp = sibling(&self.path, ".vote.new");
-        let mut file = File::create(&temp)?;
+        let mut file = options().truncate(true).open(&temp)?;
         file.write_all(format!("{term} {}\n", voted.unwrap_or_default()).as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temp, sibling(&self.path, ".vote"))?;

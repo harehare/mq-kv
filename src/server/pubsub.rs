@@ -118,6 +118,10 @@ impl PubSub {
         self.monitors.insert(id);
     }
 
+    pub fn is_monitor(&self, id: ClientId) -> bool {
+        self.monitors.contains(&id)
+    }
+
     pub fn is_monitored(&self) -> bool {
         !self.monitors.is_empty()
     }

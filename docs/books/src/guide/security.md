@@ -13,7 +13,12 @@ Categories are `@read`, `@write`, `@admin`, `@pubsub`, `@connection`, `@dangerou
 `@all`. `~pattern` grants keys and `&pattern` grants channels; new users have neither.
 There are no `%R~` key patterns.
 
-Use `--aclfile PATH` with `ACL SAVE` and `ACL LOAD` to keep users across restarts.
+Use `--aclfile PATH` with `ACL SAVE` and `ACL LOAD` to keep users across restarts. A
+password set with `--requirepass` or `CONFIG SET requirepass` wins over what the file says
+for `default`.
+
+`ACL SETUSER` and `ACL LOAD` close connections that are subscribed, monitoring or
+replicating and whose user may no longer do so.
 
 ## TLS
 

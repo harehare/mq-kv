@@ -197,7 +197,11 @@ impl Store {
             }
             "requirepass" => {
                 let password = value.to_string();
-                Box::new(move |s| s.acl.set_default_password(&password))
+                Box::new(move |s| {
+                    s.acl.set_default_password(&password);
+                    // `ACL LOAD` applies it again.
+                    s.config.password = Some(password).filter(|p| !p.is_empty());
+                })
             }
             "appendfsync" if has_aof => {
                 let fsync = value.parse().ok()?;

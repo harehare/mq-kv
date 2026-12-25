@@ -2,6 +2,7 @@
 
 use super::{ClientId, Store, bulk, error, subcommand, text};
 use crate::acl::Acl;
+use crate::command::table;
 use crate::db::Bytes;
 use crate::resp::Reply;
 
@@ -37,7 +38,10 @@ impl Store {
                 None => Reply::NullArray,
             },
             (b"SETUSER", [name, rules @ ..]) => match self.acl.set_user(name, rules) {
-                Ok(()) => Reply::ok(),
+                Ok(()) => {
+                    self.drop_revoked();
+                    Reply::ok()
+                }
                 Err(e) => error(e),
             },
             (b"DELUSER", names) if !names.is_empty() => self.delete_users(names),
@@ -86,9 +90,51 @@ impl Store {
         match loaded {
             Ok(acl) => {
                 self.acl = acl;
+
+                // As at startup, so that a file without `default` does not
+                // leave the server open.
+                if let Some(password) = &self.config.password {
+                    self.acl.set_default_password(password);
+                }
+
+                self.drop_revoked();
                 Reply::ok()
             }
             Err(e) => error(format!("ERR {e}")),
+        }
+    }
+}
+
+impl Store {
+    /// Drops those still being sent what their user may no longer ask for:
+    /// unlike a command, that is not checked again.
+    fn drop_revoked(&mut self) {
+        for (&id, session) in &self.sessions {
+            let user = session.user.as_deref().unwrap_or_default();
+            let held = &session.subscriptions;
+            let receiving = [
+                ("SUBSCRIBE", !held.channels.is_empty(), Some(&held.channels)),
+                (
+                    "PSUBSCRIBE",
+                    !held.patterns.is_empty(),
+                    Some(&held.patterns),
+                ),
+                ("SSUBSCRIBE", !held.shards.is_empty(), Some(&held.shards)),
+                ("MONITOR", self.pubsub.is_monitor(id), None),
+                ("SYNC", self.replicas.contains_key(&id), None),
+            ];
+            let revoked = receiving.into_iter().any(|(name, active, channels)| {
+                let Some(spec) = table::lookup(name.as_bytes()).filter(|_| active) else {
+                    return false;
+                };
+                let mut args = vec![name.as_bytes().to_vec()];
+                args.extend(channels.into_iter().flatten().cloned());
+                self.acl.check(user, spec, &args).is_err()
+            });
+
+            if revoked {
+                self.doomed.push(id);
+            }
         }
     }
 }
