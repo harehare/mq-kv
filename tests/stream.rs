@@ -1,10 +1,13 @@
 //! Streams and consumer groups, and that replaying what a command logs gives the
 //! same data as running it did.
 
+use std::collections::BTreeMap;
+
 use mq_kv::command::{self, Context, Log};
 use mq_kv::db::{Db, Value};
+use mq_kv::eviction::Rng;
 use mq_kv::resp::Reply;
-use mq_kv::stream::{Stream, StreamId};
+use mq_kv::stream::{EntryLog, Stream, StreamId, Trim};
 
 /// A database, and another that only gets what the first logs.
 #[derive(Default)]
@@ -157,4 +160,91 @@ fn a_stream_stays_when_emptied() {
     assert_eq!(text(&pair.run("TYPE s")), "stream");
     assert_eq!(text(&pair.run("XLEN s")), "0");
     pair.assert_same("s");
+}
+
+/// Names and values in turn.
+type Parts = Vec<Vec<u8>>;
+
+fn parts(fields: mq_kv::stream::Fields) -> Parts {
+    fields.iter().map(<[u8]>::to_vec).collect()
+}
+
+#[test]
+fn a_log_agrees_with_a_map_as_entries_are_packed_and_removed() {
+    let (seeds, steps) = if cfg!(miri) { (2, 300) } else { (20, 3000) };
+
+    for seed in 1..=seeds {
+        let mut rng = Rng::seeded(seed);
+        let mut below = move |n: u64| (rng.draw() >> 16) % n;
+        let mut log = EntryLog::default();
+        let mut model: BTreeMap<StreamId, Parts> = BTreeMap::new();
+        let mut last = StreamId::MIN;
+
+        for _ in 0..steps {
+            // An ID near those there are, present or not.
+            let near = StreamId::new(below(last.ms + 2), below(3));
+
+            match below(20) {
+                0 => assert_eq!(log.delete(near), model.remove(&near).is_some()),
+                1 if below(10) == 0 => {
+                    let keep = below(model.len() as u64 + 2);
+                    let cut = model.len().saturating_sub(keep as usize);
+                    assert_eq!(log.trim(Trim::MaxLen(keep)), cut);
+                    (0..cut).for_each(|_| _ = model.pop_first());
+                }
+                2 if below(10) == 0 => {
+                    let cut = model.keys().filter(|&&id| id < near).count();
+                    assert_eq!(log.trim(Trim::MinId(near)), cut);
+                    model.retain(|&id, _| id >= near);
+                }
+                _ => {
+                    last = if below(3) == 0 {
+                        StreamId::new(last.ms, last.seq + 1)
+                    } else {
+                        StreamId::new(last.ms + 1 + below(300), below(2))
+                    };
+                    // Mostly the same names; at times a value that fills a node.
+                    let long = if below(200) == 0 { 5000 } else { 0 };
+                    let mut entry: Parts = vec![b"a".to_vec(), vec![b'v'; long]];
+
+                    match below(8) {
+                        0 => entry = vec![b"b".to_vec(), below(1000).to_string().into()],
+                        1 => entry.extend([b"b".to_vec(), vec![b'w'; below(200) as usize]]),
+                        _ => {}
+                    }
+
+                    assert!(log.append(last, entry.iter().map(Vec::as_slice)));
+                    model.insert(last, entry);
+                }
+            }
+
+            assert_eq!(log.len(), model.len());
+            assert_eq!(log.get(near).map(parts), model.get(&near).cloned());
+
+            let other = StreamId::new(near.ms + below(2000), 2);
+            let wanted: Vec<_> = model
+                .range(near..=other)
+                .take(5)
+                .map(|(&id, e)| (id, e.clone()))
+                .collect();
+            let got = log.range(near, other).take(5);
+            assert_eq!(
+                got.map(|(id, f)| (id, parts(f))).collect::<Vec<_>>(),
+                wanted
+            );
+
+            let wanted: Vec<_> = model.range(near..=other).rev().take(5).collect();
+            let got: Vec<_> = log.range_back(near, other).take(5).collect();
+            assert_eq!(got.len(), wanted.len());
+            let same = got.into_iter().zip(wanted);
+            same.for_each(|((id, f), (&want, e))| assert_eq!((id, &parts(f)), (want, e)));
+
+            let next = model.range(near..).map(|(&id, _)| id).find(|&id| id > near);
+            assert_eq!(log.after(near).next().map(|(id, _)| id), next);
+        }
+
+        let all = log.range(StreamId::MIN, StreamId::MAX);
+        let all: BTreeMap<_, _> = all.map(|(id, f)| (id, parts(f))).collect();
+        assert_eq!(all, model);
+    }
 }

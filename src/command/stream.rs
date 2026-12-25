@@ -6,9 +6,8 @@ mod group;
 use super::table::{StreamCmd, streams_at};
 use super::{Context, Error, Result, Timeout, bulks, parse_int, typed, typed_or_insert};
 use crate::db::{Bytes, Db, Value};
-use crate::pack::Pack;
 use crate::resp::Reply;
-use crate::stream::{EntryLog, MAX_FIELDS, StreamId, Trim};
+use crate::stream::{EntryLog, Fields, MAX_FIELDS, StreamId, Trim};
 
 const INVALID_ID: Error =
     Error::Other("ERR Invalid stream ID specified as stream command argument");
@@ -71,7 +70,7 @@ fn parse_bound(text: &[u8], end: End) -> std::result::Result<StreamId, Error> {
 }
 
 /// An entry as `[id, [field, value, ...]]`.
-fn entry_reply(id: StreamId, fields: &Pack) -> Reply {
+fn entry_reply(id: StreamId, fields: Fields) -> Reply {
     let fields = fields.iter().map(|item| Reply::Bulk(item.to_vec()));
     Reply::Array(vec![id_reply(id), Reply::Array(fields.collect())])
 }
@@ -80,7 +79,7 @@ fn id_reply(id: StreamId) -> Reply {
     Reply::Bulk(id.to_string().into_bytes())
 }
 
-fn entries_reply<'a>(entries: impl Iterator<Item = (StreamId, &'a Pack)>) -> Reply {
+fn entries_reply<'a>(entries: impl Iterator<Item = (StreamId, Fields<'a>)>) -> Reply {
     Reply::Array(
         entries
             .map(|(id, fields)| entry_reply(id, fields))
@@ -293,12 +292,11 @@ fn range(ctx: &mut Context, args: &[Bytes], reverse: bool) -> Result {
         return Ok(Reply::NullArray);
     }
 
-    let found = stream.log.range(start, end);
     let count = count.unwrap_or(usize::MAX);
     Ok(if reverse {
-        entries_reply(found.rev().take(count))
+        entries_reply(stream.log.range_back(start, end).take(count))
     } else {
-        entries_reply(found.take(count))
+        entries_reply(stream.log.range(start, end).take(count))
     })
 }
 

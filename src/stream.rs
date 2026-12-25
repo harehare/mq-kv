@@ -2,13 +2,16 @@
 //! which remember what each of their consumers has been given and not yet
 //! acknowledged.
 
+mod node;
+
+pub use node::Fields;
+use node::Node;
+
 use crate::footprint::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Bound;
 
 use crate::db::Bytes;
-use crate::pack::Pack;
 
 /// The most fields an entry may have, as many as its pack can count.
 pub const MAX_FIELDS: usize = u16::MAX as usize / 2;
@@ -204,8 +207,8 @@ impl Stream {
     /// from the size of what they hold.
     pub fn heap_size(&self, samples: Samples) -> usize {
         // A node of a tree has room for 11, and appending leaves them with 6.
-        let entry = size_of::<(StreamId, Pack)>() * 11 / 6;
-        let entries = self.log.entries.values().map(|p| entry + p.heap_size());
+        let slot = size_of::<(StreamId, Node)>() * 11 / 6;
+        let nodes = self.log.nodes.values().map(|n| slot + n.heap_size());
         let groups = self.groups.iter().map(|(name, group)| {
             let pending = size_of::<(StreamId, Pending)>() + size_of::<StreamId>();
             let consumers = group
@@ -217,7 +220,7 @@ impl Stream {
                 + group.pending.len() * pending
                 + consumers.sum::<usize>()
         });
-        samples.total(self.log.len(), entries) + groups.sum::<usize>()
+        samples.total(self.log.nodes.len(), nodes) + groups.sum::<usize>()
     }
 
     /// A group to change, with the entries it reads.
@@ -229,8 +232,10 @@ impl Stream {
 /// Entries in the order of their IDs, and what is remembered of those gone.
 #[derive(Clone, Default)]
 pub struct EntryLog {
-    /// Each entry's fields and values, one after another.
-    entries: BTreeMap<StreamId, Pack>,
+    /// The entries, in runs, each under its base ID. No run is empty.
+    nodes: BTreeMap<StreamId, Node>,
+    /// Entries now held.
+    len: usize,
     /// The newest ID ever added, which new ones must be after.
     last_id: StreamId,
     /// The newest ID ever deleted by name, for working out how far behind a
@@ -243,12 +248,12 @@ pub struct EntryLog {
 impl EntryLog {
     /// Entries now held.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 
     /// Whether it holds no entry. It stays a stream all the same.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
 
     /// The newest ID ever added.
@@ -283,7 +288,17 @@ impl EntryLog {
             return false;
         }
 
-        self.entries.insert(id, fields.into_iter().collect());
+        let fields: Vec<&[u8]> = fields.into_iter().collect();
+        let fitted = self.nodes.iter_mut().next_back();
+        let fitted = fitted.is_some_and(|(&base, node)| node.push(base, id, &fields));
+
+        if !fitted {
+            let mut node = Node::new(&fields);
+            node.push(id, id, &fields);
+            self.nodes.insert(id, node);
+        }
+
+        self.len += 1;
         self.last_id = id;
         self.added += 1;
         true
@@ -296,12 +311,7 @@ impl EntryLog {
         added: Option<u64>,
         max_deleted: Option<StreamId>,
     ) -> bool {
-        if self
-            .entries
-            .keys()
-            .next_back()
-            .is_some_and(|&top| last < top)
-        {
+        if self.last_entry().is_some_and(|(top, _)| last < top) {
             return false;
         }
 
@@ -311,75 +321,127 @@ impl EntryLog {
         true
     }
 
+    /// The node that would hold `id`: the last whose base is not after it.
+    fn node_of(&self, id: StreamId) -> Option<(StreamId, &Node)> {
+        let (&base, node) = self.nodes.range(..=id).next_back()?;
+        Some((base, node))
+    }
+
     /// Whether there is an entry with this ID.
     pub fn contains(&self, id: StreamId) -> bool {
-        self.entries.contains_key(&id)
+        self.get(id).is_some()
     }
 
     /// The fields and values of an entry.
-    pub fn get(&self, id: StreamId) -> Option<&Pack> {
-        self.entries.get(&id)
+    pub fn get(&self, id: StreamId) -> Option<Fields<'_>> {
+        let (base, node) = self.node_of(id)?;
+        let (found, fields) = node.entries(base).find(|&(found, _)| found >= id)?;
+        (found == id).then_some(fields)
     }
 
-    /// The entries from `start` to `end`, both included.
+    /// The entries from `start` to `end`, both included, oldest first.
     pub fn range(
         &self,
         start: StreamId,
         end: StreamId,
-    ) -> impl DoubleEndedIterator<Item = (StreamId, &Pack)> {
+    ) -> impl Iterator<Item = (StreamId, Fields<'_>)> {
+        let first = self.node_of(start).map_or(start, |(base, _)| base);
         // `BTreeMap::range` panics if the start is after the end.
-        let range = (start <= end).then(|| self.entries.range(start..=end));
-        range
+        let nodes = (first <= end).then(|| self.nodes.range(first..=end));
+        nodes
             .into_iter()
             .flatten()
-            .map(|(&id, fields)| (id, fields))
+            .flat_map(|(&base, node)| node.entries(base))
+            .skip_while(move |&(id, _)| id < start)
+            .take_while(move |&(id, _)| id <= end)
+    }
+
+    /// As `range`, newest first.
+    pub fn range_back(
+        &self,
+        start: StreamId,
+        end: StreamId,
+    ) -> impl Iterator<Item = (StreamId, Fields<'_>)> {
+        let nodes = self.nodes.range(..=end).rev();
+        nodes
+            // A node can only be read forwards.
+            .flat_map(|(&base, node)| node.entries(base).collect::<Vec<_>>().into_iter().rev())
+            .skip_while(move |&(id, _)| id > end)
+            .take_while(move |&(id, _)| id >= start)
     }
 
     /// The entries after `id`.
-    pub fn after(&self, id: StreamId) -> impl Iterator<Item = (StreamId, &Pack)> {
-        let range = (Bound::Excluded(id), Bound::Unbounded);
-        self.entries.range(range).map(|(&id, fields)| (id, fields))
+    pub fn after(&self, id: StreamId) -> impl Iterator<Item = (StreamId, Fields<'_>)> {
+        let entries = id.next().map(|next| self.range(next, StreamId::MAX));
+        entries.into_iter().flatten()
+    }
+
+    fn first_entry(&self) -> Option<(StreamId, Fields<'_>)> {
+        self.range(StreamId::MIN, StreamId::MAX).next()
+    }
+
+    fn last_entry(&self) -> Option<(StreamId, Fields<'_>)> {
+        let (&base, node) = self.nodes.last_key_value()?;
+        node.entries(base).last()
     }
 
     /// Removes an entry by name; false if there was none.
     pub fn delete(&mut self, id: StreamId) -> bool {
-        let found = self.entries.remove(&id).is_some();
+        let Some((&base, node)) = self.nodes.range_mut(..=id).next_back() else {
+            return false;
+        };
 
-        if found {
-            self.max_deleted = self.max_deleted.max(id);
+        if !node.remove(base, id) {
+            return false;
         }
 
-        found
+        if node.len() == 0 {
+            self.nodes.remove(&base);
+        }
+
+        self.len -= 1;
+        self.max_deleted = self.max_deleted.max(id);
+        true
     }
 
     /// Removes the oldest entries as `trim` asks, returning how many.
     pub fn trim(&mut self, trim: Trim) -> usize {
-        let before = self.entries.len();
+        let before = self.len;
 
-        while let Some(&oldest) = self.entries.keys().next() {
+        while let Some(mut first) = self.nodes.first_entry() {
+            let base = *first.key();
+            let node = first.get_mut();
             let excess = match trim {
-                Trim::MaxLen(len) => self.entries.len() as u64 > len,
-                Trim::MinId(id) => oldest < id,
+                Trim::MaxLen(len) => {
+                    let over = (self.len as u64).saturating_sub(len);
+                    usize::try_from(over).map_or(node.len(), |over| over.min(node.len()))
+                }
+                Trim::MinId(id) => node.entries(base).take_while(|&(e, _)| e < id).count(),
             };
+            self.len -= excess;
 
-            if !excess {
+            if excess < node.len() {
+                if excess > 0 {
+                    node.remove_first(base, excess);
+                }
+
                 break;
             }
 
-            self.entries.pop_first();
+            first.remove();
         }
 
-        before - self.entries.len()
+        before - self.len
     }
 
     fn first_id(&self) -> StreamId {
-        self.entries.keys().next().copied().unwrap_or(StreamId::MIN)
+        self.first_entry().map_or(StreamId::MIN, |(id, _)| id)
     }
 
     /// Whether an entry from `from` on may have been deleted by name, so that
     /// entries can no longer be counted from there.
     fn deleted_from(&self, from: StreamId) -> bool {
-        !self.entries.is_empty() && self.max_deleted != StreamId::MIN && from <= self.max_deleted
+        !self.is_empty() && self.max_deleted != StreamId::MIN && from <= self.max_deleted
     }
 
     /// How many entries of the stream's whole life are up to `id`, if that can
@@ -389,7 +451,7 @@ impl EntryLog {
             return Some(0);
         }
 
-        if self.entries.is_empty() && id <= self.last_id {
+        if self.is_empty() && id <= self.last_id {
             return Some(self.added);
         }
 
@@ -397,7 +459,7 @@ impl EntryLog {
             return (id == self.last_id).then_some(self.added);
         }
 
-        let (first, len) = (self.first_id(), self.entries.len() as u64);
+        let (first, len) = (self.first_id(), self.len as u64);
 
         if self.max_deleted >= first {
             None

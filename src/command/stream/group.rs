@@ -9,7 +9,7 @@ use super::{
 use crate::command::{Context, Error, Result, parse_int, typed, typed_or_insert};
 use crate::db::Bytes;
 use crate::resp::Reply;
-use crate::stream::{Group, Stream, StreamId};
+use crate::stream::{Fields, Group, Stream, StreamId};
 
 fn no_group(key: &[u8], group: &[u8]) -> Error {
     Error::Named(format!(
@@ -659,7 +659,7 @@ pub(super) fn info(ctx: &mut Context, sub: &[u8], args: &[Bytes]) -> Result {
 
     match (sub.as_slice(), rest) {
         (b"STREAM", []) => {
-            let edge = |entry: Option<(StreamId, &crate::pack::Pack)>| {
+            let edge = |entry: Option<(StreamId, Fields)>| {
                 entry.map_or(Reply::Null, |(id, fields)| entry_reply(id, fields))
             };
             let first = log.range(StreamId::MIN, StreamId::MAX).next();
@@ -674,7 +674,7 @@ pub(super) fn info(ctx: &mut Context, sub: &[u8], args: &[Bytes]) -> Result {
                 field("first-entry", edge(first)),
                 field(
                     "last-entry",
-                    edge(log.range(StreamId::MIN, StreamId::MAX).next_back()),
+                    edge(log.range_back(StreamId::MIN, StreamId::MAX).next()),
                 ),
             ];
             Ok(Reply::Map(fields.into_iter().flatten().collect()))

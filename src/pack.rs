@@ -12,8 +12,6 @@
 //! The allocation is just as large as what it holds, so that a pack is only a
 //! pointer and a length, and fits in a value.
 
-use std::fmt;
-
 /// Bytes of the count of items, before the first.
 const HEADER: usize = 2;
 /// Items below this length have one byte for each of their two lengths.
@@ -307,13 +305,6 @@ impl DoubleEndedIterator for Pairs<'_> {
         let (_, second) = self.0.next_back()?;
         let (at, first) = self.0.next_back()?;
         Some((at, first, second))
-    }
-}
-
-/// The items, as a slice of byte strings would print.
-impl fmt::Debug for Pack {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
     }
 }
 
