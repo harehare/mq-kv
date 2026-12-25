@@ -114,6 +114,12 @@ impl Transport {
         self.stream.register(registry, token, interest)
     }
 
+    /// Whether bytes are decrypted on the way, so that some may be left when the
+    /// socket has no more.
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     /// Whether encrypted bytes are still waiting for the socket.
     pub fn has_pending(&self) -> bool {
         self.tls.as_ref().is_some_and(|tls| tls.wants_write())

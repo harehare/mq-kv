@@ -23,7 +23,7 @@ mod term;
 mod transaction;
 mod wait;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,6 +41,7 @@ use crate::command::table::{self, Command, PubSubCmd};
 use crate::command::{Context, Log};
 use crate::db::{Db, now_ms};
 use crate::eviction::{self, Policy};
+use crate::hash::Trusted;
 use crate::memory;
 use crate::replication::Credentials;
 use crate::resp;
@@ -159,7 +160,7 @@ pub struct Store {
     /// Backup state.
     pub backups: Backups,
     stats: Stats,
-    sessions: BTreeMap<ClientId, Session>,
+    sessions: HashMap<ClientId, Session, Trusted>,
     pubsub: PubSub,
     blocking: Blocking,
     watchers: HashMap<Vec<u8>, Vec<ClientId>>,
@@ -218,7 +219,7 @@ impl Store {
             acl,
             backups: Backups::default(),
             stats: Stats::new(),
-            sessions: BTreeMap::new(),
+            sessions: HashMap::default(),
             pubsub: PubSub::default(),
             blocking: Blocking::default(),
             watchers: HashMap::new(),

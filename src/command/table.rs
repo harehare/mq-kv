@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use crate::hash::Trusted;
+
 /// What a command does, as access control sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Category {
@@ -491,7 +493,7 @@ const MAX_NAME: usize = 16;
 
 /// Finds a command by name, in any case.
 pub fn lookup(name: &[u8]) -> Option<&'static Spec> {
-    static BY_NAME: LazyLock<HashMap<&'static [u8], &'static Spec>> =
+    static BY_NAME: LazyLock<HashMap<&'static [u8], &'static Spec, Trusted>> =
         LazyLock::new(|| COMMANDS.iter().map(|c| (c.name.as_bytes(), c)).collect());
     let mut upper = [0; MAX_NAME];
     let upper = upper.get_mut(..name.len())?;

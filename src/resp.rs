@@ -31,8 +31,30 @@ fn line(buf: &[u8], from: usize) -> Result<Option<(&[u8], usize)>, ProtocolError
     }
 }
 
-fn number(text: &[u8]) -> Option<i64> {
-    std::str::from_utf8(text).ok()?.parse().ok()
+/// Reads a whole number, as `str::parse` does but from bytes.
+pub fn number(text: &[u8]) -> Option<i64> {
+    let (negative, digits) = match text {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', digits @ ..] => (false, digits),
+        digits => (false, digits),
+    };
+
+    if digits.is_empty() {
+        return None;
+    }
+
+    // Counted down from zero, as `i64::MIN` has no positive counterpart.
+    let number = digits.iter().try_fold(0i64, |number, &digit| {
+        let digit = digit.wrapping_sub(b'0');
+        let shifted = number.checked_mul(10).filter(|_| digit < 10)?;
+        shifted.checked_sub(i64::from(digit))
+    })?;
+
+    if negative {
+        Some(number)
+    } else {
+        number.checked_neg()
+    }
 }
 
 /// Parses one command from the front of `buf`, returning it and the bytes used.
@@ -211,6 +233,37 @@ mod tests {
 
         let args = vec![b"GET".to_vec(), b"a\r\n".to_vec()];
         assert_eq!(parse(input), Ok(Some((args, input.len()))));
+    }
+
+    #[test]
+    fn numbers_are_read_as_from_a_string() {
+        let texts = [
+            "",
+            "-",
+            "+",
+            "0",
+            "-0",
+            "+7",
+            "007",
+            "12a",
+            "a12",
+            " 1",
+            "1 ",
+            "--1",
+            "1-",
+            "/",
+            ":",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "92233720368547758070",
+            "é",
+        ];
+
+        for text in texts {
+            assert_eq!(number(text.as_bytes()), text.parse().ok(), "{text:?}");
+        }
     }
 
     #[test]

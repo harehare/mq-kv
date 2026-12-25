@@ -1,7 +1,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use mq_kv::server::{Config, Store};
@@ -167,4 +167,37 @@ fn keyspace_events_are_published() {
             format!("[pmessage __key* __keyspace@0__:{key} {event}]")
         );
     }
+}
+
+/// Commands of any size, up to past what is read at once, with the end of the
+/// stream right behind them or a little later.
+#[test]
+fn a_client_that_hangs_up_is_answered_and_forgotten() {
+    let addr = start();
+    let mut watcher = common::Client::new(addr);
+
+    for size in [1, 100, 16 * 1024 - 28, 16 * 1024, 16 * 1024 + 1, 100_000] {
+        for pause in [0, 5] {
+            let value = "x".repeat(size);
+            let command = format!("*2\r\n$4\r\nECHO\r\n${size}\r\n{value}\r\n");
+            let mut client = connect(addr);
+            client.write_all(command.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(pause));
+            client.shutdown(Shutdown::Write).unwrap();
+
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            assert_eq!(reply, format!("${size}\r\n{value}\r\n"));
+        }
+    }
+
+    // Nothing more to say, so only the event tells that they left.
+    let mut quiet: Vec<TcpStream> = (0..20).map(|_| connect(addr)).collect();
+    for client in &mut quiet {
+        client.write_all(b"PING\r\n").unwrap();
+    }
+    drop(quiet);
+    watcher.until("INFO clients", |info| {
+        info.contains("connected_clients:1\r")
+    });
 }

@@ -1,7 +1,7 @@
 //! Hash table with incremental rehashing, in buckets of one cache line, after
 //! Valkey's `hashtable`.
 
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::iter;
 use std::time::{Duration, Instant};
 
@@ -194,8 +194,16 @@ impl<V> Dict<V> {
         self.tables.iter().flatten().flat_map(Bucket::iter)
     }
 
+    /// Unlike `hash_one`, leaves out the length, which only matters between the
+    /// parts of a longer key.
+    fn hash(&self, key: &[u8]) -> u64 {
+        let mut hasher = self.hasher.build_hasher();
+        hasher.write(key);
+        hasher.finish()
+    }
+
     fn find(&self, key: &[u8]) -> Option<&Entry<V>> {
-        let hash = self.hasher.hash_one(key);
+        let hash = self.hash(key);
         self.tables
             .iter()
             .filter(|table| !table.is_empty())
@@ -221,7 +229,7 @@ impl<V> Dict<V> {
     /// The value of `key`, to change it.
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
         self.rehash_step(1);
-        let hash = self.hasher.hash_one(key);
+        let hash = self.hash(key);
         self.find_mut(hash, key).map(Entry::value_mut)
     }
 
@@ -238,7 +246,7 @@ impl<V> Dict<V> {
     /// Returns the previous value of `key`.
     pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
         self.rehash_step(1);
-        let hash = self.hasher.hash_one(key);
+        let hash = self.hash(key);
 
         if let Some(entry) = self.find_mut(hash, key) {
             return Some(std::mem::replace(entry.value_mut(), value));
@@ -256,7 +264,7 @@ impl<V> Dict<V> {
     /// Removes `key`, returning its value.
     pub fn remove(&mut self, key: &[u8]) -> Option<V> {
         self.rehash_step(1);
-        let hash = self.hasher.hash_one(key);
+        let hash = self.hash(key);
         let (t, entry) = self.tables.iter_mut().enumerate().find_map(|(t, table)| {
             let b = (hash as usize) & table.len().checked_sub(1)?;
             Some((t, table[b].take(tag(hash), key)?))
@@ -308,7 +316,7 @@ impl<V> Dict<V> {
 
             while let Some(mut bucket) = chain {
                 for entry in bucket.entries.iter_mut().filter_map(Option::take) {
-                    let hash = self.hasher.hash_one(entry.name());
+                    let hash = self.hash(entry.name());
                     let b = hash as usize & (self.tables[1].len() - 1);
                     self.tables[1][b].push(tag(hash), entry);
                     self.used[0] -= 1;

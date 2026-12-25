@@ -13,6 +13,7 @@ pub mod entry;
 pub mod eviction;
 /// Glob matching for key and channel patterns.
 pub mod glob;
+pub mod hash;
 pub mod keyspace;
 pub mod list;
 pub mod markdown;

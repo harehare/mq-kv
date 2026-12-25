@@ -165,10 +165,7 @@ pub(crate) use {typed, typed_or_insert};
 
 /// Parses a whole number.
 pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
-    std::str::from_utf8(arg)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(Error::NotInteger)
+    crate::resp::number(arg).ok_or(Error::NotInteger)
 }
 
 /// Parses a number; NaN is refused.

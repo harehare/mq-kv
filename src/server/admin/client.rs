@@ -54,12 +54,16 @@ impl Store {
                     .get(&id)
                     .map_or(String::new(), |s| self.describe(id, s, now)),
             ),
-            (b"LIST", []) => bulk(
-                self.sessions
-                    .iter()
-                    .map(|(&id, s)| self.describe(id, s, now))
-                    .collect::<String>(),
-            ),
+            (b"LIST", []) => {
+                let mut sessions: Vec<_> = self.sessions.iter().collect();
+                sessions.sort_by_key(|(id, _)| **id);
+                let lines = sessions.into_iter();
+                bulk(
+                    lines
+                        .map(|(&id, s)| self.describe(id, s, now))
+                        .collect::<String>(),
+                )
+            }
             (b"KILL", [filter, value]) => self.kill(filter, &text(value)),
             _ => error("ERR unsupported CLIENT subcommand"),
         }

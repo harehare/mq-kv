@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
+use mio::event::Event;
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token, Waker};
 
@@ -20,6 +21,8 @@ const CRON_PERIOD: Duration = Duration::from_millis(100);
 const MAX_PENDING_OUTPUT: usize = 256 * 1024 * 1024;
 /// The same, for messages a subscriber did not ask for one by one.
 const MAX_PENDING_MESSAGES: usize = 32 * 1024 * 1024;
+/// Read from a socket at once.
+const CHUNK: usize = 16 * 1024;
 const LARGE_REPLY: usize = 64 * 1024;
 const MAX_QUERY_BUFFER: usize = 2 * resp::MAX_BULK;
 /// Input a client may buffer before authenticating.
@@ -87,13 +90,16 @@ impl Connection {
 
     /// Returns `false` once the connection should be dropped. An error is fatal
     /// to the server: the changes could not be logged.
-    fn drive(&mut self, store: &mut Store) -> io::Result<bool> {
-        let mut chunk = [0; 16 * 1024];
+    fn drive(&mut self, store: &mut Store, chunk: &mut [u8], ready: Ready) -> io::Result<bool> {
+        let mut more = ready != Ready::Write || self.stream.is_tls();
 
-        while !self.closing {
-            match self.stream.read(&mut chunk) {
+        while more && !self.closing {
+            match self.stream.read(chunk) {
                 Ok(0) => self.closing = true,
                 Ok(n) => {
+                    // A short read emptied the socket. What comes later, the end
+                    // of the stream too, is a new event.
+                    more = n == chunk.len() || ready == Ready::Closed || self.stream.is_tls();
                     self.input.extend_from_slice(&chunk[..n]);
                     self.account(store);
                     self.process(store)?;
@@ -228,8 +234,32 @@ impl Connection {
     }
 }
 
+/// What an event says a socket is ready for.
+#[derive(Clone, Copy, PartialEq)]
+enum Ready {
+    Read,
+    /// Only for writing: a read would find nothing.
+    Write,
+    /// The other side is done, so what it sent is to be read to the end.
+    Closed,
+}
+
+impl From<&Event> for Ready {
+    fn from(event: &Event) -> Self {
+        if event.is_read_closed() || event.is_write_closed() || event.is_error() {
+            Self::Closed
+        } else if event.is_readable() {
+            Self::Read
+        } else {
+            Self::Write
+        }
+    }
+}
+
 struct Server {
     poll: Poll,
+    /// What was just read, for any connection.
+    chunk: Box<[u8]>,
     store: Store,
     connections: HashMap<Token, Connection>,
     next_token: usize,
@@ -285,12 +315,12 @@ impl Server {
         self.store.disconnect(id);
     }
 
-    fn ready(&mut self, token: Token) -> io::Result<()> {
+    fn ready(&mut self, token: Token, ready: Ready) -> io::Result<()> {
         let Some(connection) = self.connections.get_mut(&token) else {
             return Ok(());
         };
 
-        if connection.drive(&mut self.store)? {
+        if connection.drive(&mut self.store, &mut self.chunk, ready)? {
             connection.account(&mut self.store);
 
             if !connection.holds.is_empty() {
@@ -457,6 +487,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
     store.set_waker(Waker::new(poll.registry(), WAKER)?);
     let mut server = Server {
         poll,
+        chunk: vec![0; CHUNK].into(),
         store,
         connections: HashMap::new(),
         next_token: WAKER.0,
@@ -489,7 +520,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
                     server.store.acknowledge();
                     server.store.count_votes();
                 }
-                token => server.ready(token)?,
+                token => server.ready(token, event.into())?,
             }
         }
 
