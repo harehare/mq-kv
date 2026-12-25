@@ -14,6 +14,10 @@ impl Rng {
     }
 }
 
+fn name(n: u64) -> [u8; 8] {
+    n.to_be_bytes()
+}
+
 #[test]
 fn agrees_with_std_hash_map() {
     let mut rng = Rng(1);
@@ -30,9 +34,11 @@ fn agrees_with_std_hash_map() {
             rehashing_ops += usize::from(dict.is_rehashing());
 
             match rng.below(10) {
-                n if n < insert_share => assert_eq!(dict.insert(key, i), model.insert(key, i)),
-                8 => assert_eq!(dict.get(&key), model.get(&key)),
-                _ => assert_eq!(dict.remove(&key), model.remove(&key)),
+                n if n < insert_share => {
+                    assert_eq!(dict.insert(&name(key), i), model.insert(key, i))
+                }
+                8 => assert_eq!(dict.get(&name(key)), model.get(&key)),
+                _ => assert_eq!(dict.remove(&name(key)), model.remove(&key)),
             }
 
             assert_eq!(dict.len(), model.len());
@@ -42,7 +48,7 @@ fn agrees_with_std_hash_map() {
     assert!(rehashing_ops > 0);
 
     for (k, v) in &model {
-        assert_eq!(dict.get(k), Some(v));
+        assert_eq!(dict.get(&name(*k)), Some(v));
     }
 }
 
@@ -51,13 +57,13 @@ fn shrinks_after_mass_removal() {
     let mut dict = Dict::new();
 
     for i in 0..10_000 {
-        dict.insert(i, ());
+        dict.insert(&name(i), ());
     }
 
     let grown = dict.capacity();
 
     for i in 0..10_000 {
-        dict.remove(&i);
+        dict.remove(&name(i));
     }
 
     while dict.is_rehashing() {
@@ -80,7 +86,7 @@ fn scan_sees_every_stable_key_across_resizes() {
         let stable = rng.below(300);
 
         for k in 0..stable {
-            dict.insert(k, ());
+            dict.insert(&name(k), ());
         }
 
         let mut seen = HashSet::new();
@@ -91,7 +97,7 @@ fn scan_sees_every_stable_key_across_resizes() {
         for steps in 0.. {
             assert!(steps < 100_000, "scan did not finish, seed {seed}");
             cursor = dict.scan(cursor, |k, _| {
-                seen.insert(*k);
+                seen.insert(k.to_vec());
             });
 
             if cursor == 0 {
@@ -103,17 +109,17 @@ fn scan_sees_every_stable_key_across_resizes() {
 
             for _ in 0..rng.below(64) {
                 if grow && live.len() < 3000 {
-                    dict.insert(extra, ());
+                    dict.insert(&name(extra), ());
                     live.push(extra);
                     extra += 1;
                 } else if let Some(k) = live.pop() {
-                    dict.remove(&k);
+                    dict.remove(&name(k));
                 }
             }
         }
 
         for k in 0..stable {
-            assert!(seen.contains(&k), "missed {k}, seed {seed}");
+            assert!(seen.contains(name(k).as_slice()), "missed {k}, seed {seed}");
         }
     }
 }

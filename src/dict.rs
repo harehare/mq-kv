@@ -1,10 +1,11 @@
 //! Hash table with incremental rehashing, in buckets of one cache line, after
 //! Valkey's `hashtable`.
 
-use std::borrow::Borrow;
-use std::hash::{BuildHasher, Hash, RandomState};
+use std::hash::{BuildHasher, RandomState};
 use std::iter;
 use std::time::{Duration, Instant};
+
+use crate::entry::Entry;
 
 /// Buckets of an empty table.
 const INITIAL_SIZE: usize = 1;
@@ -26,13 +27,13 @@ fn tag(hash: u64) -> u8 {
 /// One cache line: the tags, the entries and a bucket for what did not fit.
 #[derive(Clone)]
 #[repr(align(64))]
-struct Bucket<K, V> {
+struct Bucket<V> {
     tags: [u8; WAYS],
-    entries: [Option<Box<(K, V)>>; WAYS],
-    next: Option<Box<Bucket<K, V>>>,
+    entries: [Option<Entry<V>>; WAYS],
+    next: Option<Box<Bucket<V>>>,
 }
 
-impl<K, V> Default for Bucket<K, V> {
+impl<V> Default for Bucket<V> {
     fn default() -> Self {
         Self {
             tags: [0; WAYS],
@@ -42,15 +43,15 @@ impl<K, V> Default for Bucket<K, V> {
     }
 }
 
-impl<K: Eq, V> Bucket<K, V> {
+impl<V> Bucket<V> {
     fn chain(&self) -> impl Iterator<Item = &Self> {
         iter::successors(Some(self), |bucket| bucket.next.as_deref())
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
         self.chain()
             .flat_map(|bucket| bucket.entries.iter().flatten())
-            .map(|entry| (&entry.0, &entry.1))
+            .map(|entry| (entry.name(), entry.value()))
     }
 
     fn is_empty(&self) -> bool {
@@ -58,41 +59,29 @@ impl<K: Eq, V> Bucket<K, V> {
     }
 
     /// Where `key` is in this bucket, not looking further.
-    fn position<Q>(&self, tag: u8, key: &Q) -> Option<usize>
-    where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
-    {
+    fn position(&self, tag: u8, key: &[u8]) -> Option<usize> {
         (0..WAYS).find(|&i| {
             self.tags[i] == tag
                 && self.entries[i]
                     .as_ref()
-                    .is_some_and(|entry| entry.0.borrow() == key)
+                    .is_some_and(|entry| entry.name() == key)
         })
     }
 
-    fn find<Q>(&self, tag: u8, key: &Q) -> Option<&(K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
-    {
+    fn find(&self, tag: u8, key: &[u8]) -> Option<&Entry<V>> {
         self.chain()
-            .find_map(|bucket| bucket.entries[bucket.position(tag, key)?].as_deref())
+            .find_map(|bucket| bucket.entries[bucket.position(tag, key)?].as_ref())
     }
 
-    fn find_mut<Q>(&mut self, tag: u8, key: &Q) -> Option<&mut (K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
-    {
+    fn find_mut(&mut self, tag: u8, key: &[u8]) -> Option<&mut Entry<V>> {
         match self.position(tag, key) {
-            Some(i) => self.entries[i].as_deref_mut(),
+            Some(i) => self.entries[i].as_mut(),
             None => self.next.as_mut()?.find_mut(tag, key),
         }
     }
 
     /// Adds an entry whose key is not there.
-    fn push(&mut self, tag: u8, entry: Box<(K, V)>) {
+    fn push(&mut self, tag: u8, entry: Entry<V>) {
         match self.entries.iter().position(Option::is_none) {
             Some(i) => {
                 self.tags[i] = tag;
@@ -102,11 +91,7 @@ impl<K: Eq, V> Bucket<K, V> {
         }
     }
 
-    fn take<Q>(&mut self, tag: u8, key: &Q) -> Option<Box<(K, V)>>
-    where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
-    {
+    fn take(&mut self, tag: u8, key: &[u8]) -> Option<Entry<V>> {
         if let Some(i) = self.position(tag, key) {
             return self.entries[i].take();
         }
@@ -125,26 +110,26 @@ impl<K: Eq, V> Bucket<K, V> {
 
 /// A hash table that resizes a few buckets at a time.
 #[derive(Clone)]
-pub struct Dict<K, V> {
+pub struct Dict<V> {
     /// `[1]` is non-empty only while rehashing.
-    tables: [Vec<Bucket<K, V>>; 2],
+    tables: [Vec<Bucket<V>>; 2],
     used: [usize; 2],
     /// Next bucket of `tables[0]` to move.
     rehash_idx: Option<usize>,
     hasher: RandomState,
 }
 
-fn buckets<K, V>(size: usize) -> Vec<Bucket<K, V>> {
+fn buckets<V>(size: usize) -> Vec<Bucket<V>> {
     iter::repeat_with(Bucket::default).take(size).collect()
 }
 
-impl<K: Hash + Eq, V> Default for Dict<K, V> {
+impl<V> Default for Dict<V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K: Hash + Eq, V> Dict<K, V> {
+impl<V> Dict<V> {
     /// An empty table.
     pub fn new() -> Self {
         Self {
@@ -176,7 +161,7 @@ impl<K: Hash + Eq, V> Dict<K, V> {
     }
 
     /// Some key, picked by `random`. Not uniform across buckets.
-    pub fn random(&self, mut random: u64) -> Option<&K> {
+    pub fn random(&self, mut random: u64) -> Option<&[u8]> {
         if self.is_empty() {
             return None;
         }
@@ -205,15 +190,11 @@ impl<K: Hash + Eq, V> Dict<K, V> {
     }
 
     /// Every entry exactly once.
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
         self.tables.iter().flatten().flat_map(Bucket::iter)
     }
 
-    fn find<Q>(&self, key: &Q) -> Option<&(K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    fn find(&self, key: &[u8]) -> Option<&Entry<V>> {
         let hash = self.hasher.hash_one(key);
         self.tables
             .iter()
@@ -221,11 +202,7 @@ impl<K: Hash + Eq, V> Dict<K, V> {
             .find_map(|table| table[hash as usize & (table.len() - 1)].find(tag(hash), key))
     }
 
-    fn find_mut<Q>(&mut self, hash: u64, key: &Q) -> Option<&mut (K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
-    {
+    fn find_mut(&mut self, hash: u64, key: &[u8]) -> Option<&mut Entry<V>> {
         self.tables
             .iter_mut()
             .filter(|table| !table.is_empty())
@@ -236,59 +213,48 @@ impl<K: Hash + Eq, V> Dict<K, V> {
     }
 
     /// The value of `key`, advancing a rehash.
-    pub fn get<Q>(&mut self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub fn get(&mut self, key: &[u8]) -> Option<&V> {
         self.rehash_step(1);
-        self.find(key).map(|(_, value)| value)
+        self.find(key).map(Entry::value)
     }
 
     /// The value of `key`, to change it.
-    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
         self.rehash_step(1);
         let hash = self.hasher.hash_one(key);
-        self.find_mut(hash, key).map(|(_, value)| value)
+        self.find_mut(hash, key).map(Entry::value_mut)
     }
 
     /// Like `get`, without advancing a rehash.
-    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.find(key).map(|(_, value)| value)
+    pub fn peek(&self, key: &[u8]) -> Option<&V> {
+        self.find(key).map(Entry::value)
+    }
+
+    /// The entry of `key`. It keeps its place in memory until it is removed.
+    pub fn entry(&self, key: &[u8]) -> Option<&Entry<V>> {
+        self.find(key)
     }
 
     /// Returns the previous value of `key`.
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
         self.rehash_step(1);
-        let hash = self.hasher.hash_one(&key);
+        let hash = self.hasher.hash_one(key);
 
-        if let Some(entry) = self.find_mut(hash, &key) {
-            return Some(std::mem::replace(&mut entry.1, value));
+        if let Some(entry) = self.find_mut(hash, key) {
+            return Some(std::mem::replace(entry.value_mut(), value));
         }
 
         // New keys go to the new table only, so the old one just drains.
         let t = usize::from(self.is_rehashing());
         let b = hash as usize & (self.tables[t].len() - 1);
-        self.tables[t][b].push(tag(hash), Box::new((key, value)));
+        self.tables[t][b].push(tag(hash), Entry::new(key, value));
         self.used[t] += 1;
         self.resize_if_needed();
         None
     }
 
     /// Removes `key`, returning its value.
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub fn remove(&mut self, key: &[u8]) -> Option<V> {
         self.rehash_step(1);
         let hash = self.hasher.hash_one(key);
         let (t, entry) = self.tables.iter_mut().enumerate().find_map(|(t, table)| {
@@ -297,7 +263,7 @@ impl<K: Hash + Eq, V> Dict<K, V> {
         })?;
         self.used[t] -= 1;
         self.resize_if_needed();
-        Some(entry.1)
+        Some(entry.into_value())
     }
 
     fn resize_if_needed(&mut self) {
@@ -342,7 +308,7 @@ impl<K: Hash + Eq, V> Dict<K, V> {
 
             while let Some(mut bucket) = chain {
                 for entry in bucket.entries.iter_mut().filter_map(Option::take) {
-                    let hash = self.hasher.hash_one(&entry.0);
+                    let hash = self.hasher.hash_one(entry.name());
                     let b = hash as usize & (self.tables[1].len() - 1);
                     self.tables[1][b].push(tag(hash), entry);
                     self.used[0] -= 1;
@@ -380,9 +346,9 @@ impl<K: Hash + Eq, V> Dict<K, V> {
     ///
     /// Every key present for the whole scan is visited at least once, even across
     /// resizes. Keys may be visited twice.
-    pub fn scan(&self, cursor: u64, mut visit: impl FnMut(&K, &V)) -> u64 {
+    pub fn scan(&self, cursor: u64, mut visit: impl FnMut(&[u8], &V)) -> u64 {
         let mut v = cursor;
-        let mask_of = |t: &[Bucket<K, V>]| t.len() as u64 - 1;
+        let mask_of = |t: &[Bucket<V>]| t.len() as u64 - 1;
 
         if !self.is_rehashing() {
             let mask = mask_of(&self.tables[0]);

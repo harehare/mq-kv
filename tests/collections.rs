@@ -39,7 +39,14 @@ impl Random {
 }
 
 fn runs(steps: usize, mut run: impl FnMut(&mut Random, usize)) {
-    for seed in 1..=30 {
+    // The interpreter that looks for undefined behavior is slow.
+    let (seeds, steps) = if cfg!(miri) {
+        (3, steps / 5)
+    } else {
+        (30, steps)
+    };
+
+    for seed in 1..=seeds {
         run(&mut Random(Rng::seeded(seed)), steps);
     }
 }
@@ -278,4 +285,73 @@ fn a_sorted_set_agrees_with_a_sorted_vec() {
             );
         }
     });
+}
+
+#[test]
+fn ranks_and_ranges_hold_while_blocks_split_and_join() {
+    let (steps, seeds, checks) = if cfg!(miri) {
+        (800, 1, 4)
+    } else {
+        (8_000, 3, 30)
+    };
+
+    for seed in 1..=seeds {
+        let mut random = Random(Rng::seeded(seed));
+        let (mut set, mut model) = (SortedSet::default(), BTreeMap::<Vec<u8>, f64>::new());
+
+        for step in 0..steps {
+            // Grows, then shrinks to nothing.
+            let grows = step < steps / 2;
+            let name = if grows || random.below(4) == 0 {
+                random.name(steps)
+            } else {
+                let nth = random.below(model.len().max(1));
+                model.keys().nth(nth).cloned().unwrap_or_default()
+            };
+
+            if random.below(8) < if grows { 7 } else { 1 } {
+                // Many of the same score, so that names decide too.
+                let score = random.below(steps / 8) as f64;
+                assert_eq!(
+                    set.insert(&name, score),
+                    model.insert(name, score).is_none()
+                );
+            } else {
+                assert_eq!(set.remove(&name), model.remove(&name).is_some());
+            }
+
+            if step % (steps / checks) != 0 && step + 1 != steps {
+                continue;
+            }
+
+            let mut sorted: Vec<(&[u8], f64)> = model.iter().map(|(m, s)| (&**m, *s)).collect();
+            sorted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(b.0)));
+            let copy = set.clone();
+            assert!(set.iter().eq(sorted.iter().copied()));
+            assert!(copy.iter().rev().eq(sorted.iter().rev().copied()));
+
+            for _ in 0..checks {
+                let (skip, take) = (random.below(sorted.len() + 2), random.below(700));
+                let expected = || sorted.iter().skip(skip).take(take).copied();
+                assert!(set.range(skip, take).eq(expected()));
+                assert!(
+                    set.range(skip, take)
+                        .rev()
+                        .eq(expected().collect::<Vec<_>>().into_iter().rev())
+                );
+                let rank = sorted.get(skip).map(|&(name, _)| set.rank(name));
+                assert_eq!(rank.flatten(), rank.map(|_| skip));
+
+                let (a, b) = (
+                    random.below(steps / 8) as f64,
+                    random.below(steps / 8) as f64,
+                );
+                let within = sorted.iter().filter(|&&(_, s)| s >= a && s < b);
+                let (_, count) = set.between(Bound::Included(a), Bound::Excluded(b));
+                assert_eq!(count, within.count());
+            }
+        }
+
+        assert_eq!(set.rank(b"missing"), None);
+    }
 }

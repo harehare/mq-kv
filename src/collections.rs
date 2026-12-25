@@ -2,21 +2,21 @@
 //! `Pack` that is searched from the start and scanned in one reply; a large one
 //! is a hash table that can be scanned a part at a time.
 
-use std::collections::BTreeSet;
 use std::ops::Bound;
 
 use crate::db::{Bytes, End, Score};
 use crate::dict::Dict;
 use crate::pack::Pack;
+use crate::ranked::Ranked;
 
 /// The most entries that are packed together.
 pub const SMALL: usize = 128;
 /// The longest name or value that is packed with others.
 const SHORT: usize = 64;
 
-/// What a hash table keeps for a name. `Box<[u8]>` is 8 bytes less than `Vec`,
+/// The value of a field in a large hash. `Box<[u8]>` is 8 bytes less than `Vec`,
 /// as it has no spare room.
-pub type Name = Box<[u8]>;
+pub type Text = Box<[u8]>;
 
 /// What a `Table` has beside each name.
 pub trait Cell {
@@ -39,7 +39,7 @@ impl Cell for () {
     }
 }
 
-impl Cell for Name {
+impl Cell for Text {
     const HELD: bool = true;
 
     fn of(bytes: &[u8]) -> Self {
@@ -54,7 +54,7 @@ impl Cell for Name {
 /// Visits about `count` entries of `dict` from `cursor` and returns the next
 /// cursor, 0 when done.
 fn scan_dict<V>(
-    dict: &Dict<Name, V>,
+    dict: &Dict<V>,
     mut cursor: u64,
     count: usize,
     mut visit: impl FnMut(&[u8], &V),
@@ -82,7 +82,7 @@ pub enum Table<V> {
     /// Up to `SMALL` short entries, oldest first: `name` or `name value`.
     Small(Pack),
     /// Stays large even if it shrinks, so that a scan can go on.
-    Large(Box<Dict<Name, V>>),
+    Large(Box<Dict<V>>),
 }
 
 impl<V> Default for Table<V> {
@@ -106,7 +106,7 @@ impl<V: Cell> Table<V> {
     /// Stores a value; true if `name` is new.
     pub fn insert(&mut self, name: &[u8], value: &[u8]) -> bool {
         let pack = match self {
-            Self::Large(dict) => return dict.insert(name.into(), V::of(value)).is_none(),
+            Self::Large(dict) => return dict.insert(name, V::of(value)).is_none(),
             Self::Small(pack) => pack,
         };
         let at = packed::<V>(pack).find(|(_, n, _)| *n == name);
@@ -138,10 +138,10 @@ impl<V: Cell> Table<V> {
         let mut dict = Box::new(Dict::new());
 
         for (_, name, value) in packed::<V>(pack) {
-            dict.insert(name.into(), V::of(value));
+            dict.insert(name, V::of(value));
         }
 
-        dict.insert(name.into(), V::of(value));
+        dict.insert(name, V::of(value));
         *self = Self::Large(dict);
         at.is_none()
     }
@@ -203,7 +203,7 @@ impl<V: Cell> Table<V> {
             Self::Large(dict) => (None, Some(dict.iter())),
         };
         let small = small.into_iter().flatten().map(|(_, n, v)| (n, v));
-        let large = large.into_iter().flatten().map(|(n, v)| (&**n, v.bytes()));
+        let large = large.into_iter().flatten().map(|(n, v)| (n, v.bytes()));
         small.chain(large)
     }
 
@@ -286,40 +286,6 @@ pub enum SortedSet {
     Small(Pack),
     /// Stays large even if it shrinks.
     Large(Box<Ranked>),
-}
-
-/// A large sorted set: one table to find a member, one to go in order.
-#[derive(Clone, Default)]
-pub struct Ranked {
-    scores: Dict<Name, Score>,
-    order: BTreeSet<(Score, Name)>,
-}
-
-impl Ranked {
-    fn insert(&mut self, member: &[u8], score: Score) -> bool {
-        let old = self.scores.insert(member.into(), score);
-        let mut entry = (score, Name::from(member));
-
-        if old == Some(score) {
-            return false;
-        }
-
-        if let Some(old) = old {
-            entry.0 = old;
-            self.order.remove(&entry);
-            entry.0 = score;
-        }
-
-        self.order.insert(entry);
-        old.is_none()
-    }
-
-    fn remove(&mut self, member: &[u8]) -> bool {
-        match self.scores.remove(member) {
-            Some(score) => self.order.remove(&(score, member.into())),
-            None => false,
-        }
-    }
 }
 
 /// The bytes a score is packed as: a small whole number takes less.
@@ -439,7 +405,7 @@ impl SortedSet {
             Self::Small(pack) => scored(pack)
                 .find(|&(_, m, _)| m == member)
                 .map(|(.., score)| score),
-            Self::Large(ranked) => ranked.scores.peek(member).map(|s| s.0),
+            Self::Large(ranked) => ranked.score(member).map(|s| s.0),
         }
     }
 
@@ -447,7 +413,7 @@ impl SortedSet {
     pub fn len(&self) -> usize {
         match self {
             Self::Small(pack) => pack.len() / 2,
-            Self::Large(ranked) => ranked.scores.len(),
+            Self::Large(ranked) => ranked.len(),
         }
     }
 
@@ -463,50 +429,77 @@ impl SortedSet {
                 scored(pack).for_each(|(_, member, score)| visit(member, score));
                 0
             }
-            Self::Large(ranked) => {
-                scan_dict(&ranked.scores, cursor, count, |m, score| visit(m, score.0))
-            }
+            Self::Large(ranked) => scan_dict(ranked.members(), cursor, count, |m, score| {
+                visit(m, score.0)
+            }),
+        }
+    }
+
+    /// Number of members before this one.
+    pub fn rank(&self, member: &[u8]) -> Option<usize> {
+        match self {
+            Self::Small(pack) => scored(pack).position(|(_, m, _)| m == member),
+            Self::Large(ranked) => ranked.rank(member),
         }
     }
 
     /// Members from the lowest score to the highest.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&[u8], f64)> {
+        self.range(0, self.len())
+    }
+
+    /// `take` members after the first `skip`, lowest score first.
+    pub fn range(&self, skip: usize, take: usize) -> impl DoubleEndedIterator<Item = (&[u8], f64)> {
         let (small, large) = match self {
-            Self::Small(pack) => (Some(scored(pack)), None),
-            Self::Large(ranked) => (None, Some(ranked.order.iter())),
+            Self::Small(pack) => {
+                let mut pairs = pack.pairs();
+
+                // From both ends, as what is left has to be read backwards too.
+                for _ in 0..skip {
+                    pairs.next();
+                }
+
+                for _ in skip.saturating_add(take)..self.len() {
+                    pairs.next_back();
+                }
+
+                (Some(pairs), None)
+            }
+            Self::Large(ranked) => (None, Some(ranked.range(skip, take))),
         };
-        let small = small.into_iter().flatten().map(|(_, m, s)| (m, s));
-        small.chain(large.into_iter().flatten().map(|(s, m)| (&**m, s.0)))
+        let small = small.into_iter().flatten();
+        let small = small.map(|(_, member, score)| (member, unpack_score(score)));
+        small.chain(large.into_iter().flatten().map(|(m, s)| (m, s.0)))
+    }
+
+    /// Where the members between two scores are: how many come before them, and
+    /// how many there are.
+    pub fn between(&self, min: Bound<f64>, max: Bound<f64>) -> (usize, usize) {
+        let count_while = |before: &dyn Fn(f64) -> bool| match self {
+            Self::Small(pack) => scored(pack).take_while(|&(.., s)| before(s)).count(),
+            Self::Large(ranked) => ranked.count_while(|s| before(s.0)),
+        };
+        let from = count_while(&|score| match min {
+            Bound::Included(v) => score < v,
+            Bound::Excluded(v) => score <= v,
+            Bound::Unbounded => false,
+        });
+        let to = count_while(&|score| match max {
+            Bound::Included(v) => score <= v,
+            Bound::Excluded(v) => score < v,
+            Bound::Unbounded => true,
+        });
+        (from, to.saturating_sub(from))
     }
 
     /// Members between two scores, lowest first.
-    pub fn by_score(&self, min: Bound<f64>, max: Bound<f64>) -> impl Iterator<Item = (&[u8], f64)> {
-        let (from, above) = match min {
-            Bound::Included(v) => (v, false),
-            Bound::Excluded(v) => (v, true),
-            Bound::Unbounded => (f64::NEG_INFINITY, false),
-        };
-
-        // -0.0 is stored as 0.0.
-        let from = if from == 0.0 { 0.0 } else { from };
-        let (small, large) = match self {
-            Self::Small(pack) => (Some(scored(pack)), None),
-            Self::Large(ranked) => {
-                let first = (Score(from), Name::default());
-                (None, Some(ranked.order.range(first..)))
-            }
-        };
-        let small = small.into_iter().flatten().map(|(_, m, s)| (m, s));
-        let large = large.into_iter().flatten().map(|(s, m)| (&**m, s.0));
-
-        small
-            .chain(large)
-            .skip_while(move |&(_, s)| s < from || (above && s <= from))
-            .take_while(move |&(_, s)| match max {
-                Bound::Included(v) => s <= v,
-                Bound::Excluded(v) => s < v,
-                Bound::Unbounded => true,
-            })
+    pub fn by_score(
+        &self,
+        min: Bound<f64>,
+        max: Bound<f64>,
+    ) -> impl DoubleEndedIterator<Item = (&[u8], f64)> {
+        let (skip, take) = self.between(min, max);
+        self.range(skip, take)
     }
 
     /// Removes up to `count` members from one end.

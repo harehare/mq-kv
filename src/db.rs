@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::collections::{Name, Set, SortedSet, Table};
+use crate::collections::{Set, SortedSet, Table, Text};
 use crate::eviction::{Access, Rng};
 use crate::keyspace::Keyspace;
 use crate::list::List;
@@ -50,7 +50,7 @@ pub enum End {
 /// Fields and values, where a field may have its own expiry.
 #[derive(Clone, Default)]
 pub struct Hash {
-    fields: Table<Name>,
+    fields: Table<Text>,
     /// Only while some field has an expiry.
     expiries: Option<Box<Expiries>>,
 }
@@ -102,7 +102,7 @@ impl Hash {
     }
 
     /// The table of fields, for scanning.
-    pub fn table(&self) -> &Table<Name> {
+    pub fn table(&self) -> &Table<Text> {
         &self.fields
     }
 

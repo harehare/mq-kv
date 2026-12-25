@@ -9,6 +9,7 @@ pub mod collections;
 pub mod command;
 pub mod db;
 pub mod dict;
+pub mod entry;
 pub mod eviction;
 /// Glob matching for key and channel patterns.
 pub mod glob;
@@ -17,6 +18,7 @@ pub mod list;
 pub mod markdown;
 pub mod memory;
 pub mod pack;
+pub mod ranked;
 pub mod recall;
 pub mod replication;
 pub mod resp;

@@ -305,7 +305,7 @@ fn select(
     } else {
         (start, stop)
     };
-    let (offset, count) = limit.unwrap_or((0, -1));
+    let (mut offset, count) = limit.unwrap_or((0, -1));
     let count = usize::try_from(count).unwrap_or(usize::MAX);
 
     let found: Vec<(&[u8], f64)> = match by {
@@ -315,22 +315,27 @@ fn select(
                 let (skip, take) = range(start, stop, z.len());
 
                 if reverse {
-                    z.iter().rev().skip(skip).take(take).collect()
+                    z.range(z.len() - skip - take, take).rev().collect()
                 } else {
-                    z.iter().skip(skip).take(take).collect()
+                    z.range(skip, take).collect()
                 }
             })
         }
         By::Score => {
             let (min, max) = (bound(min)?, bound(max)?);
             typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
-                let mut found: Vec<_> = z.by_score(min, max).collect();
+                let (skip, len) = z.between(min, max);
+                // Only what `LIMIT` asks for.
+                let past = usize::try_from(offset).unwrap_or(len).min(len);
+                let take = count.min(len - past);
+                offset = offset.min(0);
 
                 if reverse {
-                    found.reverse();
+                    let end = skip + len - past;
+                    z.range(end - take, take).rev().collect()
+                } else {
+                    z.range(skip + past, take).collect()
                 }
-
-                found
             })
         }
         By::Lex => {
@@ -769,9 +774,8 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zcard, [_, key]) => Ok(Reply::Int(
             typed!(ctx, key, ZSet).map_or(0, |z| z.len() as i64),
         )),
-        // O(n): a skiplist with spans would make this O(log n).
         (C::Zrank, [_, key, member]) => Ok(typed!(ctx, key, ZSet)
-            .and_then(|z| z.iter().position(|(m, _)| m == member))
+            .and_then(|z| z.rank(member))
             .map_or(Reply::Null, |i| Reply::Int(i as i64))),
         (C::Zrange, [_, key, start, stop, options @ ..]) => ranged(ctx, key, start, stop, options),
         (C::Zrevrangebyscore, [_, key, max, min, options @ ..]) => {
@@ -798,7 +802,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
             if let Some(z) = typed!(ctx, key, ZSet) {
                 let (skip, take) = range(start, stop, z.len());
 
-                for (member, score) in z.iter().rev().skip(skip).take(take) {
+                for (member, score) in z.range(z.len() - skip - take, take).rev() {
                     member_reply(&mut items, member, score, with_scores);
                 }
             }
@@ -806,14 +810,13 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
             Ok(Reply::Array(items))
         }
         (C::Zrevrank, [_, key, member]) => Ok(typed!(ctx, key, ZSet)
-            .and_then(|z| z.iter().rev().position(|(m, _)| m == member))
+            .and_then(|z| Some(z.len() - 1 - z.rank(member)?))
             .map_or(Reply::Null, |i| Reply::Int(i as i64))),
         (C::Zremrangebyrank, [_, key, start, stop]) => {
             let (start, stop) = (parse_int(start)?, parse_int(stop)?);
             let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
                 let (skip, take) = range(start, stop, z.len());
-                let members = z.iter().skip(skip).take(take);
-                members.map(|(m, _)| m.to_vec()).collect()
+                z.range(skip, take).map(|(m, _)| m.to_vec()).collect()
             });
             remove_members(ctx, key, gone, args)
         }
@@ -883,7 +886,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         }
         (C::Zcount, [_, key, min, max]) => {
             let (min, max) = (bound(min)?, bound(max)?);
-            let count = typed!(ctx, key, ZSet).map_or(0, |z| z.by_score(min, max).count());
+            let count = typed!(ctx, key, ZSet).map_or(0, |z| z.between(min, max).1);
             Ok(Reply::Int(count as i64))
         }
         (C::Zrangebyscore, [_, key, min, max, options @ ..]) => {

@@ -749,8 +749,14 @@ fn a_backup_is_of_one_moment() {
     let mut moved = 0;
 
     for i in 0..PAIRS {
-        let x = client.run(&format!("GET x:{i}"));
-        assert_eq!(x, client.run(&format!("GET y:{i}")));
+        // The moment may be between the two renames.
+        let names = [format!("GET x:{i}"), format!("GET t:{i}")];
+        let mut held = names.map(|get| client.run(&get)).to_vec();
+        held.retain(|value| value != "$-1");
+        let [x] = &held[..] else {
+            panic!("{i}: {held:?}");
+        };
+        assert_eq!(*x, client.run(&format!("GET y:{i}")));
         moved += x.parse::<usize>().unwrap();
     }
 
