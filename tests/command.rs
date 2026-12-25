@@ -500,3 +500,16 @@ fn only_what_was_removed_is_logged() {
     assert_eq!(s.run("SINTERSTORE d none"), Reply::Int(0));
     assert_eq!(s.logged(), ["SET a 1", "DEL a"]);
 }
+
+#[test]
+fn scan_can_keep_to_one_type() {
+    let mut s = Session::new();
+    s.run("SET a 1");
+    s.run("RPUSH b x");
+
+    let page = |found: &[&str]| Reply::Array(vec![bulk("0"), array(found)]);
+    assert_eq!(s.run("SCAN 0 TYPE string"), page(&["a"]));
+    assert_eq!(s.run("SCAN 0 TYPE LIST COUNT 100"), page(&["b"]));
+    assert_eq!(s.run("SCAN 0 TYPE zset"), page(&[]));
+    assert!(is_error(s.run("SCAN 0 TYPE nope"), "ERR"));
+}

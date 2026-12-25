@@ -253,6 +253,61 @@ impl Hash {
     }
 }
 
+/// The type of a value, as `TYPE` names it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Type {
+    /// A string.
+    String,
+    /// A hash.
+    Hash,
+    /// A list.
+    List,
+    /// A set.
+    Set,
+    /// A sorted set.
+    ZSet,
+    /// A stream.
+    Stream,
+    /// A Markdown document.
+    Markdown,
+    /// Agent memory.
+    Memory,
+}
+
+impl Type {
+    const ALL: [Self; 8] = [
+        Self::String,
+        Self::Hash,
+        Self::List,
+        Self::Set,
+        Self::ZSet,
+        Self::Stream,
+        Self::Markdown,
+        Self::Memory,
+    ];
+
+    /// How it is spelled.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Hash => "hash",
+            Self::List => "list",
+            Self::Set => "set",
+            Self::ZSet => "zset",
+            Self::Stream => "stream",
+            Self::Markdown => "markdown",
+            Self::Memory => "memory",
+        }
+    }
+
+    /// Reads a name, in any case.
+    pub fn parse(name: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|t| name.eq_ignore_ascii_case(t.name().as_bytes()))
+    }
+}
+
 /// What a key holds. A small collection is one allocation reached from here; what
 /// would not fit in the size of a string is boxed, as every key pays for the
 /// largest.
@@ -279,17 +334,17 @@ pub enum Value {
 const _: () = assert!(size_of::<Object>() == 32);
 
 impl Value {
-    /// The name `TYPE` replies with.
-    pub fn type_name(&self) -> &'static str {
+    /// Which type it is.
+    pub fn kind(&self) -> Type {
         match self {
-            Self::Str(_) => "string",
-            Self::Hash(_) => "hash",
-            Self::List(_) => "list",
-            Self::Set(_) => "set",
-            Self::ZSet(_) => "zset",
-            Self::Stream(_) => "stream",
-            Self::Markdown(_) => "markdown",
-            Self::Memory(_) => "memory",
+            Self::Str(_) => Type::String,
+            Self::Hash(_) => Type::Hash,
+            Self::List(_) => Type::List,
+            Self::Set(_) => Type::Set,
+            Self::ZSet(_) => Type::ZSet,
+            Self::Stream(_) => Type::Stream,
+            Self::Markdown(_) => Type::Markdown,
+            Self::Memory(_) => Type::Memory,
         }
     }
 

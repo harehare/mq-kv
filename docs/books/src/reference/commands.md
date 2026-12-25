@@ -20,6 +20,9 @@
 `EXPIRE` and its variants take `NX`, `XX`, `GT` and `LT`. `HSCAN`, `SSCAN` and `ZSCAN`
 return a key of up to 128 entries in one reply, and a larger one in parts.
 
+`SCAN` takes `MATCH`, `COUNT` and `TYPE`, which is one of `string`, `hash`, `list`, `set`,
+`zset`, `stream`, `markdown` and `memory`.
+
 `SET ... IFEQ old` writes only if the key holds `old`, and `DELIFEQ key old` deletes only
 if it does. `ZADD` takes `NX`, `XX`, `GT`, `LT`, `CH` and `INCR`. Patterns for `KEYS`,
 `SCAN`, subscriptions and ACLs take `*`, `?`, `[a-z]`, `[^a]` and `\` escapes.

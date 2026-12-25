@@ -1,6 +1,6 @@
 use super::table::KeyCmd;
 use super::{Context, Error, Result, TimeBase, TimeUnit, parse_int};
-use crate::db::Bytes;
+use crate::db::{Bytes, Type};
 use crate::glob;
 use crate::resp::Reply;
 
@@ -13,7 +13,7 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
             [_, key] => {
                 ctx.expire_if_due(key);
                 Ok(Reply::Simple(
-                    ctx.db.value(key).map_or("none", |v| v.type_name()),
+                    ctx.db.value(key).map_or("none", |v| v.kind().name()),
                 ))
             }
             _ => Err(Error::Arity),
@@ -149,7 +149,7 @@ fn all_keys(ctx: &Context, pattern: &[u8]) -> Reply {
     Reply::Array(keys.into_iter().map(Reply::Bulk).collect())
 }
 
-/// `SCAN cursor [MATCH pattern] [COUNT count]`
+/// `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]`
 fn scan(ctx: &Context, args: &[Bytes]) -> Result {
     let Some(cursor) = args.get(1) else {
         return Err(Error::Arity);
@@ -161,6 +161,7 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
         .ok_or(Error::Other("ERR invalid cursor"))?;
     let mut pattern = None;
     let mut count = 10;
+    let mut wanted = None;
 
     for option in args[2..].chunks(2) {
         let [name, value] = option else {
@@ -174,6 +175,11 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
                 n if n > 0 => n as usize,
                 _ => return Err(Error::Syntax),
             };
+        } else if name.eq_ignore_ascii_case(b"TYPE") {
+            wanted = Some(Type::parse(value).ok_or_else(|| {
+                let value = String::from_utf8_lossy(value);
+                Error::Named(format!("ERR unknown type name '{value}'"))
+            })?);
         } else {
             return Err(Error::Syntax);
         }
@@ -184,10 +190,13 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
 
     // Bounds the work on a sparse table.
     for _ in 0..count.saturating_mul(10) {
-        cursor = ctx.db.dict.scan(cursor, |k, _| {
+        cursor = ctx.db.dict.scan(cursor, |k, object| {
             seen += 1;
 
-            if pattern.is_none_or(|p| glob::matches(p, k)) && !ctx.db.is_expired(k, ctx.now) {
+            if pattern.is_none_or(|p| glob::matches(p, k))
+                && wanted.is_none_or(|t| object.value.kind() == t)
+                && !ctx.db.is_expired(k, ctx.now)
+            {
                 keys.push(Reply::Bulk(k.to_vec()));
             }
         });
