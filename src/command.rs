@@ -15,6 +15,7 @@ pub mod script;
 /// The commands that recreate a memory.
 pub(crate) use recall::dump as dump_memory;
 mod set;
+pub(crate) mod sort;
 mod stream;
 mod string;
 pub mod table;
@@ -513,6 +514,7 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::Set(c) => set::execute(ctx, c, args),
         Command::ZSet(c) => zset::execute(ctx, c, args),
         Command::Stream(c) => stream::execute(ctx, c, args),
+        Command::Sort(c) => sort::execute(ctx, c, args),
         Command::Inspect(c) => inspect::execute(ctx, c, args),
         Command::Bitmap(c) => bits::execute(ctx, c, args),
         Command::Markdown(c) => markdown::execute(ctx, c, args),

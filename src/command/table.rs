@@ -1,6 +1,7 @@
 //! Every command, as a type, with what the server needs to know before running
 //! it. Modules match their commands exhaustively, so none can be forgotten.
 
+use super::sort;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -46,6 +47,8 @@ pub enum Keys {
     Second,
     /// Every argument after the first.
     AllFromSecond,
+    /// The first argument, and where `STORE` says.
+    Sorted,
     /// The first half of what follows `STREAMS`.
     Streams,
 }
@@ -221,6 +224,11 @@ impl Spec {
             Keys::AllFromSecond => {
                 skip = 2;
                 usize::MAX
+            }
+            Keys::Sorted => {
+                let options = args.get(2..).map(sort::Options::parse);
+                destination = options.and_then(Result::ok).and_then(|o| o.store);
+                1
             }
             Keys::Second => {
                 skip = 2;
@@ -598,6 +606,10 @@ commands! {
     Inspect(InspectCmd) {
         Object = "OBJECT": read(-2).keys(Keys::Second),
         MemoryOf = "MEMORY": read(-2).keys(Keys::Second),
+    }
+    Sort(SortCmd) {
+        Sort = "SORT": write(-2).keys(Keys::Sorted).grows(),
+        SortRo = "SORT_RO": read(-2),
     }
     Markdown(MarkdownCmd) {
         Set = "MD.SET": write(3).grows(),

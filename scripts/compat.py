@@ -961,6 +961,65 @@ MEMORY NOPE
 MEMORY USAGE os SAMPLES
 MEMORY USAGE os SAMPLES -1
 MEMORY USAGE os NOPE 1
+RPUSH sl 3 1 2 10 -5 2.5
+SORT sl
+SORT sl DESC
+SORT sl ALPHA
+SORT sl ALPHA DESC
+SORT sl LIMIT 1 2
+SORT sl LIMIT 1 -1
+SORT sl LIMIT 10 2
+SORT sl LIMIT -3 2
+SORT sl LIMIT 2 0
+SORT sl LIMIT 1
+SORT sl BY nosort
+SORT sl BY nosort DESC
+SORT sl BY nosort DESC LIMIT 1 2
+SADD ss c a b
+SORT ss
+SORT ss ALPHA
+SORT ss BY nosort STORE ssd
+LRANGE ssd 0 -1
+ZADD sz 3 3 1 10 2 2
+SORT sz
+SORT sz BY nosort
+SORT sz BY nosort DESC
+SORT sz BY nosort LIMIT 1 1
+SET w_1 30
+SET w_2 20
+SET w_3 10
+HSET o_1 n one r 3
+HSET o_2 n two r 1
+HSET o_3 n three r 2
+RPUSH ids 1 2 3 4
+SORT ids BY w_*
+SORT ids BY w_* DESC
+SORT ids BY o_*->r
+SORT ids BY o_*->n ALPHA
+SORT ids BY o_*->n ALPHA DESC
+SORT ids BY o_*->r GET o_*->n
+SORT ids GET # GET o_*->n GET w_*
+SORT ids GET w_*->
+SORT ids GET constant
+SORT ids BY o_*->n
+SORT ids BY none_*
+SORT ids BY w_* LIMIT 1 2 GET #
+SORT ids BY w_* GET o_*->n STORE out
+LRANGE out 0 -1
+TYPE out
+SORT none STORE out
+EXISTS out
+SORT none
+SORT ids STORE out ALPHA
+LRANGE out 0 -1
+SORT k
+SORT ids BOGUS
+SORT ids BY
+SORT ids LIMIT a b
+SORT_RO ids
+SORT_RO ids DESC GET #
+SORT_RO ids STORE out
+SORT
 """.strip().splitlines()
 
 

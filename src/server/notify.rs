@@ -295,6 +295,18 @@ fn events<'a>(
             _ => (Vec::new(), None),
         },
         Command::Inspect(_) => (Vec::new(), None),
+        // What is logged is the list it stored, if it stored or removed one.
+        Command::Sort(_) => {
+            let to = changes.first().and_then(|c| c.get(1));
+            let events = to.map(|to| {
+                if logged(changes, "RPUSH") {
+                    event(LIST, "sortstore", to)
+                } else {
+                    event(GENERIC, "del", to)
+                }
+            });
+            (events.into_iter().collect(), None)
+        }
         Command::Stream(c) => match c {
             X::Xadd => {
                 let mut out = one(STREAM, "xadd");

@@ -1,5 +1,7 @@
 //! Users, their passwords, and which commands and keys each may use.
 
+use crate::command::sort;
+use crate::command::table::Command;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -152,6 +154,10 @@ impl User {
         self.keys.iter().any(|p| matches(p.as_bytes(), key))
     }
 
+    fn allows_every_key(&self) -> bool {
+        self.keys.iter().any(|p| p == "*")
+    }
+
     fn allows_channels(&self, spec: &Spec, args: &[Vec<u8>]) -> bool {
         let names = args.get(1..).unwrap_or_default();
         let covered = |name: &[u8]| self.channels.iter().any(|p| matches(p.as_bytes(), name));
@@ -290,6 +296,13 @@ impl Acl {
             ));
         }
 
+        // Its patterns name keys that cannot be told before it runs.
+        let sorts = matches!(spec.command, Command::Sort(_));
+
+        if sorts && !user.allows_every_key() && sort_reaches_further(args) {
+            return Err("NOPERM BY and GET of SORT need access to all keys".into());
+        }
+
         if !spec.keys(args).all(|k| user.allows_key(k)) {
             return Err("NOPERM No permissions to access a key".into());
         }
@@ -332,4 +345,11 @@ impl Acl {
 
         Ok(acl)
     }
+}
+
+/// Whether a `SORT` asks for more than the keys it names.
+fn sort_reaches_further(args: &[Vec<u8>]) -> bool {
+    let options = args.get(2..).map(sort::Options::parse);
+    // One that does not parse does not run.
+    options.is_some_and(|o| o.is_ok_and(|o| o.reads_other_keys()))
 }

@@ -206,6 +206,15 @@ impl Log {
         });
     }
 
+    /// `RPUSH key value...`
+    pub fn rpush(&mut self, key: &[u8], values: &[Bytes]) {
+        self.push(|| {
+            let mut command = args([b"RPUSH", key]);
+            command.extend_from_slice(values);
+            command
+        });
+    }
+
     /// `XADD key id field value...`
     pub fn xadd(&mut self, key: &[u8], id: StreamId, fields: &[Bytes]) {
         self.push(|| {
