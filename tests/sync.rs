@@ -153,3 +153,29 @@ fn replicas_number_the_stream_as_their_primary_does() {
         }
     }
 }
+
+#[test]
+fn a_late_answer_does_not_keep_a_group_together() {
+    let addr = start(|| Config {
+        group_size: 2,
+        ..Config::default()
+    });
+    let mut c = Client::new(addr);
+    let mut replica = fake_replica(addr);
+    let mut answer = |offset: u64| {
+        replica.send(&format!("REPLCONF ACK {offset}"));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The length of one `PING`.
+    std::thread::sleep(Duration::from_millis(250));
+    answer(14);
+    assert_eq!(c.run("GET k"), "$-1");
+
+    // It arrives now, but answers a `PING` of more than a second ago.
+    std::thread::sleep(Duration::from_millis(1300));
+    answer(14);
+    assert!(c.run("GET k").starts_with("-NOQUORUM"));
+
+    answer(1_000_000_000);
+    assert_eq!(c.run("GET k"), "$-1");
+}

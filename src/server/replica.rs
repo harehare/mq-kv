@@ -185,6 +185,7 @@ impl Store {
             acked: None,
             synced: None,
             heard: None,
+            confirmed: None,
         };
         self.replicas.insert(id, replica);
         None
@@ -206,11 +207,12 @@ impl Store {
             ),
             _ => format!(
                 "role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n\
-                 master_repl_term:{}\r\nmaster_replaced:{}\r\n",
+                 master_repl_term:{}\r\nmaster_replaced:{}\r\nmaster_quorum:{}\r\n",
                 self.replicas.len(),
                 self.offset(),
                 self.terms.data,
-                u8::from(self.is_replaced())
+                u8::from(self.is_replaced()),
+                u8::from(!self.lacks_quorum())
             ),
         }
     }

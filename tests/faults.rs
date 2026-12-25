@@ -15,6 +15,7 @@ struct Node {
     addr: SocketAddr,
     aof: PathBuf,
     process: Option<Child>,
+    options: [&'static str; 2],
 }
 
 impl Node {
@@ -28,13 +29,14 @@ impl Node {
             addr,
             aof: dir.join(name),
             process: None,
+            options: ["--sync-replicas", "1"],
         }
     }
 
     fn start(&mut self, primary: Option<SocketAddr>) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mq-kv"));
         command.arg("--aof").arg(&self.aof);
-        command.args(["--sync-replicas", "1", "--sync-timeout", "5000"]);
+        command.args(self.options).args(["--sync-timeout", "5000"]);
 
         if let Some(primary) = primary {
             command.arg("--replicaof");
@@ -44,6 +46,13 @@ impl Node {
         command.arg(self.addr.to_string()).stderr(Stdio::null());
         self.process = Some(command.spawn().unwrap());
         wait_until(|| std::net::TcpStream::connect(self.addr).is_ok());
+    }
+
+    /// Stops it answering without closing its connections, or lets it go on.
+    fn signal(&self, signal: &str) {
+        let id = self.process.as_ref().unwrap().id().to_string();
+        let status = Command::new("kill").args([signal, &id]).status().unwrap();
+        assert!(status.success());
     }
 
     /// As a crash would, with no chance to tidy up.
@@ -239,5 +248,78 @@ fn a_replaced_primary_takes_no_more_writes() {
     assert_eq!(p.term(), 2);
     b.up();
     write(&p, "after", 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_primary_cut_off_from_its_group_stops_serving() {
+    let dir = temp("cut-off");
+    let mut nodes = ["p", "a", "b"].map(|name| Node::new(&dir, name));
+
+    for node in &mut nodes {
+        node.options = ["--group-size", "3"];
+    }
+
+    let [mut p, mut a, mut b] = nodes;
+    p.start(None);
+    // Alone, it does not know what the others hold.
+    assert!(p.client().run("GET k").starts_with("-NOQUORUM"));
+    a.start(Some(p.addr));
+    b.start(Some(p.addr));
+    a.up();
+    b.up();
+    write(&p, "k", 3);
+
+    // Two of three are enough.
+    a.signal("-STOP");
+    std::thread::sleep(Duration::from_millis(1500));
+    write(&p, "more", 3);
+    assert_has(&p, "k", 3);
+
+    // Their connections stay open, as across a broken network.
+    b.signal("-STOP");
+    let mut client = p.client();
+    client.until("GET k:0", |r| r.starts_with("-NOQUORUM"));
+    assert!(client.run("SET k v").starts_with("-NOQUORUM"));
+    assert_eq!(p.info("master_quorum:").unwrap(), "0");
+
+    b.signal("-CONT");
+    client.until("GET k:0", |r| r == "0");
+    a.signal("-CONT");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_primary_that_was_paused_does_not_answer_with_old_data() {
+    let dir = temp("paused");
+    let mut nodes = ["p", "a", "b"].map(|name| Node::new(&dir, name));
+
+    for node in &mut nodes {
+        node.options = ["--group-size", "3"];
+    }
+
+    let [mut p, mut a, mut b] = nodes;
+    p.start(None);
+    a.start(Some(p.addr));
+    b.start(Some(p.addr));
+    a.up();
+    b.up();
+    let mut before = p.client();
+    before.until("SET k old", |r| r == "+OK");
+
+    // Replaced while it cannot notice.
+    p.signal("-STOP");
+    std::thread::sleep(Duration::from_millis(1200));
+    a.promote();
+    b.follow(&a);
+    b.up();
+    a.client().until("SET k new", |r| r == "+OK");
+
+    before.send("GET k");
+    p.signal("-CONT");
+    assert!(before.read().starts_with("-NOQUORUM"));
+    assert_eq!(a.client().run("GET k"), "new");
     std::fs::remove_dir_all(dir).unwrap();
 }

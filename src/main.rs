@@ -21,7 +21,7 @@ access       --requirepass PASSWORD  --aclfile PATH
 replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
              --repl-tls-ca FILE
              --min-replicas-to-write N  --min-replicas-max-lag SECONDS
-             --sync-replicas N  --sync-timeout MILLIS
+             --sync-replicas N  --sync-timeout MILLIS  --group-size N
 Passwords can also be set with MQKV_PASSWORD and MQKV_PRIMARY_PASSWORD, which
 other users cannot see in `ps`.";
 
@@ -103,6 +103,7 @@ fn run() -> io::Result<()> {
             "--sync-replicas" => {
                 config.sync_replicas = number(&args.next().ok_or_else(usage)?)?;
             }
+            "--group-size" => config.group_size = number(&args.next().ok_or_else(usage)?)?,
             "--sync-timeout" => config.sync_timeout = number(&args.next().ok_or_else(usage)?)?,
             "--replicaof" => {
                 let host = args.next().ok_or_else(usage)?;

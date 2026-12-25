@@ -51,7 +51,7 @@ impl Unsynced {
 impl Store {
     /// Notes what a command just sent to the replicas has written.
     pub(super) fn note_unsynced(&mut self, command: &[Bytes]) {
-        if self.config.sync_replicas == 0 {
+        if self.sync_needed() == 0 {
             return;
         }
 
@@ -85,7 +85,7 @@ impl Store {
     /// The offset that enough replicas have applied. `None` if there are not
     /// enough of them to say.
     fn committed(&self) -> Option<u64> {
-        let needed = self.config.sync_replicas;
+        let needed = self.sync_needed();
 
         if needed == 0 {
             return Some(u64::MAX);
@@ -99,7 +99,7 @@ impl Store {
     /// The offset to reach before the reply to this command may be sent, if it
     /// has to wait. `noted` is `Unsynced::noted` from before it ran.
     pub(super) fn hold_for(&mut self, spec: &Spec, args: &[Bytes], noted: u64) -> Option<u64> {
-        if self.config.sync_replicas == 0 || self.is_replica() {
+        if self.sync_needed() == 0 || self.is_replica() {
             return None;
         }
 
@@ -165,7 +165,7 @@ impl Store {
     /// Whether writes must be refused for want of replicas.
     pub(super) fn lacks_replicas(&self) -> bool {
         // With fewer than `sync-replicas`, a write could not be confirmed.
-        let needed = self.config.min_replicas.max(self.config.sync_replicas);
+        let needed = self.config.min_replicas.max(self.sync_needed());
         needed > 0 && !self.is_replica() && self.good_replicas() < needed
     }
 

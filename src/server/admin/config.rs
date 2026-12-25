@@ -36,6 +36,7 @@ impl Store {
             ("min-replicas-max-lag", c.min_replicas_max_lag.to_string()),
             ("sync-replicas", c.sync_replicas.to_string()),
             ("sync-timeout", c.sync_timeout.to_string()),
+            ("group-size", c.group_size.to_string()),
             (
                 "appendonly",
                 if self.aof.is_some() { "yes" } else { "no" }.into(),
@@ -77,11 +78,22 @@ impl Store {
                 let n = usize::try_from(number()?).ok()?;
                 Box::new(move |s| {
                     // Writes made so far were not tracked.
-                    if s.config.sync_replicas == 0 && n > 0 {
+                    if s.sync_needed() == 0 && n > 0 {
                         s.unsynced.cover_all(s.offset());
                     }
 
                     s.config.sync_replicas = n;
+                })
+            }
+            "group-size" => {
+                let n = usize::try_from(number()?).ok()?;
+                Box::new(move |s| {
+                    // Writes made so far were not tracked.
+                    if s.sync_needed() == 0 && n > 1 {
+                        s.unsynced.cover_all(s.offset());
+                    }
+
+                    s.config.group_size = n;
                 })
             }
             "sync-timeout" => {

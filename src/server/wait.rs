@@ -117,6 +117,11 @@ impl Store {
             {
                 replica.acked = absolute(offset).or(replica.acked);
 
+                if let Some(upto) = replica.acked {
+                    let newest = self.pings.newest(replica.start, upto);
+                    replica.confirmed = newest.or(replica.confirmed);
+                }
+
                 if let [fack, synced] = rest
                     && fack.eq_ignore_ascii_case(b"FACK")
                 {

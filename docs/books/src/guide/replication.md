@@ -62,7 +62,23 @@ keep running meanwhile and replies keep their order. These are `mq-kv`'s own opt
   command gets on timing out.
 - A replica has a write once it is in its memory. Run replicas with
   `--appendfsync always` if it must be on their disks too.
-- A primary that others have replaced still answers reads with its old data.
+- A primary that others have replaced still answers reads with its old data, unless it is
+  in a group; see below.
+
+## Groups
+
+`--group-size 3` on every server says how many there are, the primary included. Then:
+
+- a write is answered once a majority has it, as with `--sync-replicas 1` (2 for a group
+  of 5);
+- a primary serves data only while it is in touch with a majority. Otherwise reads, writes
+  and `EXEC` get `NOQUORUM`, and `master_quorum` in `INFO replication` is 0.
+
+A primary cut off from the others thus stops within about a second, instead of answering
+with old data. In touch means that a replica has applied a `PING` sent in the last second.
+Promotion is still by hand: wait more than a second after the old primary was last
+reachable, or it may still answer reads with old data for the rest of that second.
+Replicas go on serving reads, which may be old.
 
 ## Terms
 

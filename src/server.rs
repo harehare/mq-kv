@@ -11,6 +11,7 @@ mod dispatch;
 mod event_loop;
 mod notify;
 mod pubsub;
+mod quorum;
 mod replica;
 mod resp3;
 mod session;
@@ -79,6 +80,8 @@ pub struct Config {
     /// Replicas that must have a write before anyone hears of it; 0 to not
     /// wait.
     pub sync_replicas: usize,
+    /// Servers in the replication group, this one included, or 0 for none.
+    pub group_size: usize,
     /// Milliseconds a reply is held before its client is closed; 0 means for
     /// ever.
     pub sync_timeout: u64,
@@ -113,6 +116,7 @@ impl Default for Config {
             min_replicas: 0,
             min_replicas_max_lag: 10,
             sync_replicas: 0,
+            group_size: 0,
             sync_timeout: 5000,
             notify: 0,
         }
@@ -130,6 +134,8 @@ struct Replica {
     synced: Option<u64>,
     /// When it last reported.
     heard: Option<u64>,
+    /// When the newest `PING` it has applied was sent.
+    confirmed: Option<std::time::Instant>,
 }
 
 /// The data, its log and everything shared between connections.
@@ -157,6 +163,7 @@ pub struct Store {
     /// How far the data got in a primary's stream, before the current link.
     held: u64,
     terms: term::Terms,
+    pings: quorum::Pings,
     unsynced: sync::Unsynced,
     /// The offset the reply being made must wait for.
     hold: Option<u64>,
@@ -205,6 +212,7 @@ impl Store {
             ask_acks: false,
             held: 0,
             terms: Default::default(),
+            pings: Default::default(),
             unsynced: Default::default(),
             hold: None,
             abandoned: false,
@@ -231,7 +239,7 @@ impl Store {
     /// With `sync-replicas`, holds back reads of data loaded from disk until
     /// replicas have it: some of it may never have reached them.
     pub fn confirm_loaded_data(&mut self) {
-        if self.config.sync_replicas > 0 {
+        if self.sync_needed() > 0 {
             self.unsynced.cover_all(self.offset());
         }
     }
@@ -376,10 +384,16 @@ impl Store {
 
         self.backups.tick(&self.db, now);
 
-        if now.saturating_sub(self.pinged) >= REPLICA_PING_MS {
+        let interval = match self.config.group_size {
+            0 => REPLICA_PING_MS,
+            _ => quorum::PING_MS,
+        };
+
+        if now.saturating_sub(self.pinged) >= interval {
             self.pinged = now;
 
             self.propagate(&vec![b"PING".to_vec()]);
+            self.pings.sent(self.offset());
         }
 
         // An fsync may have finished on a replica since it last reported.

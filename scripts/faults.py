@@ -3,7 +3,9 @@
 every write that was answered, and every value that was read, is on the replica
 promoted in place of a killed primary.
 
-usage: faults.py [ROUNDS] [SEED]   (needs `cargo build --release`)
+usage: faults.py [ROUNDS] [SEED] [--group]   (needs `cargo build --release`)
+
+With --group, servers run with `--group-size 3` instead of `--sync-replicas 1`.
 """
 
 import random
@@ -20,6 +22,7 @@ from compat import connect  # noqa: E402
 
 BINARY = str(Path(__file__).resolve().parent.parent / "target/release/mq-kv")
 PORTS = (6391, 6392, 6393)
+GROUP = "--group" in sys.argv
 
 
 class Node:
@@ -29,7 +32,8 @@ class Node:
         self.process = None
 
     def start(self, primary=None):
-        args = [BINARY, "--aof", self.aof, "--sync-replicas", "1", "--sync-timeout", "1000"]
+        mode = ["--group-size", "3"] if GROUP else ["--sync-replicas", "1"]
+        args = [BINARY, "--aof", self.aof, *mode, "--sync-timeout", "1000"]
         if primary:
             args += ["--replicaof", "127.0.0.1", str(primary.port)]
         args.append(f"127.0.0.1:{self.port}")
@@ -172,7 +176,7 @@ class Cluster:
         # Waits for the replicas, so that the reads below are not held.
         for node in self.replicas():
             up(node)
-        time.sleep(0.1)
+        time.sleep(0.3)
         expected = {**self.traffic.seen, **self.traffic.answered}
         lost = missing(self.primary, expected)
         assert not lost, f"{what}: {len(lost)} of {len(expected)} lost, such as {lost[:3]}"
@@ -233,8 +237,9 @@ class Cluster:
 
 
 def main():
-    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 20
-    seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
+    numbers = [int(arg) for arg in sys.argv[1:] if arg != "--group"]
+    rounds = numbers[0] if numbers else 20
+    seed = numbers[1] if len(numbers) > 1 else random.randrange(1 << 30)
     random.seed(seed)
     print(f"seed {seed}")
     directory = tempfile.mkdtemp(prefix="mq-kv-faults-")

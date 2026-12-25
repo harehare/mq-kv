@@ -165,6 +165,16 @@ impl Store {
             ));
         }
 
+        // What a primary cut off from its group holds may be out of date.
+        let data = matches!(spec.category, Category::Read | Category::Write)
+            || spec.command == Command::Transaction(TransactionCmd::Exec);
+
+        if data && self.lacks_quorum() {
+            return Err(error(
+                "NOQUORUM This primary is not in touch with a majority of its group.",
+            ));
+        }
+
         if spec.category == Category::Write && self.lacks_replicas() {
             return Err(error("NOREPLICAS Not enough good replicas to write."));
         }
