@@ -197,6 +197,9 @@ fn a_replica_restarted_without_its_primary_still_reports_how_far_it_got() {
     r.up();
     write(&p, "k", 20);
     let had = r.offset();
+    // Connecting again takes back what changes no data at the end, such as a
+    // `GETACK`, but nothing from before a write.
+    write(&p, "last", 1);
 
     p.kill();
     r.kill();
