@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::command::table::{COMMANDS, Spec};
+use crate::command::table::{COMMANDS, Command, ConnectionCmd, ServerCmd, Spec};
 use crate::db::now_ms;
 
 /// Arguments and bytes per argument kept in the slow log.
@@ -97,18 +97,22 @@ pub struct Stats {
 }
 
 /// From which argument on there may be a password.
-fn secret_from(command: &str, args: &[Vec<u8>]) -> usize {
+fn secret_from(command: Command, args: &[Vec<u8>]) -> usize {
     match command {
-        "AUTH" | "HELLO" => 1,
-        "ACL" => 3,
-        "CONFIG" if args.iter().any(|a| a.eq_ignore_ascii_case(b"requirepass")) => 2,
+        Command::Connection(ConnectionCmd::Auth | ConnectionCmd::Hello) => 1,
+        Command::Server(ServerCmd::Acl) => 3,
+        Command::Server(ServerCmd::Config)
+            if args.iter().any(|a| a.eq_ignore_ascii_case(b"requirepass")) =>
+        {
+            2
+        }
         _ => usize::MAX,
     }
 }
 
 /// The line `MONITOR` shows for a command.
-pub fn monitor_line(micros: u128, addr: &str, command: &str, args: &[Vec<u8>]) -> String {
-    let secret = secret_from(command, args);
+pub fn monitor_line(micros: u128, addr: &str, spec: &Spec, args: &[Vec<u8>]) -> String {
+    let secret = secret_from(spec.command, args);
     let mut line = format!(
         "{}.{:06} [0 {addr}]",
         micros / 1_000_000,
@@ -142,8 +146,8 @@ pub fn monitor_line(micros: u128, addr: &str, command: &str, args: &[Vec<u8>]) -
 }
 
 /// The part of `args` worth keeping, without any password.
-pub fn summarize(command: &str, args: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let secret_from = secret_from(command, args);
+pub fn summarize(spec: &Spec, args: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let secret_from = secret_from(spec.command, args);
 
     args.iter()
         .take(MAX_ARGS)

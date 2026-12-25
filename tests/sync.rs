@@ -1,6 +1,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use common::{Client, serve, start};
@@ -10,7 +11,7 @@ use mq_kv::server::{Config, Store};
 fn primary(replicas: usize, timeout: u64) -> SocketAddr {
     start(move || Config {
         sync_replicas: replicas,
-        sync_timeout: timeout,
+        sync_timeout: (timeout > 0).then(|| Duration::from_millis(timeout)),
         ..Config::default()
     })
 }
@@ -157,7 +158,7 @@ fn replicas_number_the_stream_as_their_primary_does() {
 #[test]
 fn a_late_answer_does_not_keep_a_group_together() {
     let addr = start(|| Config {
-        group_size: 2,
+        group_size: NonZeroUsize::new(2),
         ..Config::default()
     });
     let mut c = Client::new(addr);

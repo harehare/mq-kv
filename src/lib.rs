@@ -27,6 +27,7 @@ pub mod markdown;
 #[allow(unsafe_code)]
 pub mod memory;
 pub mod pack;
+pub mod position;
 #[allow(unsafe_code)]
 pub mod prefetch;
 #[allow(unsafe_code)]

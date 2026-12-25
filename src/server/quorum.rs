@@ -5,6 +5,7 @@
 //! Counted from when it was sent, not from when the answer came: an answer that
 //! was held up on the way says nothing about now.
 
+use crate::position::Offset;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,10 @@ pub(super) const PING_MS: u64 = 100;
 
 /// The offsets of recent pings and when each was sent, oldest first.
 #[derive(Default)]
-pub(super) struct Pings(VecDeque<(u64, Instant)>);
+pub(super) struct Pings(VecDeque<(Offset, Instant)>);
 
 impl Pings {
-    pub fn sent(&mut self, offset: u64) {
+    pub fn sent(&mut self, offset: Offset) {
         let now = Instant::now();
 
         while self
@@ -33,7 +34,7 @@ impl Pings {
     }
 
     /// When the newest ping within `(after, upto]` was sent.
-    pub fn newest(&self, after: u64, upto: u64) -> Option<Instant> {
+    pub fn newest(&self, after: Offset, upto: Offset) -> Option<Instant> {
         let found = self.0.iter().rev().find(|(offset, _)| *offset <= upto);
         found
             .filter(|(offset, _)| *offset > after)
@@ -45,12 +46,17 @@ impl Store {
     /// Replicas that must have a write before it is answered.
     pub(super) fn sync_needed(&self) -> usize {
         // With this server, more than half of the group.
-        self.config.sync_replicas.max(self.config.group_size / 2)
+        self.config.sync_replicas.max(self.group_majority())
+    }
+
+    /// With this server, what makes more than half of the group.
+    fn group_majority(&self) -> usize {
+        self.config.group_size.map_or(0, |n| n.get() / 2)
     }
 
     /// Whether this is a primary of a group that has lost touch with most of it.
     pub(super) fn lacks_quorum(&self) -> bool {
-        let needed = self.config.group_size / 2;
+        let needed = self.group_majority();
 
         if needed == 0 || self.is_replica() {
             return false;

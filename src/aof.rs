@@ -2,6 +2,7 @@
 
 mod rewrite;
 
+use crate::position::{HistoryId, LogPos, Offset, Term};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -78,11 +79,11 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Position {
     /// The term it was written in.
-    pub term: u64,
+    pub term: Term,
     /// The offset within the primary's stream.
-    pub offset: u64,
+    pub offset: Offset,
     /// Which stream that is. 0 if this is not exact: the data may have more.
-    pub history: u64,
+    pub history: HistoryId,
     /// The size of the file that holds just this much.
     pub size: u64,
 }
@@ -280,12 +281,13 @@ impl Aof {
     pub fn saved_position(&self) -> Option<Position> {
         let text = std::fs::read_to_string(sibling(&self.path, ".position")).ok()?;
         let mut numbers = text.split_whitespace().map(|n| n.parse().ok());
-        let (term, offset) = (numbers.next()??, numbers.next()??);
+        let term = Term::new(numbers.next()??);
+        let offset = Offset::new(numbers.next()??);
         let mut more = || numbers.next().flatten().unwrap_or(0);
         Some(Position {
             term,
             offset,
-            history: more(),
+            history: HistoryId::new(more()),
             size: more(),
         })
     }
@@ -318,7 +320,7 @@ impl Aof {
     }
 
     /// What `save_vote` last wrote.
-    pub fn saved_vote(&self) -> Option<(u64, Option<String>)> {
+    pub fn saved_vote(&self) -> Option<(Term, Option<String>)> {
         let text = std::fs::read_to_string(sibling(&self.path, ".vote")).ok()?;
         let (term, voted) = text.trim_end_matches('\n').split_once(' ')?;
         let voted = (!voted.is_empty()).then(|| voted.to_string());
@@ -327,7 +329,7 @@ impl Aof {
 
     /// Keeps the newest term heard of and the vote in it, synced whatever the
     /// policy, as they are rarely written.
-    pub fn save_vote(&mut self, term: u64, voted: Option<&str>) -> io::Result<()> {
+    pub fn save_vote(&mut self, term: Term, voted: Option<&str>) -> io::Result<()> {
         let temp = sibling(&self.path, ".vote.new");
         let mut file = options().truncate(true).open(&temp)?;
         file.write_all(format!("{term} {}\n", voted.unwrap_or_default()).as_bytes())?;
@@ -442,13 +444,13 @@ impl Aof {
     }
 
     /// Where the next command will end up, counted from opening.
-    pub fn position(&self) -> u64 {
-        self.written.load(Ordering::Acquire) + self.pending.len() as u64
+    pub fn position(&self) -> LogPos {
+        LogPos::new(self.written.load(Ordering::Acquire) + self.pending.len() as u64)
     }
 
     /// The position up to which the log is on disk.
-    pub fn synced(&self) -> u64 {
-        self.synced.load(Ordering::Acquire)
+    pub fn synced(&self) -> LogPos {
+        LogPos::new(self.synced.load(Ordering::Acquire))
     }
 
     /// Bytes in the file.

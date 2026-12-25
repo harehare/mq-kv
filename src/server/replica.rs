@@ -1,5 +1,6 @@
 //! Replication as the event loop sees it, on both sides.
 
+use crate::position::{HistoryId, LogPos, Offset, Term};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,20 +33,20 @@ pub(super) struct Upstream {
     /// Bytes of the stream applied over this connection, as reported.
     count: u64,
     /// The primary's offset that the data goes up to.
-    applied: u64,
+    applied: Offset,
     /// The offset, history and term that the stream says come next.
-    next: (u64, u64, u64),
+    next: (Offset, HistoryId, Term),
     /// The count known to be in the AOF on disk.
     synced: u64,
     /// A count and the AOF position that must be on disk for it.
-    syncing: Option<(u64, u64)>,
+    syncing: Option<(u64, LogPos)>,
     /// A batch of commands has not been acknowledged.
     unacked: bool,
 }
 
 impl Upstream {
     /// The offset the data goes up to.
-    pub fn applied(&self) -> u64 {
+    pub fn applied(&self) -> Offset {
         self.applied
     }
 }
@@ -103,7 +104,7 @@ impl Store {
                 unapplied: (Vec::new(), true),
                 count: 0,
                 applied: self.held,
-                next: (0, 0, 0),
+                next: Default::default(),
                 synced: 0,
                 syncing: None,
                 unacked: false,
@@ -141,7 +142,7 @@ impl Store {
                 self.begin_history();
             }
 
-            self.held = 0;
+            self.held = Offset::default();
             self.primary = None;
             self.upstream = None;
             return Reply::ok();
@@ -167,10 +168,11 @@ impl Store {
         // `SYNC [term [member [history offset]]]`: the newest term the replica knows
         // of, and where its data ends.
         let number = |at: usize| args.get(at).map(|arg| parse(arg));
-        let theirs = number(1).unwrap_or(Some(0));
+        let theirs = number(1).unwrap_or(Some(0)).map(Term::new);
         let member = args.get(2).filter(|m| !m.is_empty());
         let member = member.map(|m| String::from_utf8_lossy(m).into_owned());
-        let place = number(3).flatten().zip(number(4).flatten());
+        let history = number(3).flatten().map(HistoryId::new);
+        let place = history.zip(number(4).flatten().map(Offset::new));
         let Some(theirs) = theirs else {
             return Some(Reply::Error("ERR invalid term".into()));
         };
@@ -231,7 +233,7 @@ impl Store {
             copying,
             // As the offset only jumps ahead, what it counts of older histories stays
             // below where the present one begins.
-            start: self.offset.saturating_sub(counted),
+            start: self.offset.back(counted),
             acked: None,
             synced: None,
             heard: None,
@@ -263,7 +265,7 @@ impl Store {
                 text(host),
                 number(port.into()),
                 text(state),
-                number(self.data_position().1),
+                number(self.data_position().1.get()),
             ]);
         }
 
@@ -277,12 +279,12 @@ impl Store {
             Reply::Array(vec![
                 text(&host),
                 text(&port.to_string()),
-                text(&replica.acked.unwrap_or(0).to_string()),
+                text(&replica.acked.unwrap_or_default().to_string()),
             ])
         });
         Reply::Array(vec![
             text("master"),
-            number(self.offset()),
+            number(self.offset().get()),
             Reply::Array(replicas.collect()),
         ])
     }
@@ -465,10 +467,10 @@ impl Store {
         };
 
         match what {
-            b"OFFSET" => upstream.next.0 = value,
-            b"HISTORY" => upstream.next.1 = value,
+            b"OFFSET" => upstream.next.0 = Offset::new(value),
+            b"HISTORY" => upstream.next.1 = HistoryId::new(value),
             b"TERM" => {
-                upstream.next.2 = value;
+                upstream.next.2 = Term::new(value);
 
                 // During a copy it is taken on at the end.
                 if upstream.up {

@@ -10,6 +10,8 @@
 //! than the lease of `quorum.rs`, so an old primary has stopped answering before
 //! there can be a new one.
 
+use crate::position::{Offset, Term};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -43,7 +45,7 @@ struct Answer {
     purpose: Purpose,
     yes: bool,
     /// The newest term the other has heard of.
-    term: u64,
+    term: Term,
 }
 
 /// This server's place among the others.
@@ -98,7 +100,7 @@ impl Group {
     }
 }
 
-fn number(arg: &[u8]) -> Option<u64> {
+fn number<T: std::str::FromStr>(arg: &[u8]) -> Option<T> {
     std::str::from_utf8(arg).ok()?.parse().ok()
 }
 
@@ -133,7 +135,7 @@ impl Store {
             return Err("a group needs --aof, to remember votes".into());
         }
 
-        self.config.group_size = members.len();
+        self.config.group_size = NonZeroUsize::new(members.len());
         let (answer_to, answers) = channel();
         let seed = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), me);
         let now = Instant::now();
@@ -187,7 +189,7 @@ impl Store {
             Purpose::Announcement => args(["LEADER", &heard.to_string(), &group.me]),
             Purpose::Sounding | Purpose::Vote => {
                 let sounding = purpose == Purpose::Sounding;
-                let term = heard + u64::from(sounding);
+                let term = if sounding { heard.next() } else { heard };
                 // Its own vote.
                 group.votes = 1;
                 group.asking = Some(purpose);
@@ -266,7 +268,7 @@ impl Store {
 
     /// Starts a new term and asks for votes in it.
     fn stand(&mut self) {
-        self.hear_of(self.terms.heard + 1);
+        self.hear_of(self.terms.heard.next());
         self.terms.voted = self.group.as_ref().map(|g| g.me.clone());
 
         // A vote that may be forgotten must not count.
@@ -316,8 +318,11 @@ impl Store {
         let [_, term, candidate, data, offset, kind] = args else {
             return Reply::Error("ERR syntax error".into());
         };
-        let (Some(term), Some(data), Some(offset)) = (number(term), number(data), number(offset))
-        else {
+        let (Some(term), Some(data), Some(offset)) = (
+            number::<Term>(term),
+            number::<Term>(data),
+            number::<Offset>(offset),
+        ) else {
             return Reply::Error("ERR syntax error".into());
         };
         let candidate = String::from_utf8_lossy(candidate).into_owned();

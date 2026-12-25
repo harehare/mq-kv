@@ -6,6 +6,7 @@
 //! applied (`REPLCONF ACK`) and fsynced (`FACK`). A client remembers the offset
 //! after its last write, and waits until enough replicas have passed it.
 
+use crate::position::{LogPos, Offset};
 use std::time::{Duration, Instant};
 
 use super::backlog::is_quiet;
@@ -19,8 +20,8 @@ use crate::resp::{self, Args, Reply};
 /// Where the numbering of a new primary's stream begins: later than that of any
 /// primary before it, so that a replica left with an old one never looks ahead.
 /// It moves on by about a million a millisecond, more than is ever written.
-pub(super) fn first_offset() -> u64 {
-    now_ms() << 20
+pub(super) fn first_offset() -> Offset {
+    Offset::new(now_ms() << 20)
 }
 
 /// What a client waits for.
@@ -35,8 +36,8 @@ pub(super) struct Wait {
 /// How far a client's writes go, on the wire and in the AOF.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Written {
-    offset: u64,
-    aof: u64,
+    offset: Offset,
+    aof: LogPos,
 }
 
 fn error(message: &str) -> Reply {
@@ -87,7 +88,7 @@ impl Store {
     }
 
     /// The bytes sent to replicas so far.
-    pub(super) fn offset(&self) -> u64 {
+    pub(super) fn offset(&self) -> Offset {
         self.offset
     }
 
@@ -95,7 +96,10 @@ impl Store {
     pub(super) fn position(&self) -> Written {
         Written {
             offset: self.offset,
-            aof: self.aof.as_ref().map_or(0, |a| a.position()),
+            aof: self
+                .aof
+                .as_ref()
+                .map_or_else(LogPos::default, |a| a.position()),
         }
     }
 

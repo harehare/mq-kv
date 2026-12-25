@@ -23,8 +23,10 @@ mod term;
 mod transaction;
 mod wait;
 
+use crate::position::{HistoryId, Offset};
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,55 +57,62 @@ const CRON_EXPIRE_BUDGET: Duration = Duration::from_millis(1);
 const CRON_REHASH_BUDGET: Duration = Duration::from_millis(1);
 const REPLICA_PING_MS: u64 = 1000;
 
+/// A duration as the clocks here count.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Settings of a server.
 pub struct Config {
     /// Password of the `default` user.
     pub password: Option<String>,
-    /// Bytes; 0 means no limit.
-    pub max_memory: usize,
+    /// Bytes; `None` means no limit.
+    pub max_memory: Option<NonZeroUsize>,
     /// What to evict at `maxmemory`.
     pub policy: Policy,
     /// Set to serve TLS only.
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Most clients connected at once.
     pub max_clients: usize,
-    /// Seconds before an idle client is closed; 0 means never.
-    pub idle_timeout: u64,
+    /// How long a client may be idle before it is closed; `None` for ever.
+    pub idle_timeout: Option<Duration>,
     /// Keys from which on commands sent together have theirs loaded at once.
     /// Fewer fit the CPU's cache, where that only costs time.
     pub prefetch_from: usize,
-    /// Microseconds that make a command slow; negative turns the log off.
-    pub slower_than: i64,
+    /// What makes a command slow; `None` turns the log off.
+    pub slower_than: Option<Duration>,
     /// Slow commands remembered.
     pub slowlog_max: usize,
-    /// Bytes from which a command is logged for what it was sent with, or -1.
-    pub request_larger_than: i64,
+    /// Bytes from which a command is logged for what it was sent with; `None`
+    /// turns the log off.
+    pub request_larger_than: Option<u64>,
     /// Entries of that log.
     pub large_request_max: usize,
-    /// Bytes from which a command is logged for its reply, or -1.
-    pub reply_larger_than: i64,
+    /// Bytes from which a command is logged for its reply; `None` turns the log
+    /// off.
+    pub reply_larger_than: Option<u64>,
     /// Entries of that log.
     pub large_reply_max: usize,
-    /// Milliseconds from which the latency monitor notes something, or 0.
-    pub latency_threshold: u64,
+    /// From how long on the latency monitor notes something; `None` turns it off.
+    pub latency_threshold: Option<Duration>,
     /// Where `ACL SAVE` writes.
     pub acl_file: Option<PathBuf>,
     /// How to authenticate to a primary.
     pub primary: Credentials,
     /// Writes are refused with fewer replicas answering; 0 to not check.
     pub min_replicas: usize,
-    /// Seconds without a report after which a replica does not count.
-    pub min_replicas_max_lag: u64,
+    /// How long without a report before a replica does not count; `None` for
+    /// ever.
+    pub min_replicas_max_lag: Option<Duration>,
     /// Replicas that must have a write before anyone hears of it; 0 to not
     /// wait.
     pub sync_replicas: usize,
     /// Bytes of the replication stream kept for replicas that were away.
     pub backlog_size: usize,
-    /// Servers in the replication group, this one included, or 0 for none.
-    pub group_size: usize,
-    /// Milliseconds a reply is held before its client is closed; 0 means for
-    /// ever.
-    pub sync_timeout: u64,
+    /// Servers in the replication group, this one included, if in one.
+    pub group_size: Option<NonZeroUsize>,
+    /// How long a reply is held before its client is closed; `None` for ever.
+    pub sync_timeout: Option<Duration>,
     /// Which keyspace events to publish, as bits; 0 for none. Set with
     /// [`Config::set_notify`].
     pub notify: u16,
@@ -123,27 +132,27 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             password: None,
-            max_memory: 0,
+            max_memory: None,
             policy: Policy::default(),
             tls: None,
             max_clients: 10_000,
-            idle_timeout: 0,
+            idle_timeout: None,
             prefetch_from: 200_000,
-            slower_than: 10_000,
+            slower_than: Some(Duration::from_millis(10)),
             slowlog_max: 128,
-            request_larger_than: 1024 * 1024,
+            request_larger_than: Some(1024 * 1024),
             large_request_max: 128,
-            reply_larger_than: 1024 * 1024,
+            reply_larger_than: Some(1024 * 1024),
             large_reply_max: 128,
-            latency_threshold: 0,
+            latency_threshold: None,
             acl_file: None,
             primary: Credentials::default(),
             min_replicas: 0,
-            min_replicas_max_lag: 10,
+            min_replicas_max_lag: Some(Duration::from_secs(10)),
             sync_replicas: 0,
             backlog_size: 32 * 1024 * 1024,
-            group_size: 0,
-            sync_timeout: 5000,
+            group_size: None,
+            sync_timeout: Some(Duration::from_secs(5)),
             notify: 0,
         }
     }
@@ -154,10 +163,10 @@ struct Replica {
     /// The initial copy, until it is finished.
     copying: Option<copy::Copying>,
     /// The offset from which it counts what it has applied.
-    start: u64,
+    start: Offset,
     /// The offsets it has applied and fsynced, once it says.
-    acked: Option<u64>,
-    synced: Option<u64>,
+    acked: Option<Offset>,
+    synced: Option<Offset>,
     /// When it last reported.
     heard: Option<u64>,
     /// When the newest `PING` it has applied was sent.
@@ -189,11 +198,11 @@ pub struct Store {
     watchers: HashMap<Vec<u8>, Vec<ClientId>>,
     replicas: HashMap<ClientId, Replica>,
     /// Numbers the bytes sent to replicas.
-    offset: u64,
+    offset: Offset,
     /// Someone started waiting for replicas, which should report.
     ask_acks: bool,
     /// How far the data got in a primary's stream, before the current link.
-    held: u64,
+    held: Offset,
     terms: term::Terms,
     /// What was last written to disk.
     saved: Position,
@@ -205,7 +214,7 @@ pub struct Store {
     pings: quorum::Pings,
     unsynced: sync::Unsynced,
     /// The offset the reply being made must wait for.
-    hold: Option<u64>,
+    hold: Option<Offset>,
     /// Held replies will never be confirmed.
     abandoned: bool,
     primary: Option<(String, u16)>,
@@ -251,7 +260,7 @@ impl Store {
             replicas: HashMap::new(),
             offset: wait::first_offset(),
             ask_acks: false,
-            held: 0,
+            held: Offset::default(),
             terms: Default::default(),
             saved: Position::default(),
             backlog: None,
@@ -281,7 +290,7 @@ impl Store {
             self.terms.heard = position.term;
 
             // Otherwise it stopped between writing the one and the other.
-            if position.history != 0 && position.size == aof.size() {
+            if position.history != HistoryId::default() && position.size == aof.size() {
                 self.offset = position.offset;
                 self.backlog = Some(backlog::Backlog::new(
                     position.history,
@@ -325,7 +334,11 @@ impl Store {
 
     /// Evicts until under the limit. `false` if that was not possible.
     fn free_memory(&mut self) -> bool {
-        while self.config.max_memory > 0 && self.used_memory() > self.config.max_memory {
+        let Some(limit) = self.config.max_memory else {
+            return true;
+        };
+
+        while self.used_memory() > limit.get() {
             let now = now_ms();
 
             let Some(key) = eviction::victim(&mut self.db, self.config.policy, now) else {
@@ -467,8 +480,8 @@ impl Store {
         }
 
         let interval = match self.config.group_size {
-            0 => REPLICA_PING_MS,
-            _ => quorum::PING_MS,
+            None => REPLICA_PING_MS,
+            Some(_) => quorum::PING_MS,
         };
 
         if now.saturating_sub(self.pinged) >= interval {
@@ -487,11 +500,9 @@ impl Store {
     }
 
     fn close_idle(&mut self, now: u64) {
-        let timeout = self.config.idle_timeout.saturating_mul(1000);
-
-        if timeout == 0 {
+        let Some(timeout) = self.config.idle_timeout.map(millis) else {
             return;
-        }
+        };
 
         for (id, session) in &self.sessions {
             // Replicas, subscribers and blocked clients are quiet by design.

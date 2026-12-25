@@ -1,6 +1,8 @@
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use mq_kv::acl::Acl;
 use mq_kv::aof::{Aof, AutoRewrite, Fsync};
@@ -34,6 +36,18 @@ fn bytes(text: &str) -> io::Result<usize> {
 fn number<T: std::str::FromStr>(text: &str) -> io::Result<T> {
     text.parse()
         .map_err(|_| io::Error::other(format!("invalid number '{text}'")))
+}
+
+/// A time, where 0 means none.
+fn time(text: &str, unit: fn(u64) -> Duration) -> io::Result<Option<Duration>> {
+    let n: u64 = number(text)?;
+    Ok((n > 0).then(|| unit(n)))
+}
+
+/// A number, where a negative one means none.
+fn limit(text: &str) -> io::Result<Option<u64>> {
+    let n: i64 = number(text)?;
+    Ok(u64::try_from(n).ok())
 }
 
 fn run() -> io::Result<()> {
@@ -72,16 +86,22 @@ fn run() -> io::Result<()> {
                 let value = args.next().ok_or_else(usage)?;
                 auto.percentage = value.parse().map_err(io::Error::other)?;
             }
-            "--maxmemory" => config.max_memory = bytes(&args.next().ok_or_else(usage)?)?,
+            "--maxmemory" => {
+                config.max_memory = NonZeroUsize::new(bytes(&args.next().ok_or_else(usage)?)?);
+            }
             "--maxmemory-policy" => {
                 let value = args.next().ok_or_else(usage)?;
                 config.policy = value.parse::<Policy>().map_err(io::Error::other)?;
             }
             "--requirepass" => config.password = Some(args.next().ok_or_else(usage)?),
             "--maxclients" => config.max_clients = number(&args.next().ok_or_else(usage)?)?,
-            "--timeout" => config.idle_timeout = number(&args.next().ok_or_else(usage)?)?,
+            "--timeout" => {
+                let value = args.next().ok_or_else(usage)?;
+                config.idle_timeout = time(&value, Duration::from_secs)?;
+            }
             "--slowlog-log-slower-than" => {
-                config.slower_than = number(&args.next().ok_or_else(usage)?)?;
+                let value = args.next().ok_or_else(usage)?;
+                config.slower_than = limit(&value)?.map(Duration::from_micros);
             }
             "--slowlog-max-len" => {
                 config.slowlog_max = number(&args.next().ok_or_else(usage)?)?;
@@ -101,7 +121,8 @@ fn run() -> io::Result<()> {
                 config.min_replicas = number(&args.next().ok_or_else(usage)?)?;
             }
             "--min-replicas-max-lag" => {
-                config.min_replicas_max_lag = number(&args.next().ok_or_else(usage)?)?;
+                let value = args.next().ok_or_else(usage)?;
+                config.min_replicas_max_lag = time(&value, Duration::from_secs)?;
             }
             "--sync-replicas" => {
                 config.sync_replicas = number(&args.next().ok_or_else(usage)?)?;
@@ -114,8 +135,13 @@ fn run() -> io::Result<()> {
                 group = Some(value.split(',').map(String::from).collect::<Vec<_>>());
             }
             "--group-me" => group_me = Some(args.next().ok_or_else(usage)?),
-            "--group-size" => config.group_size = number(&args.next().ok_or_else(usage)?)?,
-            "--sync-timeout" => config.sync_timeout = number(&args.next().ok_or_else(usage)?)?,
+            "--group-size" => {
+                config.group_size = NonZeroUsize::new(number(&args.next().ok_or_else(usage)?)?);
+            }
+            "--sync-timeout" => {
+                let value = args.next().ok_or_else(usage)?;
+                config.sync_timeout = time(&value, Duration::from_millis)?;
+            }
             "--replicaof" => {
                 let host = args.next().ok_or_else(usage)?;
                 primary = Some((host, number(&args.next().ok_or_else(usage)?)?));

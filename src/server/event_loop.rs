@@ -1,5 +1,6 @@
 //! Sockets and their buffers.
 
+use crate::position::Offset;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ const MAX_UNAUTHENTICATED_BUFFER: usize = 64 * 1024;
 /// Replies from `start` on wait for `offset`.
 struct Hold {
     start: usize,
-    offset: u64,
+    offset: Offset,
     since: u64,
 }
 
@@ -73,7 +74,7 @@ impl Connection {
     }
 
     /// Holds back what is in `output` from `start` until `offset` is reached.
-    fn hold(&mut self, start: usize, offset: u64) {
+    fn hold(&mut self, start: usize, offset: Offset) {
         // An earlier hold that reaches as far covers this one.
         if self.holds.back().is_none_or(|h| h.offset < offset) {
             let since = now_ms();
@@ -86,7 +87,7 @@ impl Connection {
     }
 
     /// Lets go of what waited for offsets up to `committed`.
-    fn release(&mut self, committed: u64) {
+    fn release(&mut self, committed: Offset) {
         while self.holds.pop_front_if(|h| h.offset <= committed).is_some() {}
     }
 

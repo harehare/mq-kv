@@ -2,6 +2,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use mq_kv::server::{Config, Store};
@@ -103,7 +104,7 @@ fn requires_the_password() {
 fn a_full_server_refuses_writes_but_still_deletes() {
     // The test process's own memory already exceeds one byte.
     let addr = start_store(Config {
-        max_memory: 1,
+        max_memory: NonZeroUsize::new(1),
         ..Config::default()
     });
     let mut c = BufReader::new(connect(addr));

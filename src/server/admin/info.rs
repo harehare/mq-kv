@@ -28,7 +28,7 @@ impl Store {
         format!(
             "used_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\n",
             self.used_memory(),
-            self.config.max_memory,
+            self.config.max_memory.map_or(0, |n| n.get()),
             self.config.policy.name()
         )
     }

@@ -49,7 +49,7 @@ fn every_command_in_the_table_exists() {
 fn connection_limit_and_idle_timeout() {
     let addr = start(|| Config {
         max_clients: 1,
-        idle_timeout: 1,
+        idle_timeout: Some(Duration::from_secs(1)),
         ..Config::default()
     });
     let mut first = Client::new(addr);

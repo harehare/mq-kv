@@ -8,9 +8,10 @@
 //! those keys. Commands keep running; only the sending waits, so the order of
 //! replies and pipelining are as ever.
 
+use crate::position::Offset;
 use std::collections::{HashMap, VecDeque};
 
-use super::Store;
+use super::{Store, millis};
 use crate::command::table::{self, Category, Command, KeyCmd, Spec, TransactionCmd};
 use crate::db::{Bytes, now_ms};
 
@@ -18,25 +19,25 @@ use crate::db::{Bytes, now_ms};
 #[derive(Default)]
 pub(super) struct Unsynced {
     /// The offset that must be reached for each key written.
-    keys: HashMap<Bytes, u64>,
+    keys: HashMap<Bytes, Offset>,
     /// The same, oldest first, to forget them in order.
-    order: VecDeque<(u64, Bytes)>,
+    order: VecDeque<(Offset, Bytes)>,
     /// Set by a write that names no key, such as `FLUSHALL`: it covers all.
-    all: Option<u64>,
+    all: Option<Offset>,
     /// The offset of the newest of them.
-    latest: Option<u64>,
+    latest: Option<Offset>,
     /// Writes noted so far, to tell whether a command made one.
     pub noted: u64,
 }
 
 impl Unsynced {
     /// Treats everything up to `offset` as not yet confirmed.
-    pub fn cover_all(&mut self, offset: u64) {
+    pub fn cover_all(&mut self, offset: Offset) {
         self.all = Some(offset);
         self.latest = Some(offset);
     }
 
-    fn forget(&mut self, committed: u64) {
+    fn forget(&mut self, committed: Offset) {
         while let Some((offset, key)) = self.order.pop_front_if(|(o, _)| *o <= committed) {
             if self.keys.get(&key) == Some(&offset) {
                 self.keys.remove(&key);
@@ -84,21 +85,21 @@ impl Store {
 
     /// The offset that enough replicas have applied. `None` if there are not
     /// enough of them to say.
-    fn committed(&self) -> Option<u64> {
+    fn committed(&self) -> Option<Offset> {
         let needed = self.sync_needed();
 
         if needed == 0 {
-            return Some(u64::MAX);
+            return Some(Offset::MAX);
         }
 
-        let mut acked: Vec<u64> = self.replicas.values().filter_map(|r| r.acked).collect();
+        let mut acked: Vec<Offset> = self.replicas.values().filter_map(|r| r.acked).collect();
         acked.sort_unstable_by(|a, b| b.cmp(a));
         acked.get(needed - 1).copied()
     }
 
     /// The offset to reach before the reply to this command may be sent, if it
     /// has to wait. `noted` is `Unsynced::noted` from before it ran.
-    pub(super) fn hold_for(&mut self, spec: &Spec, args: &[Bytes], noted: u64) -> Option<u64> {
+    pub(super) fn hold_for(&mut self, spec: &Spec, args: &[Bytes], noted: u64) -> Option<Offset> {
         if self.sync_needed() == 0 || self.is_replica() {
             return None;
         }
@@ -137,27 +138,27 @@ impl Store {
     }
 
     /// Forgets what has been confirmed, returning how far that is.
-    pub(super) fn advance_committed(&mut self) -> Option<u64> {
+    pub(super) fn advance_committed(&mut self) -> Option<Offset> {
         let committed = self.committed()?;
         self.unsynced.forget(committed);
         Some(committed)
     }
 
     /// Takes the offset the last reply must wait for.
-    pub(super) fn take_hold(&mut self) -> Option<u64> {
+    pub(super) fn take_hold(&mut self) -> Option<Offset> {
         self.hold.take()
     }
 
     /// Replicas that have reported within `min-replicas-max-lag`.
     pub(super) fn good_replicas(&self) -> usize {
-        let lag = self.config.min_replicas_max_lag.saturating_mul(1000);
+        let lag = self.config.min_replicas_max_lag.map(millis);
         let now = now_ms();
 
         self.replicas
             .values()
             .filter(|r| {
                 r.heard
-                    .is_some_and(|at| lag == 0 || now.saturating_sub(at) <= lag)
+                    .is_some_and(|at| lag.is_none_or(|lag| now.saturating_sub(at) <= lag))
             })
             .count()
     }
@@ -171,8 +172,8 @@ impl Store {
 
     /// Whether a client's held replies have been given up on.
     pub(super) fn sync_timed_out(&self, since: u64) -> bool {
-        let timeout = self.config.sync_timeout;
-        timeout > 0 && now_ms().saturating_sub(since) >= timeout
+        let timeout = self.config.sync_timeout.map(millis);
+        timeout.is_some_and(|timeout| now_ms().saturating_sub(since) >= timeout)
     }
 
     /// Held replies can no longer be confirmed, so their clients are closed.

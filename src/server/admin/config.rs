@@ -1,6 +1,9 @@
 //! `CONFIG`. Changes last until restart, and paths cannot be changed from the
 //! network.
 
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
 use super::{Store, bulk, error, subcommand, text};
 use crate::db::Bytes;
 use crate::eviction::Policy;
@@ -21,49 +24,78 @@ pub fn parse_bytes(text: &str) -> Option<usize> {
     number.parse::<usize>().ok()?.checked_mul(unit)
 }
 
+// How `CONFIG` spells what is not set.
+
+fn size(n: Option<NonZeroUsize>) -> usize {
+    n.map_or(0, NonZeroUsize::get)
+}
+
+fn seconds(time: Option<Duration>) -> String {
+    time.map_or(0, |d| d.as_secs()).to_string()
+}
+
+fn signed(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "-1".to_string(), |n| n.to_string())
+}
+
+fn micros(time: Option<Duration>) -> String {
+    time.map_or_else(|| "-1".to_string(), |d| d.as_micros().to_string())
+}
+
+/// A time, where 0 means none.
+fn time(n: u64, unit: fn(u64) -> Duration) -> Option<Duration> {
+    (n > 0).then(|| unit(n))
+}
+
+/// A number, where a negative one means none.
+fn limit(text: &str) -> Option<Option<u64>> {
+    let n: i64 = text.parse().ok()?;
+    Some(u64::try_from(n).ok())
+}
+
 impl Store {
     fn parameters(&self) -> Vec<(&'static str, String)> {
         let c = &self.config;
         let mut out = vec![
-            ("maxmemory", c.max_memory.to_string()),
+            ("maxmemory", size(c.max_memory).to_string()),
             ("maxmemory-policy", c.policy.name().to_string()),
             ("maxclients", c.max_clients.to_string()),
-            ("timeout", c.idle_timeout.to_string()),
-            ("slowlog-log-slower-than", c.slower_than.to_string()),
+            ("timeout", seconds(c.idle_timeout)),
+            ("slowlog-log-slower-than", micros(c.slower_than)),
             ("slowlog-max-len", c.slowlog_max.to_string()),
-            (
-                "commandlog-execution-slower-than",
-                c.slower_than.to_string(),
-            ),
+            ("commandlog-execution-slower-than", micros(c.slower_than)),
             (
                 "commandlog-slow-execution-max-len",
                 c.slowlog_max.to_string(),
             ),
             (
                 "commandlog-request-larger-than",
-                c.request_larger_than.to_string(),
+                signed(c.request_larger_than),
             ),
             (
                 "commandlog-large-request-max-len",
                 c.large_request_max.to_string(),
             ),
-            (
-                "commandlog-reply-larger-than",
-                c.reply_larger_than.to_string(),
-            ),
+            ("commandlog-reply-larger-than", signed(c.reply_larger_than)),
             (
                 "commandlog-large-reply-max-len",
                 c.large_reply_max.to_string(),
             ),
-            ("latency-monitor-threshold", c.latency_threshold.to_string()),
+            (
+                "latency-monitor-threshold",
+                c.latency_threshold.map_or(0, |d| d.as_millis()).to_string(),
+            ),
             ("notify-keyspace-events", notify::describe(c.notify)),
             ("save", String::new()),
             ("min-replicas-to-write", c.min_replicas.to_string()),
-            ("min-replicas-max-lag", c.min_replicas_max_lag.to_string()),
+            ("min-replicas-max-lag", seconds(c.min_replicas_max_lag)),
             ("sync-replicas", c.sync_replicas.to_string()),
             ("repl-backlog-size", c.backlog_size.to_string()),
-            ("sync-timeout", c.sync_timeout.to_string()),
-            ("group-size", c.group_size.to_string()),
+            (
+                "sync-timeout",
+                c.sync_timeout.map_or(0, |d| d.as_millis()).to_string(),
+            ),
+            ("group-size", size(c.group_size).to_string()),
             (
                 "appendonly",
                 if self.aof.is_some() { "yes" } else { "no" }.into(),
@@ -98,7 +130,7 @@ impl Store {
                 Box::new(move |s| s.config.min_replicas = n)
             }
             "min-replicas-max-lag" => {
-                let n = number()?;
+                let n = time(number()?, Duration::from_secs);
                 Box::new(move |s| s.config.min_replicas_max_lag = n)
             }
             "sync-replicas" => {
@@ -125,11 +157,11 @@ impl Store {
                         s.unsynced.cover_all(s.offset());
                     }
 
-                    s.config.group_size = n;
+                    s.config.group_size = NonZeroUsize::new(n);
                 })
             }
             "sync-timeout" => {
-                let n = number()?;
+                let n = time(number()?, Duration::from_millis);
                 Box::new(move |s| s.config.sync_timeout = n)
             }
             "repl-backlog-size" => {
@@ -144,7 +176,7 @@ impl Store {
             }
             "maxmemory" => {
                 let bytes = parse_bytes(value)?;
-                Box::new(move |s| s.config.max_memory = bytes)
+                Box::new(move |s| s.config.max_memory = NonZeroUsize::new(bytes))
             }
             "maxmemory-policy" => {
                 let policy: Policy = value.parse().ok()?;
@@ -155,11 +187,11 @@ impl Store {
                 Box::new(move |s| s.config.max_clients = n)
             }
             "timeout" => {
-                let n = number()?;
+                let n = time(number()?, Duration::from_secs);
                 Box::new(move |s| s.config.idle_timeout = n)
             }
             "slowlog-log-slower-than" | "commandlog-execution-slower-than" => {
-                let n: i64 = value.parse().ok()?;
+                let n = limit(value)?.map(Duration::from_micros);
                 Box::new(move |s| s.config.slower_than = n)
             }
             "slowlog-max-len" | "commandlog-slow-execution-max-len" => {
@@ -170,11 +202,11 @@ impl Store {
                 })
             }
             "commandlog-request-larger-than" => {
-                let n: i64 = value.parse().ok()?;
+                let n = limit(value)?;
                 Box::new(move |s| s.config.request_larger_than = n)
             }
             "commandlog-reply-larger-than" => {
-                let n: i64 = value.parse().ok()?;
+                let n = limit(value)?;
                 Box::new(move |s| s.config.reply_larger_than = n)
             }
             "commandlog-large-request-max-len" => {
@@ -192,7 +224,7 @@ impl Store {
                 })
             }
             "latency-monitor-threshold" => {
-                let n = number()?;
+                let n = time(number()?, Duration::from_millis);
                 Box::new(move |s| s.config.latency_threshold = n)
             }
             "requirepass" => {

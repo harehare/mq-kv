@@ -5,6 +5,7 @@
 //! Each primary writes a history of its own, under an id drawn at random: terms
 //! chosen by hand may repeat, and so could an offset, but not the id.
 
+use crate::position::{HistoryId, Offset, Term};
 use std::collections::VecDeque;
 
 use crate::db::Bytes;
@@ -17,10 +18,10 @@ const MAX_SEGMENTS: usize = 64;
 
 /// What one primary wrote, as far as it is kept.
 struct Segment {
-    id: u64,
-    term: u64,
+    id: HistoryId,
+    term: Term,
     /// The offset of the first byte kept.
-    start: u64,
+    start: Offset,
     len: u64,
 }
 
@@ -34,14 +35,20 @@ pub(super) struct Backlog {
 }
 
 /// An id for a new history. Never 0, which stands for none.
-pub(super) fn new_id() -> u64 {
-    std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0) | 1
+pub(super) fn new_id() -> HistoryId {
+    HistoryId::new(std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0) | 1)
 }
 
 /// Says where in which history the stream is from here on. `TERM` comes last, as
 /// the replica takes them on together then.
-pub(super) fn mark(out: &mut Vec<u8>, id: u64, term: u64, offset: u64) {
-    for (what, value) in [("OFFSET", offset), ("HISTORY", id), ("TERM", term)] {
+pub(super) fn mark(out: &mut Vec<u8>, id: HistoryId, term: Term, offset: Offset) {
+    let marks = [
+        ("OFFSET", offset.get()),
+        ("HISTORY", id.get()),
+        ("TERM", term.get()),
+    ];
+
+    for (what, value) in marks {
         let value = value.to_string().into_bytes();
         resp::encode_command(&[b"REPLCONF".to_vec(), what.into(), value], out);
     }
@@ -53,7 +60,7 @@ pub(super) fn is_quiet(command: &[Bytes]) -> bool {
 }
 
 impl Backlog {
-    pub fn new(id: u64, term: u64, offset: u64, limit: usize) -> Self {
+    pub fn new(id: HistoryId, term: Term, offset: Offset, limit: usize) -> Self {
         let mut new = Self {
             bytes: VecDeque::new(),
             segments: VecDeque::new(),
@@ -65,7 +72,7 @@ impl Backlog {
     }
 
     /// Goes on with another history, on top of the data so far.
-    pub fn begin(&mut self, id: u64, term: u64, offset: u64) {
+    pub fn begin(&mut self, id: HistoryId, term: Term, offset: Offset) {
         self.quiet = 0;
         self.segments.push_back(Segment {
             id,
@@ -85,12 +92,12 @@ impl Backlog {
         &self.segments[self.segments.len() - 1]
     }
 
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> HistoryId {
         self.last().id
     }
 
     /// The offset the stream has reached.
-    pub fn end(&self) -> u64 {
+    pub fn end(&self) -> Offset {
         self.last().start + self.last().len
     }
 
@@ -125,7 +132,7 @@ impl Backlog {
 
     /// Drops pings at the end. A primary cut off from the others goes on pinging,
     /// and would otherwise seem to have something they lack. Returns the new end.
-    pub fn rewind(&mut self) -> u64 {
+    pub fn rewind(&mut self) -> Offset {
         let last = self.segments.len() - 1;
         let cut = self.quiet.min(self.segments[last].len);
         self.segments[last].len -= cut;
@@ -137,7 +144,7 @@ impl Backlog {
     /// What follows `offset` of the history `id`, and how much of that counts as
     /// stream. `None` if it is not kept, or if there is no such place: a primary
     /// that was replaced may have written more than its successor ever got.
-    pub fn since(&self, id: u64, offset: u64) -> Option<(Vec<u8>, u64)> {
+    pub fn since(&self, id: HistoryId, offset: Offset) -> Option<(Vec<u8>, u64)> {
         let mut at = 0;
         let mut segments = self.segments.iter();
         let found = segments.find(|s| {
@@ -145,9 +152,7 @@ impl Backlog {
             at += if found { 0 } else { s.len };
             found
         })?;
-        let skip = offset
-            .checked_sub(found.start)
-            .filter(|&n| n <= found.len)?;
+        let skip = offset.since(found.start).filter(|&n| n <= found.len)?;
         let mut out = CONTINUE.to_vec();
         self.copy(at + skip, found.len - skip, &mut out);
         let mut counted = found.len - skip;
@@ -175,6 +180,22 @@ impl Backlog {
 mod tests {
     use super::*;
 
+    fn id(n: u64) -> HistoryId {
+        HistoryId::new(n)
+    }
+
+    fn term(n: u64) -> Term {
+        Term::new(n)
+    }
+
+    fn at(n: u64) -> Offset {
+        Offset::new(n)
+    }
+
+    fn backlog(history: u64, of: u64, offset: u64, limit: usize) -> Backlog {
+        Backlog::new(id(history), term(of), at(offset), limit)
+    }
+
     fn text(found: Option<(Vec<u8>, u64)>) -> Option<(String, u64)> {
         found.map(|(out, counted)| {
             let out = out.strip_prefix(CONTINUE).unwrap().to_vec();
@@ -184,53 +205,53 @@ mod tests {
 
     #[test]
     fn gives_what_follows_only_within_a_known_history() {
-        let mut log = Backlog::new(1, 1, 100, 1000);
+        let mut log = backlog(1, 1, 100, 1000);
         log.append(b"abcdef", false);
-        assert_eq!(text(log.since(1, 104)), Some(("ef".into(), 2)));
-        assert_eq!(text(log.since(1, 106)), Some((String::new(), 0)));
+        assert_eq!(text(log.since(id(1), at(104))), Some(("ef".into(), 2)));
+        assert_eq!(text(log.since(id(1), at(106))), Some((String::new(), 0)));
         // Ahead, before the start, or of another primary.
-        assert_eq!(log.since(1, 107), None);
-        assert_eq!(log.since(1, 99), None);
-        assert_eq!(log.since(2, 104), None);
+        assert_eq!(log.since(id(1), at(107)), None);
+        assert_eq!(log.since(id(1), at(99)), None);
+        assert_eq!(log.since(id(2), at(104)), None);
     }
 
     #[test]
     fn goes_on_into_the_next_history() {
-        let mut log = Backlog::new(1, 1, 100, 1000);
+        let mut log = backlog(1, 1, 100, 1000);
         log.append(b"abc", false);
-        log.begin(2, 5, 900);
+        log.begin(id(2), term(5), at(900));
         log.append(b"xyz", false);
         let mut wanted = b"c".to_vec();
-        mark(&mut wanted, 2, 5, 900);
+        mark(&mut wanted, id(2), term(5), at(900));
         wanted.extend(b"xyz");
         let wanted = String::from_utf8(wanted).unwrap();
-        assert_eq!(text(log.since(1, 102)), Some((wanted, 4)));
-        assert_eq!(text(log.since(2, 902)), Some(("z".into(), 1)));
+        assert_eq!(text(log.since(id(1), at(102))), Some((wanted, 4)));
+        assert_eq!(text(log.since(id(2), at(902))), Some(("z".into(), 1)));
         // More than the next primary had of the first history.
-        assert_eq!(log.since(1, 104), None);
+        assert_eq!(log.since(id(1), at(104)), None);
     }
 
     #[test]
     fn forgets_the_oldest_beyond_the_limit() {
-        let mut log = Backlog::new(1, 1, 0, 4);
+        let mut log = backlog(1, 1, 0, 4);
         log.append(b"abcd", false);
-        log.begin(2, 2, 50);
+        log.begin(id(2), term(2), at(50));
         log.append(b"wxyz", false);
-        assert_eq!(log.since(1, 3), None);
-        assert!(log.since(1, 4).is_some());
+        assert_eq!(log.since(id(1), at(3)), None);
+        assert!(log.since(id(1), at(4)).is_some());
         log.append(b"!", false);
-        assert_eq!(log.since(1, 4), None);
-        assert_eq!(text(log.since(2, 51)), Some(("xyz!".into(), 4)));
+        assert_eq!(log.since(id(1), at(4)), None);
+        assert_eq!(text(log.since(id(2), at(51))), Some(("xyz!".into(), 4)));
     }
 
     #[test]
     fn takes_back_pings_but_no_data() {
-        let mut log = Backlog::new(1, 1, 0, 100);
+        let mut log = backlog(1, 1, 0, 100);
         log.append(b"data", false);
         log.append(b"ping", true);
         log.append(b"ping", true);
-        assert_eq!(log.rewind(), 4);
-        assert_eq!(log.rewind(), 4);
-        assert_eq!(text(log.since(1, 0)), Some(("data".into(), 4)));
+        assert_eq!(log.rewind(), at(4));
+        assert_eq!(log.rewind(), at(4));
+        assert_eq!(text(log.since(id(1), at(0))), Some(("data".into(), 4)));
     }
 }

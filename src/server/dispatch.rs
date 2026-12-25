@@ -96,7 +96,8 @@ impl Store {
         self.serve_blocked();
 
         // Reading the clock costs enough to skip when the slow log is off.
-        let micros = if self.config.slower_than >= 0 || self.config.latency_threshold > 0 {
+        let micros = if self.config.slower_than.is_some() || self.config.latency_threshold.is_some()
+        {
             self.clock.lap()
         } else {
             0
@@ -279,7 +280,7 @@ impl Store {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let line = stats::monitor_line(now.as_micros(), addr, spec.name, args);
+        let line = stats::monitor_line(now.as_micros(), addr, spec, args);
         self.pubsub.show(&line);
     }
 
@@ -453,14 +454,14 @@ impl Store {
         reply: Option<&Reply>,
         micros: u64,
     ) {
-        let over = |limit: i64, value: u64| limit >= 0 && value >= limit as u64;
+        let over = |limit: Option<u64>, value: u64| limit.is_some_and(|limit| value >= limit);
         let request = args.iter().map(|a| a.len() as u64).sum();
         let answer = reply.map_or(0, |r| r.payload() as u64);
         let config = &self.config;
         let logged = [
             (
                 LogKind::Slow,
-                over(config.slower_than, micros).then_some(micros),
+                over(config.slower_than.map(|d| d.as_micros() as u64), micros).then_some(micros),
                 config.slowlog_max,
             ),
             (
@@ -476,7 +477,9 @@ impl Store {
         ];
         let ms = micros / 1000;
 
-        if config.latency_threshold > 0 && ms >= config.latency_threshold {
+        let threshold = config.latency_threshold.map(|d| d.as_millis() as u64);
+
+        if over(threshold, ms) {
             let second = self.clock.now_ms() / 1000;
             self.stats.add_latency("command", second, ms);
         }
@@ -488,7 +491,7 @@ impl Store {
                 id: 0,
                 at: self.clock.now_ms(),
                 value,
-                args: stats::summarize(spec.name, args),
+                args: stats::summarize(spec, args),
                 addr: session.map_or(String::new(), |s| s.addr.clone()),
                 name: session.map_or(String::new(), |s| s.name.clone()),
             };

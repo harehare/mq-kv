@@ -4,6 +4,7 @@
 //! The term of the data is kept apart from a newer one only heard of, so that an
 //! old primary never passes its data off as new.
 
+use crate::position::{Offset, Term};
 use std::io;
 
 use super::Store;
@@ -15,9 +16,9 @@ use crate::resp::Reply;
 #[derive(Debug, Clone, Default)]
 pub(super) struct Terms {
     /// The term the data was written in. Kept with the offset it goes up to.
-    pub data: u64,
+    pub data: Term,
     /// The newest term heard of, never less than `data`.
-    pub heard: u64,
+    pub heard: Term,
     /// Whom this server voted for in the term `heard`.
     pub voted: Option<String>,
 }
@@ -35,7 +36,7 @@ impl Store {
     }
 
     /// How far the data goes: its term, and the offset within.
-    pub(super) fn data_position(&self) -> (u64, u64) {
+    pub(super) fn data_position(&self) -> (Term, Offset) {
         let offset = match &self.upstream {
             Some(upstream) => upstream.applied(),
             None if self.is_replica() => self.held,
@@ -72,7 +73,7 @@ impl Store {
             ((term, offset), ..) => Position {
                 term,
                 offset: if self.group.is_none() && !self.is_replica() {
-                    0
+                    Offset::default()
                 } else {
                     offset
                 },
@@ -92,7 +93,7 @@ impl Store {
 
     /// The term after every one heard of, for a server promoted by hand.
     pub(super) fn start_term(&mut self) {
-        self.terms.heard += 1;
+        self.terms.heard = self.terms.heard.next();
         self.terms.data = self.terms.heard;
         self.terms.voted = None;
         self.save_vote_or_warn();
@@ -115,7 +116,7 @@ impl Store {
     }
 
     /// Takes on the term of the primary just copied.
-    pub(super) fn adopt_term(&mut self, term: u64) {
+    pub(super) fn adopt_term(&mut self, term: Term) {
         self.terms.data = term;
 
         if term > self.terms.heard {
@@ -127,7 +128,7 @@ impl Store {
 
     /// Learns of a newer term. What is known of the primary was for an older one:
     /// from here on nothing may be taken from it, nor reported to it.
-    pub(super) fn hear_of(&mut self, term: u64) {
+    pub(super) fn hear_of(&mut self, term: Term) {
         if term <= self.terms.heard {
             return;
         }
@@ -151,7 +152,7 @@ impl Store {
 
     /// Refuses a replica that has heard of a newer term than ours, which means
     /// we have been replaced: nothing more is written here.
-    pub(super) fn check_term(&mut self, theirs: u64) -> Result<(), Reply> {
+    pub(super) fn check_term(&mut self, theirs: Term) -> Result<(), Reply> {
         if theirs <= self.terms.data {
             return Ok(());
         }

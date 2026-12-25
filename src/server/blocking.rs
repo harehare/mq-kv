@@ -2,6 +2,7 @@
 //! first runs like any other; if it finds nothing, its client waits, and it is
 //! run again when one of its keys is written.
 
+use crate::position::Offset;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
@@ -22,7 +23,7 @@ pub(super) struct Blocking {
     /// Replies not yet handed to their connections.
     pub(super) replies: Vec<(ClientId, Reply)>,
     /// For those of `replies` that must wait for replicas, the offset.
-    pub(super) holds: HashMap<ClientId, u64>,
+    pub(super) holds: HashMap<ClientId, Offset>,
     /// Waiting for replicas or the disk, longest first.
     pub(super) acks: Vec<ClientId>,
 }
@@ -220,7 +221,7 @@ impl Store {
     }
 
     /// The replies owed to clients that stopped waiting.
-    pub(super) fn take_unblocked(&mut self) -> Vec<(ClientId, Reply, Option<u64>)> {
+    pub(super) fn take_unblocked(&mut self) -> Vec<(ClientId, Reply, Option<Offset>)> {
         let mut holds = std::mem::take(&mut self.blocking.holds);
         std::mem::take(&mut self.blocking.replies)
             .into_iter()
