@@ -9,7 +9,7 @@ use crate::aof::snapshot;
 use crate::command::table::{self, Command, ConnectionCmd, PubSubCmd, TransactionCmd};
 use crate::command::{self, Context, Log};
 use crate::db::{Bytes, Db, now_ms};
-use crate::replication::{Event, Link, SNAPSHOT_END};
+use crate::replication::{Ack, Event, Link, SNAPSHOT_END};
 use crate::resp::{self, Args, Reply};
 
 /// Batches applied before clients get another turn.
@@ -23,6 +23,14 @@ pub(super) struct Upstream {
     /// A transaction whose `EXEC` has not arrived.
     transaction: Option<Vec<Args>>,
     pub up: bool,
+    /// Bytes of the stream applied since the copy.
+    offset: u64,
+    /// The offset known to be in the AOF on disk.
+    synced: u64,
+    /// An offset and the AOF position that must be on disk for it.
+    syncing: Option<(u64, u64)>,
+    /// A batch of commands has not been acknowledged.
+    unacked: bool,
 }
 
 impl Store {
@@ -44,6 +52,7 @@ impl Store {
         }
 
         self.replicas.clear();
+        self.abort_waits();
         self.connect_primary();
     }
 
@@ -56,6 +65,10 @@ impl Store {
                 loading: None,
                 transaction: None,
                 up: false,
+                offset: 0,
+                synced: 0,
+                syncing: None,
+                unacked: false,
             });
         }
     }
@@ -101,7 +114,14 @@ impl Store {
         stream.extend(snapshot(&self.db, now_ms()));
         stream.extend_from_slice(SNAPSHOT_END);
         let copy = Some(stream.len());
-        self.replicas.insert(id, Replica { stream, copy });
+        let replica = Replica {
+            stream,
+            copy,
+            start: self.offset(),
+            acked: None,
+            synced: None,
+        };
+        self.replicas.insert(id, replica);
         None
     }
 
@@ -110,16 +130,18 @@ impl Store {
         match (&self.primary, &self.upstream) {
             (Some((host, port)), upstream) => format!(
                 "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
-                 master_link_status:{}\r\n",
+                 master_link_status:{}\r\nslave_repl_offset:{}\r\n",
                 if upstream.as_ref().is_some_and(|u| u.up) {
                     "up"
                 } else {
                     "down"
-                }
+                },
+                upstream.as_ref().map_or(0, |u| u.offset)
             ),
             _ => format!(
-                "role:master\r\nconnected_slaves:{}\r\n",
-                self.replicas.len()
+                "role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n",
+                self.replicas.len(),
+                self.offset()
             ),
         }
     }
@@ -134,7 +156,15 @@ impl Store {
             match upstream.link.events.try_recv() {
                 Ok(Event::Connected) => upstream.loading = Some(Db::new()),
                 Ok(Event::Commands(commands)) => {
-                    for args in commands {
+                    upstream.unacked = true;
+
+                    for (args, length) in commands {
+                        if let Some(upstream) = &mut self.upstream
+                            && upstream.up
+                        {
+                            upstream.offset += length as u64;
+                        }
+
                         self.apply(args);
                     }
                 }
@@ -157,6 +187,45 @@ impl Store {
         }
     }
 
+    /// Reports to the primary, once what it sent is applied and logged.
+    pub(super) fn acknowledge(&mut self) {
+        let aof = self.aof.as_ref().map(|a| (a.position(), a.synced()));
+        let Some(upstream) = &mut self.upstream else {
+            return;
+        };
+
+        if !std::mem::take(&mut upstream.unacked) {
+            return;
+        }
+
+        if let Some((position, synced)) = aof {
+            let offset = upstream.offset;
+
+            if synced >= position {
+                upstream.synced = offset;
+                upstream.syncing = None;
+            } else {
+                // Remembers one point to reach, so that a busy stream still
+                // advances.
+                if let Some((waiting, needed)) = upstream.syncing
+                    && synced >= needed
+                {
+                    upstream.synced = waiting;
+                    upstream.syncing = None;
+                }
+
+                upstream.syncing.get_or_insert((offset, position));
+            }
+        }
+
+        let ack = upstream.up.then(|| Ack {
+            offset: upstream.offset,
+            synced: aof.map(|_| upstream.synced),
+        });
+        // Fails only if the link is gone, and then there is nobody to tell.
+        let _ = upstream.link.acks.send(ack);
+    }
+
     fn apply(&mut self, args: Args) {
         let Some(upstream) = &mut self.upstream else {
             return;
@@ -166,6 +235,8 @@ impl Store {
 
         match command.map(|spec| spec.command) {
             Some(Command::Connection(ConnectionCmd::Ping)) => {}
+            // `REPLCONF GETACK`: every batch is acknowledged anyway.
+            None if args.first().is_some_and(|a| a == b"REPLCONF") => {}
             None if args.first().is_some_and(|a| a == b"SNAPSHOT-END") => self.finish_copy(),
             Some(Command::Transaction(TransactionCmd::Multi)) => {
                 upstream.transaction = Some(Vec::new());
@@ -204,6 +275,9 @@ impl Store {
         };
 
         upstream.up = true;
+        upstream.offset = 0;
+        upstream.synced = 0;
+        upstream.syncing = None;
         let expired = self.db.expired;
         self.db = db;
         self.db.expired = expired;

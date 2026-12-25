@@ -4,7 +4,7 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
 
 use mio::Waker;
@@ -37,10 +37,20 @@ pub struct Credentials {
 pub enum Event {
     /// A new copy of the data follows.
     Connected,
-    /// Commands received from the primary.
-    Commands(Vec<Args>),
+    /// Commands received from the primary, each with its length on the wire.
+    /// Nothing more is read until they are acknowledged.
+    Commands(Vec<(Args, usize)>),
     /// The connection ended, and why.
     Disconnected(String),
+}
+
+/// How far this replica is, counted in bytes of the stream since its copy.
+#[derive(Debug, Clone, Copy)]
+pub struct Ack {
+    /// Applied.
+    pub offset: u64,
+    /// On disk too, if there is an AOF.
+    pub synced: Option<u64>,
 }
 
 /// A connection to a primary.
@@ -51,6 +61,8 @@ pub struct Link {
     pub port: u16,
     /// What arrives from the primary.
     pub events: Receiver<Event>,
+    /// Answers `Commands`; `None` while there is no offset to report.
+    pub acks: Sender<Option<Ack>>,
 }
 
 trait Stream: Read + Write {}
@@ -80,6 +92,7 @@ fn follow(
     port: u16,
     credentials: &Credentials,
     send: &SyncSender<Event>,
+    acks: &Receiver<Option<Ack>>,
     waker: &Waker,
 ) -> io::Result<()> {
     let mut stream = connect(host, port, credentials)?;
@@ -148,12 +161,35 @@ fn follow(
             resp::parse(&input[used..]).map_err(|e| io::Error::other(e.0))?
         {
             used += n;
-            commands.push(args);
+            commands.push((args, n));
         }
         input.drain(..used);
 
-        if !commands.is_empty() && !emit(Event::Commands(commands)) {
+        if commands.is_empty() {
+            continue;
+        }
+
+        if !emit(Event::Commands(commands)) {
             return Ok(());
+        }
+
+        // Only this thread may use the connection, so it waits to report.
+        let Ok(ack) = acks.recv() else {
+            return Ok(());
+        };
+
+        if let Some(ack) = ack {
+            let number = |n: u64| n.to_string().into_bytes();
+            let mut args = vec![b"REPLCONF".to_vec(), b"ACK".to_vec(), number(ack.offset)];
+
+            if let Some(synced) = ack.synced {
+                args.extend([b"FACK".to_vec(), number(synced)]);
+            }
+
+            let mut out = Vec::new();
+            resp::encode_command(&args, &mut out);
+            stream.write_all(&out)?;
+            stream.flush()?;
         }
     }
 }
@@ -162,9 +198,10 @@ impl Link {
     /// Follows `host:port`, reconnecting until the `Link` is dropped.
     pub fn start(host: String, port: u16, credentials: Credentials, waker: Arc<Waker>) -> Self {
         let (send, events) = sync_channel(QUEUE);
+        let (acks, ack_receiver) = channel();
         let target = host.clone();
         std::thread::spawn(move || {
-            while let Err(e) = follow(&target, port, &credentials, &send, &waker) {
+            while let Err(e) = follow(&target, port, &credentials, &send, &ack_receiver, &waker) {
                 if send.send(Event::Disconnected(e.to_string())).is_err() || waker.wake().is_err() {
                     return;
                 }
@@ -172,6 +209,11 @@ impl Link {
                 std::thread::sleep(RETRY);
             }
         });
-        Self { host, port, events }
+        Self {
+            host,
+            port,
+            events,
+            acks,
+        }
     }
 }

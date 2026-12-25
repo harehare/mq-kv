@@ -35,7 +35,7 @@ impl Store {
         let reply = match self.check(id, &spec, &mut args) {
             Err(reply) => Some(reply),
             Ok(()) if self.queues(id, spec.command) => Some(self.queue(id, spec, args.clone())),
-            Ok(()) => match self.run(id, &spec, &args)? {
+            Ok(()) => match self.run_noting_writes(id, &spec, &args)? {
                 // Nothing there yet: the reply comes later.
                 Some(empty @ (Reply::Null | Reply::NullArray)) if spec.blocks => {
                     self.block(id, spec, args.clone(), empty);
@@ -175,6 +175,19 @@ impl Store {
         }
 
         Ok(())
+    }
+
+    /// Runs a command, remembering where its writes end for `WAIT`.
+    fn run_noting_writes(
+        &mut self,
+        id: ClientId,
+        spec: &Spec,
+        args: &[Bytes],
+    ) -> io::Result<Option<Reply>> {
+        let before = self.position();
+        let reply = self.run(id, spec, args)?;
+        self.note_writes(id, before);
+        Ok(reply)
     }
 
     /// Runs a checked command. `None` means there is nothing to reply.

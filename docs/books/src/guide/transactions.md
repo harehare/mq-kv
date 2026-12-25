@@ -12,5 +12,5 @@ them apply or none do.
 
 `SUBSCRIBE`, `PSUBSCRIBE` and `PUBLISH` work as in Redis. Messages are not stored: only
 current subscribers get them. A subscriber more than 32 MiB behind is dropped.
-Subscribers on a replica also get the primary's messages. There are no keyspace
-notifications.
+Subscribers on a replica also get the primary's messages. Changes to keys can be
+published too; see [Commands](../reference/commands.md#keyspace-notifications).

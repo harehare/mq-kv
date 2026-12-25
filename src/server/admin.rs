@@ -63,6 +63,9 @@ impl Store {
             ServerCmd::Bgrewriteaof => self.rewrite()?,
             ServerCmd::Replicaof => self.replicaof(args),
             ServerCmd::Sync => return Ok(self.sync(id)),
+            ServerCmd::Wait | ServerCmd::Waitaof => {
+                return Ok(self.wait_command(id, command, args));
+            }
         };
 
         Ok(Some(reply))

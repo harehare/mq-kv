@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use mio::Token;
 
+use super::wait::{Wait, Written};
 use crate::command::table::Spec;
 use crate::db::{Bytes, now_ms};
 use crate::resp::{Args, Protocol, Reply};
@@ -55,6 +56,8 @@ pub(super) struct Blocked {
     pub keys: Vec<Bytes>,
     /// The reply if it times out.
     pub empty: Reply,
+    /// Set for `WAIT` and `WAITAOF`, which wait for no key.
+    pub wait: Option<Wait>,
     /// `None` waits for ever.
     pub deadline: Option<Instant>,
 }
@@ -94,6 +97,8 @@ pub(super) struct Session {
     pub subscriptions: Subscriptions,
     pub blocked: Option<Blocked>,
     pub protocol: Protocol,
+    /// Where the last of its writes ends.
+    pub written: Written,
 }
 
 impl Session {
@@ -112,6 +117,7 @@ impl Session {
             subscriptions: Subscriptions::default(),
             blocked: None,
             protocol: Protocol::Resp2,
+            written: Written::default(),
         }
     }
 }

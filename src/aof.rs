@@ -5,7 +5,7 @@ mod rewrite;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -99,6 +99,10 @@ pub struct Aof {
     dirty: Arc<AtomicBool>,
     syncing: bool,
     failed: Arc<AtomicBool>,
+    /// Bytes written since opening; unlike `size`, a rewrite does not reset it.
+    written: Arc<AtomicU64>,
+    /// How much of `written` is known to be on disk.
+    synced: Arc<AtomicU64>,
 }
 
 fn options() -> OpenOptions {
@@ -246,6 +250,8 @@ impl Aof {
             dirty: Arc::default(),
             syncing: false,
             failed: Arc::default(),
+            written: Arc::default(),
+            synced: Arc::default(),
         };
         aof.set_policy(policy);
         Ok(aof)
@@ -273,14 +279,22 @@ impl Aof {
     fn spawn_syncer(&self) {
         let file = Arc::downgrade(&self.file);
         let (dirty, failed) = (self.dirty.clone(), self.failed.clone());
+        let (written, synced) = (self.written.clone(), self.synced.clone());
         std::thread::spawn(move || {
             while let Some(shared) = file.upgrade() {
                 if dirty.swap(false, Ordering::AcqRel) {
                     let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    // Read first: what is written during the sync may miss it.
+                    let upto = written.load(Ordering::Acquire);
 
-                    if let Err(e) = current.sync_data() {
-                        eprintln!("mq-kv: AOF fsync: {e}");
-                        failed.store(true, Ordering::Release);
+                    match current.sync_data() {
+                        Ok(()) => {
+                            synced.fetch_max(upto, Ordering::AcqRel);
+                        }
+                        Err(e) => {
+                            eprintln!("mq-kv: AOF fsync: {e}");
+                            failed.store(true, Ordering::Release);
+                        }
                     }
                 }
 
@@ -322,10 +336,15 @@ impl Aof {
         let file = self.current();
         (&*file).write_all(&self.pending)?;
         self.size += self.pending.len() as u64;
+        let added = self.pending.len() as u64;
+        let written = self.written.fetch_add(added, Ordering::AcqRel) + added;
         self.pending.clear();
 
         match self.policy {
-            Fsync::Always => file.sync_data()?,
+            Fsync::Always => {
+                file.sync_data()?;
+                self.synced.fetch_max(written, Ordering::AcqRel);
+            }
             Fsync::EverySec => self.dirty.store(true, Ordering::Release),
             Fsync::No => {}
         }
@@ -340,6 +359,16 @@ impl Aof {
                 .rewriting
                 .as_ref()
                 .map_or(0, |r| r.snapshot_len + r.since.capacity())
+    }
+
+    /// Where the next command will end up, counted from opening.
+    pub fn position(&self) -> u64 {
+        self.written.load(Ordering::Acquire) + self.pending.len() as u64
+    }
+
+    /// The position up to which the log is on disk.
+    pub fn synced(&self) -> u64 {
+        self.synced.load(Ordering::Acquire)
     }
 
     /// Bytes in the file.
@@ -424,6 +453,9 @@ impl Aof {
         match switched {
             Ok((file, size)) => {
                 sync_dir(&self.path)?;
+                // The new file was synced whole.
+                let written = self.written.load(Ordering::Acquire);
+                self.synced.fetch_max(written, Ordering::AcqRel);
                 *self.file.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(file);
                 self.size = size;
                 self.base_size = size;

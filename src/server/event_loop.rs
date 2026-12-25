@@ -105,8 +105,13 @@ impl Connection {
                 Ok(Some((args, n))) => {
                     used += n;
 
-                    // A replica only listens.
-                    if args.is_empty() || store.replicas.contains_key(&self.id) {
+                    // A replica only reports how far it is.
+                    if store.replicas.contains_key(&self.id) {
+                        store.replica_ack(self.id, &args);
+                        continue;
+                    }
+
+                    if args.is_empty() {
                         continue;
                     }
 
@@ -381,6 +386,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
                 WAKER => {
                     server.store.apply_upstream();
                     server.store.commit()?;
+                    server.store.acknowledge();
                 }
                 token => server.ready(token)?,
             }
@@ -394,7 +400,9 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         server.store.expire_blocked(Instant::now());
         // A pop made for a waiter is logged before it can see the reply.
         server.store.commit()?;
+        server.store.serve_waiting();
         server.resume()?;
+        server.store.request_acks();
         server.deliver();
         server.close_requested();
     }

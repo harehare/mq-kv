@@ -20,13 +20,15 @@ pub(super) struct Blocking {
     /// Keys written since waiters were last served.
     ready: VecDeque<Bytes>,
     /// Replies not yet handed to their connections.
-    replies: Vec<(ClientId, Reply)>,
+    pub(super) replies: Vec<(ClientId, Reply)>,
+    /// Waiting for replicas or the disk, longest first.
+    pub(super) acks: Vec<ClientId>,
 }
 
 impl Blocking {
     /// Whether no client is waiting.
     pub fn is_idle(&self) -> bool {
-        self.waiting.is_empty()
+        self.waiting.is_empty() && self.acks.is_empty()
     }
 
     /// Notes the keys a logged command wrote.
@@ -90,6 +92,7 @@ impl Store {
             args,
             keys,
             empty,
+            wait: None,
             deadline: timeout.map(|t| Instant::now() + t),
         });
     }
@@ -97,6 +100,10 @@ impl Store {
     /// Stops a client waiting.
     pub(super) fn unblock(&mut self, id: ClientId) -> Option<Blocked> {
         let blocked = self.sessions.get_mut(&id)?.blocked.take()?;
+
+        if blocked.wait.is_some() {
+            self.blocking.acks.retain(|&waiter| waiter != id);
+        }
 
         for key in &blocked.keys {
             if let Some(queue) = self.blocking.waiting.get_mut(key) {
@@ -141,6 +148,7 @@ impl Store {
         }
 
         let (spec, args) = (blocked.spec, blocked.args.clone());
+        let before = self.position();
 
         let reply = match self.check_access(id, &spec, &args) {
             Ok(()) => {
@@ -149,6 +157,8 @@ impl Store {
             }
             Err(refused) => refused,
         };
+
+        self.note_writes(id, before);
 
         if !matches!(reply, Reply::Null | Reply::NullArray) && self.unblock(id).is_some() {
             self.blocking.replies.push((id, reply));
@@ -185,7 +195,8 @@ impl Store {
 
         for id in due {
             if let Some(blocked) = self.unblock(id) {
-                self.blocking.replies.push((id, blocked.empty));
+                let reply = self.timed_out(id, blocked);
+                self.blocking.replies.push((id, reply));
             }
         }
     }

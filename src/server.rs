@@ -15,6 +15,7 @@ mod replica;
 mod resp3;
 mod session;
 mod transaction;
+mod wait;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -106,6 +107,11 @@ struct Replica {
     stream: Vec<u8>,
     /// Size of the initial copy, until it has been handed over.
     copy: Option<usize>,
+    /// The offset at which its copy was taken.
+    start: u64,
+    /// The offsets it has applied and fsynced, once it says.
+    acked: Option<u64>,
+    synced: Option<u64>,
 }
 
 /// The data, its log and everything shared between connections.
@@ -126,6 +132,10 @@ pub struct Store {
     blocking: Blocking,
     watchers: HashMap<Vec<u8>, Vec<ClientId>>,
     replicas: HashMap<ClientId, Replica>,
+    /// Bytes sent to replicas.
+    offset: u64,
+    /// Someone started waiting for replicas, which should report.
+    ask_acks: bool,
     primary: Option<(String, u16)>,
     upstream: Option<replica::Upstream>,
     waker: Option<Arc<Waker>>,
@@ -165,6 +175,8 @@ impl Store {
             blocking: Blocking::default(),
             watchers: HashMap::new(),
             replicas: HashMap::new(),
+            offset: 0,
+            ask_acks: false,
             primary: None,
             upstream: None,
             waker: None,
@@ -258,9 +270,7 @@ impl Store {
                 aof.append(command);
             }
 
-            for replica in self.replicas.values_mut() {
-                resp::encode_command(command, &mut replica.stream);
-            }
+            self.propagate(command);
         }
 
         self.log.reuse(commands);
@@ -320,11 +330,11 @@ impl Store {
         if now.saturating_sub(self.pinged) >= REPLICA_PING_MS {
             self.pinged = now;
 
-            for replica in self.replicas.values_mut() {
-                resp::encode_command(&[b"PING".to_vec()], &mut replica.stream);
-            }
+            self.propagate(&vec![b"PING".to_vec()]);
         }
 
+        // An fsync may have finished on a replica since it last reported.
+        self.ask_acks |= !self.blocking.acks.is_empty();
         self.close_idle(now);
         Ok(())
     }
