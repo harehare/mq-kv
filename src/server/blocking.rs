@@ -143,7 +143,10 @@ impl Store {
         let (spec, args) = (blocked.spec, blocked.args.clone());
 
         let reply = match self.check_access(id, &spec, &args) {
-            Ok(()) => self.run_on_data(spec.command, &args),
+            Ok(()) => {
+                let reply = self.run_on_data(spec.command, &args);
+                self.shaped(id, spec.command, &args, reply)
+            }
             Err(refused) => refused,
         };
 

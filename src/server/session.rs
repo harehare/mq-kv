@@ -7,7 +7,7 @@ use mio::Token;
 
 use crate::command::table::Spec;
 use crate::db::{Bytes, now_ms};
-use crate::resp::{Args, Reply};
+use crate::resp::{Args, Protocol, Reply};
 
 /// Identifies a connection; never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -93,6 +93,7 @@ pub(super) struct Session {
     pub watch: Watch,
     pub subscriptions: Subscriptions,
     pub blocked: Option<Blocked>,
+    pub protocol: Protocol,
 }
 
 impl Session {
@@ -110,6 +111,7 @@ impl Session {
             watch: Watch::default(),
             subscriptions: Subscriptions::default(),
             blocked: None,
+            protocol: Protocol::Resp2,
         }
     }
 }

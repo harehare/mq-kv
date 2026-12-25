@@ -11,6 +11,7 @@ mod dispatch;
 mod event_loop;
 mod pubsub;
 mod replica;
+mod resp3;
 mod session;
 mod transaction;
 
@@ -250,6 +251,7 @@ impl Store {
     fn disconnect(&mut self, id: ClientId) {
         self.unwatch(id);
         self.unsubscribe_all(id);
+        self.pubsub.set_protocol(id, resp::Protocol::Resp2);
         self.unblock(id);
         self.sessions.remove(&id);
         self.replicas.remove(&id);

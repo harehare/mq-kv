@@ -2,12 +2,12 @@
 
 use std::io;
 
-use super::{ClientId, Close, Store};
+use super::{ClientId, Close, Store, resp3};
 use crate::command;
 use crate::command::script::{self, Permit};
 use crate::command::table::{self, Category, Command, ConnectionCmd, Spec, TransactionCmd};
 use crate::db::Bytes;
-use crate::resp::{Args, Reply};
+use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Slow};
 
 fn error(message: impl Into<String>) -> Reply {
@@ -183,7 +183,10 @@ impl Store {
         args: &[Bytes],
     ) -> io::Result<Option<Reply>> {
         let reply = match spec.command {
-            Command::Server(c) => return self.server_command(id, c, args),
+            Command::Server(c) => {
+                let reply = self.server_command(id, c, args)?;
+                return Ok(reply.map(|r| self.shaped(id, spec.command, args, r)));
+            }
             Command::PubSub(c) => self.pubsub_command(id, c, args),
             Command::Transaction(c) => return self.transaction_command(id, c, args),
             Command::Connection(ConnectionCmd::Quit) => {
@@ -194,15 +197,18 @@ impl Store {
                 Reply::ok()
             }
             Command::Connection(ConnectionCmd::Reset) => self.reset(id),
-            Command::Connection(ConnectionCmd::Ping) if self.is_subscribed(id) => {
+            Command::Connection(ConnectionCmd::Ping)
+                if self.is_subscribed(id) && self.protocol(id) == Protocol::Resp2 =>
+            {
                 let message = args.get(1).cloned().unwrap_or_default();
                 Reply::Array(vec![Reply::Bulk(b"pong".to_vec()), Reply::Bulk(message)])
             }
             Command::Script(_) => self.run_script(id, args),
+            Command::Connection(ConnectionCmd::Hello) => self.hello(id, args),
             data => self.run_on_data(data, args),
         };
 
-        Ok(Some(reply))
+        Ok(Some(self.shaped(id, spec.command, args, reply)))
     }
 
     /// A script may only run what its caller could run directly.
@@ -236,22 +242,73 @@ impl Store {
     pub(super) fn run_on_data(&mut self, command: Command, args: &[Bytes]) -> Reply {
         let now = self.clock.now_ms();
         let mut ctx = self.context(now);
-        let mut reply = command::run(&mut ctx, command, args);
-
-        if command == Command::Connection(ConnectionCmd::Hello)
-            && self.primary.is_some()
-            && let Reply::Array(fields) = &mut reply
-            && let Some(role) = fields.last_mut()
-        {
-            *role = Reply::Bulk(b"replica".to_vec());
-        }
+        let reply = command::run(&mut ctx, command, args);
         self.drain_log();
+        reply
+    }
+
+    /// The protocol a client speaks.
+    pub(super) fn protocol(&self, id: ClientId) -> Protocol {
+        self.sessions.get(&id).map_or_default(|s| s.protocol)
+    }
+
+    pub(super) fn shaped(
+        &self,
+        id: ClientId,
+        command: Command,
+        args: &[Bytes],
+        reply: Reply,
+    ) -> Reply {
+        match self.protocol(id) {
+            Protocol::Resp2 => reply,
+            Protocol::Resp3 => resp3::shape(command, args, reply),
+        }
+    }
+
+    fn set_protocol(&mut self, id: ClientId, protocol: Protocol) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.protocol = protocol;
+        }
+
+        self.pubsub.set_protocol(id, protocol);
+    }
+
+    /// `HELLO [2|3]`
+    fn hello(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
+        let replica = self.primary.is_some();
+        let mut reply = self.run_on_data(Command::Connection(ConnectionCmd::Hello), args);
+
+        // Not an error, so the version asked for is one we speak.
+        if matches!(reply, Reply::Map(_)) {
+            match args.get(1).map(Vec::as_slice) {
+                Some(b"2") => self.set_protocol(id, Protocol::Resp2),
+                Some(b"3") => self.set_protocol(id, Protocol::Resp3),
+                _ => {}
+            }
+        }
+
+        let version = match self.protocol(id) {
+            Protocol::Resp2 => 2,
+            Protocol::Resp3 => 3,
+        };
+
+        if let Reply::Map(fields) = &mut reply {
+            if let Some(proto) = fields.get_mut(5) {
+                *proto = Reply::Int(version);
+            }
+
+            if replica && let Some(role) = fields.last_mut() {
+                *role = Reply::Bulk(b"replica".to_vec());
+            }
+        }
+
         reply
     }
 
     fn reset(&mut self, id: ClientId) -> Reply {
         self.unwatch(id);
         self.unsubscribe_all(id);
+        self.set_protocol(id, Protocol::Resp2);
         let user = self.acl.anonymous().map(String::from);
 
         if let Some(session) = self.sessions.get_mut(&id) {

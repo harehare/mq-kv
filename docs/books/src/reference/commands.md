@@ -56,4 +56,6 @@ MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 coun
 something to take, or the timeout in seconds passes (0 waits for ever). Those waiting
 longest are served first. Inside `MULTI` they do not wait.
 
+`HELLO 3` switches a connection to RESP3.
+
 Not every option of each Redis command is supported.

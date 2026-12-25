@@ -136,8 +136,8 @@ fn wrong_type_changes_nothing() {
 #[test]
 fn connection_setup() {
     let mut s = Session::new();
-    assert!(is_error(s.run("HELLO 3"), "NOPROTO"));
-    assert!(matches!(s.run("HELLO 2"), Reply::Array(_)));
+    assert!(is_error(s.run("HELLO 4"), "NOPROTO"));
+    assert!(matches!(s.run("HELLO 3"), Reply::Map(_)));
     assert_eq!(s.run("SELECT 0"), Reply::ok());
     assert!(is_error(s.run("SELECT 1"), "ERR"));
     assert_eq!(s.run("LPOP none"), Reply::Null);

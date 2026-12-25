@@ -109,3 +109,34 @@ fn a_full_server_refuses_writes_but_still_deletes() {
     assert_eq!(line(&mut c, "DEL k"), ":0");
     assert_eq!(line(&mut c, "PING"), "+PONG");
 }
+
+#[test]
+fn hello_switches_the_protocol() {
+    let mut c = connect(start());
+    c.write_all(b"HSET h f v\r\nGET none\r\n").unwrap();
+    expect(&mut c, b":1\r\n$-1\r\n");
+
+    c.write_all(b"HELLO 3\r\n").unwrap();
+    let mut lines = BufReader::new(c.try_clone().unwrap());
+    let mut line = String::new();
+
+    while line != "master\r\n" {
+        line.clear();
+        assert!(lines.read_line(&mut line).unwrap() > 0);
+    }
+
+    c.write_all(b"HGETALL h\r\nGET none\r\n").unwrap();
+    expect(&mut c, b"%1\r\n$1\r\nf\r\n$1\r\nv\r\n_\r\n");
+
+    // Subscribed, a RESP3 client may still run anything.
+    c.write_all(b"SUBSCRIBE c\r\nPUBLISH c hi\r\n").unwrap();
+    expect(&mut c, b">3\r\n$9\r\nsubscribe\r\n$1\r\nc\r\n:1\r\n");
+    // Its own message comes after the reply.
+    expect(
+        &mut c,
+        b":1\r\n>3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$2\r\nhi\r\n",
+    );
+
+    c.write_all(b"RESET\r\nHGETALL h\r\n").unwrap();
+    expect(&mut c, b"+RESET\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n");
+}

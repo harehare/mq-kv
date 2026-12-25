@@ -2,6 +2,8 @@
 """Send the same commands to mq-kv and Valkey and report replies that differ.
 
 usage: compat.py MQKV_PORT VALKEY_PORT   (both are flushed)
+
+Every case is run twice, with RESP2 and with RESP3.
 """
 import socket
 import sys
@@ -361,6 +363,58 @@ KEYS h[ae]llo
 KEYS h[^e]llo
 KEYS h[a-i]llo
 FLUSHALL
+HSET rh f v
+HGETALL rh
+HGETALL missing
+HRANDFIELD rh 1
+HRANDFIELD rh 1 WITHVALUES
+SADD rs only
+SMEMBERS rs
+SMEMBERS missing
+SINTER rs rs
+SUNION rs
+SDIFF rs missing
+SRANDMEMBER rs
+SRANDMEMBER rs 1
+SPOP rs 1
+SPOP missing 1
+ZADD rz 1.5 a 2 b inf c
+ZSCORE rz a
+ZSCORE rz none
+ZMSCORE rz a none c
+ZINCRBY rz 1 a
+ZADD rz INCR 1 b
+ZADD rz NX INCR 1 b
+ZADD rz 3 d
+ZRANGE rz 0 -1 WITHSCORES
+ZRANGE rz 0 -1
+ZREVRANGE rz 0 -1 WITHSCORES
+ZRANGEBYSCORE rz -inf +inf WITHSCORES
+ZREVRANGEBYSCORE rz +inf -inf WITHSCORES
+ZUNION 1 rz WITHSCORES
+ZINTER 1 rz WITHSCORES
+ZDIFF 1 rz WITHSCORES
+ZSCAN rz 0
+ZPOPMIN rz
+ZPOPMAX rz 1
+ZPOPMIN rz 5
+ZPOPMIN missing
+ZPOPMIN missing 2
+ZADD rz 1 a 2 b
+BZPOPMIN rz 0
+BZPOPMAX rz 0
+BZPOPMIN rz 0.01
+BLPOP missing 0.01
+LPOP missing
+LPOP missing 2
+CONFIG GET maxmemory
+CONFIG GET maxmemory-policy
+MULTI
+HGETALL rh
+SMEMBERS missing
+ZSCORE missing a
+EXEC
+FLUSHALL
 HSET h a 1 b 2 c 3
 HEXPIRE h 100 FIELDS 2 a none
 HTTL h FIELDS 3 a b none
@@ -446,12 +500,21 @@ LPOS p b RANK 0
 
 
 def read(f):
+    """A reply, keeping the RESP3 types so that they are compared too."""
     line = f.readline()
     kind, rest = line[:1], line[1:-2]
     if kind == b"$":
         return None if rest == b"-1" else f.read(int(rest) + 2)[:-2]
     if kind == b"*":
         return None if rest == b"-1" else [read(f) for _ in range(int(rest))]
+    if kind == b"%":
+        return ("%", [(read(f), read(f)) for _ in range(int(rest))])
+    if kind in (b"~", b">"):
+        return (kind.decode(), [read(f) for _ in range(int(rest))])
+    if kind == b"=":
+        return ("=", f.read(int(rest) + 2)[:-2])
+    if kind == b"_":
+        return ("_",)
     return (kind.decode(), rest.decode())
 
 
@@ -475,6 +538,8 @@ def normalize(name, reply):
         if name == "HSCAN":
             items = list(zip(items[::2], items[1::2]))
         return [reply[0], sorted(items)]
+    if isinstance(reply, tuple) and reply[0] in ("%", "~"):
+        return (reply[0], sorted(reply[1], key=repr))
     if name in UNORDERED and isinstance(reply, list):
         if name == "HGETALL":
             return sorted(zip(reply[::2], reply[1::2]))
@@ -487,18 +552,23 @@ def normalize(name, reply):
 
 def main():
     ours, theirs = connect(int(sys.argv[1])), connect(int(sys.argv[2]))
-    for run in (ours, theirs):
-        run([b"FLUSHALL"])
     cases = [c for c in CASES if not c.startswith("#")]
-    differences = 0
-    for case in cases:
-        args = [a.encode() for a in case.split()]
-        name = case.split()[0]
-        a, b = ours(args), theirs(args)
-        if normalize(name, a) != normalize(name, b):
-            differences += 1
-            print(f"DIFF {case}\n  mq-kv : {a}\n  valkey: {b}")
-    print(f"{len(cases) - differences}/{len(cases)} replies match")
+    for protocol in (b"2", b"3"):
+        for run in (ours, theirs):
+            run([b"HELLO", protocol])
+            run([b"FLUSHALL"])
+        differences = 0
+        for case in cases:
+            args = [a.encode() for a in case.split()]
+            name = case.split()[0]
+            a, b = ours(args), theirs(args)
+            if normalize(name, a) != normalize(name, b):
+                differences += 1
+                print(f"DIFF RESP{protocol.decode()} {case}\n  mq-kv : {a}\n  valkey: {b}")
+        print(f"RESP{protocol.decode()}: {len(cases) - differences}/{len(cases)} replies match")
+
+    for run in (ours, theirs):
+        run([b"HELLO", b"2"])
 
     listed = theirs([b"COMMAND", b"LIST"])
     top = {c.decode().upper() for c in listed if b"|" not in c}

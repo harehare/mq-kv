@@ -1,13 +1,13 @@
 //! Publish and subscribe. Messages are not stored: whoever is subscribed when
 //! one is published gets it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{ClientId, Store};
 use crate::command::table::PubSubCmd;
 use crate::db::Bytes;
 use crate::glob::matches;
-use crate::resp::Reply;
+use crate::resp::{Protocol, Reply};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
@@ -24,11 +24,20 @@ pub(super) struct PubSub {
     patterns: Subscribers,
     /// Encoded messages not yet handed to their connections.
     mail: HashMap<ClientId, Vec<u8>>,
+    /// Clients that speak RESP3.
+    resp3: HashSet<ClientId>,
 }
 
 impl PubSub {
     fn has_subscribers(&self) -> bool {
         !self.channels.is_empty() || !self.patterns.is_empty()
+    }
+
+    pub fn set_protocol(&mut self, id: ClientId, protocol: Protocol) {
+        match protocol {
+            Protocol::Resp2 => self.resp3.remove(&id),
+            Protocol::Resp3 => self.resp3.insert(id),
+        };
     }
 
     pub fn pending_bytes(&self) -> usize {
@@ -55,8 +64,13 @@ impl PubSub {
     }
 
     fn post(&mut self, id: ClientId, fields: &[&[u8]]) {
-        let message = Reply::Array(fields.iter().map(|f| Reply::Bulk(f.to_vec())).collect());
-        message.encode(self.mail.entry(id).or_default());
+        let message = Reply::Push(fields.iter().map(|f| Reply::Bulk(f.to_vec())).collect());
+        let protocol = if self.resp3.contains(&id) {
+            Protocol::Resp3
+        } else {
+            Protocol::Resp2
+        };
+        message.encode(self.mail.entry(id).or_default(), protocol);
     }
 
     /// Returns how many subscriptions the message reached.
@@ -99,7 +113,7 @@ impl PubSub {
 }
 
 fn confirmation(word: &str, name: Option<&[u8]>, count: usize) -> Reply {
-    Reply::Array(vec![
+    Reply::Push(vec![
         Reply::Bulk(word.as_bytes().to_vec()),
         name.map_or(Reply::Null, |n| Reply::Bulk(n.to_vec())),
         Reply::Int(count as i64),
@@ -257,7 +271,8 @@ impl Store {
         }
     }
 
-    /// While subscribed, RESP2 allows only a few commands.
+    /// While subscribed, RESP2 allows only a few commands; RESP3 tells
+    /// messages from replies, so allows all.
     pub(super) fn check_subscribed(
         &self,
         id: ClientId,
@@ -274,7 +289,11 @@ impl Store {
             ) | Command::Connection(C::Ping | C::Quit | C::Reset)
         );
 
-        if allowed || !self.pubsub.has_subscribers() || !self.is_subscribed(id) {
+        if allowed
+            || !self.pubsub.has_subscribers()
+            || !self.is_subscribed(id)
+            || self.protocol(id) == Protocol::Resp3
+        {
             return Ok(());
         }
 

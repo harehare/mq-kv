@@ -6,7 +6,7 @@
   <p>An in-memory key-value store for Markdown, prompts and agent memory.</p>
 </div>
 
-`mq-kv` speaks the Redis protocol (RESP2), so existing clients work. On top of the usual
+`mq-kv` speaks the Redis protocol (RESP2 and RESP3), so existing clients work. On top of the usual
 types it stores **Markdown** documents, queryable with [mq](https://github.com/harehare/mq),
 and **agent memory** that can be searched within a token budget.
 

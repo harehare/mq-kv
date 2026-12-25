@@ -1,4 +1,4 @@
-//! RESP2 request parsing and reply encoding.
+//! Request parsing and reply encoding, in RESP2 and RESP3.
 
 use std::io::Write;
 
@@ -102,6 +102,26 @@ pub enum Reply {
     Array(Vec<Reply>),
     /// Several replies to one command, as `SUBSCRIBE` sends.
     Many(Vec<Reply>),
+    /// Keys and values in turn. An array in RESP2.
+    Map(Vec<Reply>),
+    /// Distinct items. An array in RESP2.
+    Set(Vec<Reply>),
+    /// A number with a fraction, as text. A string in RESP2.
+    Double(Vec<u8>),
+    /// Sent without being asked for. An array in RESP2.
+    Push(Vec<Reply>),
+    /// Text for people. A string in RESP2.
+    Verbatim(Vec<u8>),
+}
+
+/// The version of the protocol a client speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Protocol {
+    /// What every client starts with.
+    #[default]
+    Resp2,
+    /// Asked for with `HELLO 3`.
+    Resp3,
 }
 
 impl Reply {
@@ -111,28 +131,50 @@ impl Reply {
     }
 
     /// Appends the wire form to `out`.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub fn encode(&self, out: &mut Vec<u8>, protocol: Protocol) {
+        let resp3 = protocol == Protocol::Resp3;
+
         match self {
             Self::Simple(s) => line_reply(out, b'+', s.as_bytes()),
             Self::Error(message) => line_reply(out, b'-', message.as_bytes()),
             Self::Int(n) => number_reply(out, b':', n),
-            Self::Bulk(data) => {
-                number_reply(out, b'$', data.len());
-                out.extend_from_slice(data);
-                out.extend_from_slice(b"\r\n");
-            }
+            Self::Bulk(data) => bulk_reply(out, data),
+            Self::Null | Self::NullArray if resp3 => out.extend_from_slice(b"_\r\n"),
             Self::Null => out.extend_from_slice(b"$-1\r\n"),
             Self::NullArray => out.extend_from_slice(b"*-1\r\n"),
-            Self::Many(replies) => replies.iter().for_each(|r| r.encode(out)),
-            Self::Array(items) => {
-                number_reply(out, b'*', items.len());
-
-                for item in items {
-                    item.encode(out);
-                }
+            Self::Double(text) if resp3 => line_reply(out, b',', text),
+            Self::Double(text) => bulk_reply(out, text),
+            Self::Verbatim(text) if resp3 => {
+                number_reply(out, b'=', text.len() + 4);
+                out.extend_from_slice(b"txt:");
+                out.extend_from_slice(text);
+                out.extend_from_slice(b"\r\n");
+            }
+            Self::Verbatim(text) => bulk_reply(out, text),
+            Self::Many(replies) => replies.iter().for_each(|r| r.encode(out, protocol)),
+            Self::Array(items) => aggregate(out, b'*', items.len(), items, protocol),
+            Self::Map(items) if resp3 => aggregate(out, b'%', items.len() / 2, items, protocol),
+            Self::Set(items) if resp3 => aggregate(out, b'~', items.len(), items, protocol),
+            Self::Push(items) if resp3 => aggregate(out, b'>', items.len(), items, protocol),
+            Self::Map(items) | Self::Set(items) | Self::Push(items) => {
+                aggregate(out, b'*', items.len(), items, protocol)
             }
         }
     }
+}
+
+fn aggregate(out: &mut Vec<u8>, kind: u8, len: usize, items: &[Reply], protocol: Protocol) {
+    number_reply(out, kind, len);
+
+    for item in items {
+        item.encode(out, protocol);
+    }
+}
+
+fn bulk_reply(out: &mut Vec<u8>, data: &[u8]) {
+    number_reply(out, b'$', data.len());
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
 }
 
 fn number_reply(out: &mut Vec<u8>, kind: u8, n: impl std::fmt::Display) {
@@ -152,7 +194,7 @@ fn line_reply(out: &mut Vec<u8>, kind: u8, text: &[u8]) {
 
 /// Encodes a command the way a client sends it.
 pub fn encode_command(args: &[Vec<u8>], out: &mut Vec<u8>) {
-    Reply::Array(args.iter().cloned().map(Reply::Bulk).collect()).encode(out);
+    Reply::Array(args.iter().cloned().map(Reply::Bulk).collect()).encode(out, Protocol::Resp2);
 }
 
 #[cfg(test)]

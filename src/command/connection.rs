@@ -36,15 +36,16 @@ pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
     }
 }
 
-/// Only RESP2. Clients that ask for 3 fall back on `NOPROTO`.
+/// The server switches the protocol and fills in `proto`.
 fn hello(args: &[Bytes]) -> Result {
     if let Some(version) = args.get(1)
         && version != b"2"
+        && version != b"3"
     {
         return Ok(Reply::Error("NOPROTO unsupported protocol version".into()));
     }
     let text = |s: &str| Reply::Bulk(s.as_bytes().to_vec());
-    Ok(Reply::Array(vec![
+    Ok(Reply::Map(vec![
         text("server"),
         text("mq-kv"),
         text("version"),

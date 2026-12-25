@@ -115,7 +115,7 @@ impl Connection {
 
                     if let Some(reply) = store.execute(self.id, args)? {
                         let before = self.output.len();
-                        reply.encode(&mut self.output);
+                        reply.encode(&mut self.output, store.protocol(self.id));
 
                         // Encoding this much is not the next command's time.
                         if self.output.len() - before > LARGE_REPLY {
@@ -132,7 +132,8 @@ impl Connection {
                 }
                 Ok(None) => break,
                 Err(resp::ProtocolError(message)) => {
-                    Reply::Error(format!("ERR Protocol error: {message}")).encode(&mut self.output);
+                    let error = Reply::Error(format!("ERR Protocol error: {message}"));
+                    error.encode(&mut self.output, store.protocol(self.id));
                     self.closing = true;
                 }
             }
@@ -286,7 +287,7 @@ impl Server {
                     continue;
                 };
 
-                reply.encode(&mut connection.output);
+                reply.encode(&mut connection.output, self.store.protocol(id));
                 connection.process(&mut self.store)?;
                 self.store.commit()?;
                 let failed = connection.flush().is_err()
