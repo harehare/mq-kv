@@ -49,7 +49,7 @@ use crate::stats::Stats;
 use blocking::Blocking;
 use clock::Clock;
 use pubsub::PubSub;
-use session::{ClientId, Close, Session};
+use session::{ClientId, Session};
 
 const CRON_EXPIRE_BUDGET: Duration = Duration::from_millis(1);
 const CRON_REHASH_BUDGET: Duration = Duration::from_millis(1);
@@ -182,6 +182,8 @@ pub struct Store {
     /// `SHUTDOWN` was run.
     stopping: bool,
     sessions: HashMap<ClientId, Session, Trusted>,
+    /// Killed or timed out: closed at the end of this turn of the loop.
+    doomed: Vec<ClientId>,
     pubsub: PubSub,
     blocking: Blocking,
     watchers: HashMap<Vec<u8>, Vec<ClientId>>,
@@ -242,6 +244,7 @@ impl Store {
             stats: Stats::new(),
             stopping: false,
             sessions: HashMap::default(),
+            doomed: Vec::new(),
             pubsub: PubSub::default(),
             blocking: Blocking::default(),
             watchers: HashMap::new(),
@@ -490,14 +493,14 @@ impl Store {
             return;
         }
 
-        for (id, session) in &mut self.sessions {
+        for (id, session) in &self.sessions {
             // Replicas, subscribers and blocked clients are quiet by design.
             let listening = self.replicas.contains_key(id)
                 || session.subscriptions.count() > 0
                 || session.blocked.is_some();
 
             if !listening && now.saturating_sub(session.active) >= timeout {
-                session.close = Some(Close::Now);
+                self.doomed.push(*id);
             }
         }
     }

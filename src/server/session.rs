@@ -31,15 +31,6 @@ impl ClientId {
     }
 }
 
-/// When to close a connection.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Close {
-    /// Killed or timed out.
-    Now,
-    /// Once the replies have been sent.
-    AfterReply,
-}
-
 /// Commands waiting for `EXEC`.
 #[derive(Default)]
 pub(super) struct Transaction {
@@ -93,7 +84,8 @@ pub(super) struct Session {
     pub created: u64,
     pub active: u64,
     pub last_command: &'static str,
-    pub close: Option<Close>,
+    /// `QUIT` was run: close once the replies have been sent.
+    pub quit: bool,
     pub transaction: Option<Transaction>,
     pub watch: Watch,
     pub subscriptions: Subscriptions,
@@ -113,7 +105,7 @@ impl Session {
             created: now,
             active: now,
             last_command: "NULL",
-            close: None,
+            quit: false,
             transaction: None,
             watch: Watch::default(),
             subscriptions: Subscriptions::default(),

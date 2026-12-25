@@ -6,9 +6,9 @@
 
 use std::io;
 
+use super::Store;
 use super::backlog::{Backlog, new_id};
 use super::wait::first_offset;
-use super::{Close, Store};
 use crate::aof::Position;
 use crate::resp::Reply;
 
@@ -165,18 +165,12 @@ impl Store {
 
     /// Lets go of everything that counted on this server being the primary.
     pub(super) fn step_down(&mut self) {
-        for id in self.replicas.keys() {
-            if let Some(session) = self.sessions.get_mut(id) {
-                session.close = Some(Close::Now);
-            }
-        }
+        self.doomed.extend(self.replicas.keys().copied());
 
         // Those that only read would not notice, and go on reading what may be old.
         // Connecting again, they can look for the primary.
         if self.group.is_some() {
-            for session in self.sessions.values_mut() {
-                session.close = Some(Close::Now);
-            }
+            self.doomed.extend(self.sessions.keys().copied());
         }
 
         self.replicas.clear();

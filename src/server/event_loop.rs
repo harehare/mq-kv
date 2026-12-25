@@ -9,7 +9,7 @@ use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token, Waker};
 
 use super::copy::COPY_AHEAD;
-use super::{ClientId, Close, Session, Store};
+use super::{ClientId, Session, Store};
 use crate::db::now_ms;
 use crate::resp::{self, Args, Reply};
 use crate::transport::Transport;
@@ -187,7 +187,7 @@ impl Connection {
                     }
 
                     let session = store.sessions.get(&self.id);
-                    self.closing |= session.and_then(|s| s.close) == Some(Close::AfterReply);
+                    self.closing |= session.is_some_and(|s| s.quit);
 
                     if self.unsent() > self.limit {
                         break;
@@ -494,14 +494,7 @@ impl Server {
     }
 
     fn close_requested(&mut self) {
-        let closing: Vec<ClientId> = self
-            .store
-            .sessions
-            .iter()
-            .filter(|(_, s)| s.close == Some(Close::Now))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in closing {
+        for id in std::mem::take(&mut self.store.doomed) {
             if let Some(connection) = self.connections.get_mut(&id.token()) {
                 // A client that killed itself still gets the reply.
                 let _ = connection.flush();

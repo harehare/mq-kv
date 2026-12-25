@@ -7,7 +7,7 @@ use mio::Waker;
 
 use super::backlog::{Backlog, is_quiet, new_id};
 use super::copy::Copying;
-use super::{ClientId, Close, Replica, Store};
+use super::{ClientId, Replica, Store};
 use crate::aof::snapshot;
 use crate::command::table::{self, Command, ConnectionCmd, PubSubCmd, TransactionCmd};
 use crate::command::{self, Context, Log};
@@ -62,11 +62,7 @@ impl Store {
         self.upstream = None;
 
         // Replicas of a replica are not supported.
-        for id in self.replicas.keys() {
-            if let Some(session) = self.sessions.get_mut(id) {
-                session.close = Some(Close::Now);
-            }
-        }
+        self.doomed.extend(self.replicas.keys().copied());
 
         self.replicas.clear();
         self.abort_waits();
@@ -206,9 +202,7 @@ impl Store {
         for id in older {
             self.replicas.remove(&id);
 
-            if let Some(session) = self.sessions.get_mut(&id) {
-                session.close = Some(Close::Now);
-            }
+            self.doomed.push(id);
         }
 
         if self.backlog.is_none() {

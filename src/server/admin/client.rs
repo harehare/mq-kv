@@ -3,7 +3,7 @@
 use super::{ClientId, Store, bulk, error, subcommand, text};
 use crate::db::{Bytes, now_ms};
 use crate::resp::Reply;
-use crate::server::{Close, Session};
+use crate::server::Session;
 
 impl Store {
     fn describe(&self, id: ClientId, session: &Session, now: u64) -> String {
@@ -79,7 +79,7 @@ impl Store {
 
         let mut killed = 0;
 
-        for (id, session) in &mut self.sessions {
+        for (id, session) in &self.sessions {
             let hit = if by_id {
                 id.number().to_string() == value
             } else {
@@ -87,7 +87,7 @@ impl Store {
             };
 
             if hit {
-                session.close = Some(Close::Now);
+                self.doomed.push(*id);
                 killed += 1;
             }
         }

@@ -4,7 +4,6 @@ use super::{ClientId, Store, bulk, error, subcommand, text};
 use crate::acl::Acl;
 use crate::db::Bytes;
 use crate::resp::Reply;
-use crate::server::Close;
 
 impl Store {
     /// `ACL`
@@ -55,9 +54,9 @@ impl Store {
 
         let removed = names.iter().filter(|n| self.acl.remove(n)).count();
 
-        for session in self.sessions.values_mut() {
+        for (&id, session) in &self.sessions {
             if session.user.as_ref().is_some_and(|u| names.contains(u)) {
-                session.close = Some(Close::Now);
+                self.doomed.push(id);
             }
         }
 

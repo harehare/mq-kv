@@ -5,7 +5,7 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::replica::join_address;
-use super::{ClientId, Close, Store, resp3};
+use super::{ClientId, Store, resp3};
 use crate::command;
 use crate::command::script::{self, Permit};
 use crate::command::table::{
@@ -310,7 +310,7 @@ impl Store {
             Command::Transaction(c) => return self.transaction_command(id, c, args),
             Command::Connection(ConnectionCmd::Quit) => {
                 if let Some(session) = self.sessions.get_mut(&id) {
-                    session.close = Some(Close::AfterReply);
+                    session.quit = true;
                 }
 
                 Reply::ok()
