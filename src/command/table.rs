@@ -49,6 +49,9 @@ pub enum Keys {
     AllFromSecond,
     /// The first argument, and where `STORE` says.
     Sorted,
+    /// The first argument, and where `STORE` or `STOREDIST` says among the
+    /// options, which start at this argument.
+    Radius(usize),
     /// The first half of what follows `STREAMS`.
     Streams,
 }
@@ -228,6 +231,14 @@ impl Spec {
             Keys::Sorted => {
                 let options = args.get(2..).map(sort::Options::parse);
                 destination = options.and_then(Result::ok).and_then(|o| o.store);
+                1
+            }
+            Keys::Radius(options) => {
+                let mut words = args.get(options..).unwrap_or_default().windows(2);
+                let stores = |word: &[u8]| {
+                    word.eq_ignore_ascii_case(b"STORE") || word.eq_ignore_ascii_case(b"STOREDIST")
+                };
+                destination = words.rfind(|pair| stores(&pair[0])).map(|pair| &pair[1]);
                 1
             }
             Keys::Second => {
@@ -529,6 +540,23 @@ commands! {
         Lmpop = "LMPOP": write(-4).keys(Keys::Counted(1)),
         Blmpop = "BLMPOP": write(-5).keys(Keys::Counted(2)).blocks(Blocks::First),
     }
+    Geo(GeoCmd) {
+        Geoadd = "GEOADD": write(-5).grows(),
+        Geopos = "GEOPOS": read(-2),
+        Geohash = "GEOHASH": read(-2),
+        Geodist = "GEODIST": read(-4),
+        Georadius = "GEORADIUS": write(-6).keys(Keys::Radius(6)).grows(),
+        GeoradiusRo = "GEORADIUS_RO": read(-6),
+        Georadiusbymember = "GEORADIUSBYMEMBER": write(-5).keys(Keys::Radius(5)).grows(),
+        GeoradiusbymemberRo = "GEORADIUSBYMEMBER_RO": read(-5),
+        Geosearch = "GEOSEARCH": read(-7),
+        Geosearchstore = "GEOSEARCHSTORE": write(-8).keys(Keys::Two).grows(),
+    }
+    Hll(HllCmd) {
+        Pfadd = "PFADD": write(-2).grows(),
+        Pfcount = "PFCOUNT": read(-2).keys(Keys::All),
+        Pfmerge = "PFMERGE": write(-2).keys(Keys::All).grows(),
+    }
     Set(SetCmd) {
         Sadd = "SADD": write(-3).grows(),
         Srem = "SREM": write(-3),
@@ -645,8 +673,22 @@ commands! {
     }
 }
 
-/// Longer than any command name.
-const MAX_NAME: usize = 16;
+/// The length of the longest command name, so that none is ever too long to be
+/// found.
+const MAX_NAME: usize = {
+    let mut longest = 0;
+    let mut i = 0;
+
+    while i < COMMANDS.len() {
+        if COMMANDS[i].name.len() > longest {
+            longest = COMMANDS[i].name.len();
+        }
+
+        i += 1;
+    }
+
+    longest
+};
 
 /// Finds a command by name, in any case.
 pub fn lookup(name: &[u8]) -> Option<&'static Spec> {

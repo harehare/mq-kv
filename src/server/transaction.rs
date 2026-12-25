@@ -39,6 +39,8 @@ fn queueable(command: Command) -> bool {
         | Command::Hash(_)
         | Command::List(_)
         | Command::Set(_)
+        | Command::Hll(_)
+        | Command::Geo(_)
         | Command::ZSet(_)
         | Command::Stream(_)
         | Command::Sort(_)

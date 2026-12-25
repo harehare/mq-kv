@@ -14,6 +14,8 @@ pub mod script;
 
 /// The commands that recreate a memory.
 pub(crate) use recall::dump as dump_memory;
+mod geo;
+mod hll;
 mod increx;
 mod lcs;
 mod set;
@@ -511,6 +513,8 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::Hash(c) => hash::execute(ctx, c, args),
         Command::List(c) => list::execute(ctx, c, args),
         Command::Set(c) => set::execute(ctx, c, args),
+        Command::Hll(c) => hll::execute(ctx, c, args),
+        Command::Geo(c) => geo::execute(ctx, c, args),
         Command::ZSet(c) => zset::execute(ctx, c, args),
         Command::Stream(c) => stream::execute(ctx, c, args),
         Command::Sort(c) => sort::execute(ctx, c, args),

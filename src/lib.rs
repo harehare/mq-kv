@@ -15,6 +15,8 @@ pub mod dict;
 pub mod entry;
 pub mod eviction;
 pub mod footprint;
+/// Places as numbers.
+pub mod geohash;
 /// Glob matching for key and channel patterns.
 pub mod glob;
 pub mod hash;

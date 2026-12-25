@@ -2,6 +2,7 @@
 //! evicted, on `__keyspace@0__:<key>` and `__keyevent@0__:<event>`.
 
 use super::Store;
+use crate::command::table::GeoCmd as G;
 use crate::command::table::{
     self, BitCmd as B, Command, GroupVerb, HashCmd as H, KeyCmd as K, ListCmd as L,
     MarkdownCmd as Md, MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St,
@@ -287,6 +288,28 @@ fn events<'a>(
             L::Ltrim => shrink(LIST, "ltrim"),
             L::Llen | L::Lrange | L::Lindex | L::Lpos => (Vec::new(), None),
         },
+        // What is logged says whether a search stored or removed anything.
+        Command::Geo(c) => match c {
+            _ if changes.is_empty() => (Vec::new(), None),
+            G::Geoadd => keep(ZSET, "zadd"),
+            _ if logged(changes, "DEL") => {
+                let gone = changes[0].get(1);
+                let events = gone.map(|key| event(GENERIC, "del", key));
+                (events.into_iter().collect(), None)
+            }
+            G::Geosearchstore => keep(ZSET, "geosearchstore"),
+            _ => {
+                let options = args.windows(2).rev();
+                let to = options
+                    .into_iter()
+                    .find(|pair| pair[0].to_ascii_uppercase().starts_with(b"STORE"))
+                    .map(|pair| event(ZSET, "georadiusstore", &pair[1]));
+                (to.into_iter().collect(), None)
+            }
+        },
+        // `PFMERGE` is told of as an addition too.
+        Command::Hll(_) if changes.is_empty() => (Vec::new(), None),
+        Command::Hll(_) => keep(STRING, "pfadd"),
         Command::Set(c) => match c {
             S::Sadd => keep(SET, "sadd"),
             S::Srem => shrink(SET, "srem"),

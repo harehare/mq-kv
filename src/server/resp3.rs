@@ -1,6 +1,7 @@
 //! RESP3 says more about a reply than RESP2 does. Commands answer the same for
 //! both, and this adds the types on the way out.
 
+use crate::command::table::GeoCmd as G;
 use crate::command::table::{Command, HashCmd, ServerCmd, SetCmd, StreamCmd, StringCmd, ZSetCmd};
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -8,6 +9,14 @@ use crate::resp::Reply;
 fn double(reply: Reply) -> Reply {
     match reply {
         Reply::Bulk(text) => Reply::Double(text),
+        other => other,
+    }
+}
+
+/// A longitude and latitude, as numbers.
+fn coordinates(reply: Reply) -> Reply {
+    match reply {
+        Reply::Array(both) => Reply::Array(both.into_iter().map(double).collect()),
         other => other,
     }
 }
@@ -43,6 +52,20 @@ pub(super) fn shape(command: Command, args: &[Bytes], reply: Reply) -> Reply {
 
     match (command, reply) {
         (Command::Hash(H::Hgetall), Reply::Array(items)) => Reply::Map(items),
+        (Command::Geo(G::Geopos), Reply::Array(places)) => {
+            Reply::Array(places.into_iter().map(coordinates).collect())
+        }
+        (Command::Geo(_), Reply::Array(items)) if has(args, "WITHCOORD") => {
+            let found = items.into_iter().map(|item| match item {
+                Reply::Array(mut fields) => {
+                    let last = fields.pop().map(coordinates);
+                    fields.extend(last);
+                    Reply::Array(fields)
+                }
+                other => other,
+            });
+            Reply::Array(found.collect())
+        }
         (Command::String(StringCmd::Increx), Reply::Array(items)) if has(args, "BYFLOAT") => {
             Reply::Array(items.into_iter().map(double).collect())
         }
