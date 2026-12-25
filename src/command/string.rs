@@ -3,6 +3,7 @@ use super::{
     Context, Error, Result, TimeBase, TimeUnit, float_sum, parse_float, parse_int, parse_term,
     range, typed, typed_or_insert,
 };
+use super::{increx, lcs};
 use crate::db::{Bytes, Value};
 use crate::resp::Reply;
 
@@ -12,6 +13,9 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
 
     match (command, args) {
         (C::Get, [_, key]) => get(ctx, key),
+        (C::Lcs, [_, first, second, rest @ ..]) => lcs::execute(ctx, first, second, rest),
+        (C::Increx, [_, key, rest @ ..]) => increx::execute(ctx, key, rest),
+        (C::Delex, [_, key, condition, value]) => delex(ctx, key, condition, value),
         (C::Set, [_, key, value, options @ ..]) => set(ctx, key, value, options),
         (C::Setnx, [_, key, value]) => {
             let absent = ctx.value(key).is_none();
@@ -182,6 +186,23 @@ fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
     }
 
     Ok(reply)
+}
+
+/// `DELEX key IFEQ|IFNE value`
+fn delex(ctx: &mut Context, key: &Bytes, condition: &[u8], value: &[u8]) -> Result {
+    let wanted = match condition.to_ascii_uppercase().as_slice() {
+        b"IFEQ" => true,
+        b"IFNE" => false,
+        _ => return Err(Error::Syntax),
+    };
+    let met = typed!(ctx, key, Str).is_some_and(|v| (**v == *value) == wanted);
+
+    if met {
+        ctx.db.remove(key);
+        ctx.log.del(key);
+    }
+
+    Ok(Reply::Int(met.into()))
 }
 
 /// Deletes the key only if it holds `expected`, as for releasing a lock.

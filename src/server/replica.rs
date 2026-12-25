@@ -578,13 +578,18 @@ impl Store {
     }
 
     fn apply_one(&mut self, args: Args) {
-        let publish = Command::PubSub(PubSubCmd::Publish);
-
-        if let [name, channel, message] = args.as_slice()
-            && table::lookup(name).is_some_and(|s| s.command == publish)
-        {
-            self.pubsub.publish(channel, message);
-            return;
+        if let [name, channel, message] = args.as_slice() {
+            match table::lookup(name).map(|s| s.command) {
+                Some(Command::PubSub(PubSubCmd::Publish)) => {
+                    self.pubsub.publish(channel, message);
+                    return;
+                }
+                Some(Command::PubSub(PubSubCmd::Spublish)) => {
+                    self.pubsub.publish_shard(channel, message);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         let Some(upstream) = &mut self.upstream else {

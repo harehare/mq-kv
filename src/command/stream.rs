@@ -1,6 +1,7 @@
 //! Adding to streams and reading them by position. Each command's arguments are
 //! read into types first, so that nothing is changed if one is wrong.
 
+mod delete;
 mod group;
 
 use super::table::{StreamCmd, streams_at};
@@ -529,6 +530,8 @@ pub(super) fn execute(ctx: &mut Context, command: StreamCmd, args: &[Bytes]) -> 
         )),
         (C::Xrange, _) => range(ctx, args, false),
         (C::Xrevrange, _) => range(ctx, args, true),
+        (C::Xdelex, [_, key, rest @ ..]) => delete::execute(ctx, key, None, rest),
+        (C::Xackdel, [_, key, group, rest @ ..]) => delete::execute(ctx, key, Some(group), rest),
         (C::Xdel, [_, key, ids @ ..]) => delete(ctx, args, key, ids),
         (C::Xtrim, [_, key, options @ ..]) => trim(ctx, key, options),
         (C::Xsetid, [_, key, last, rest @ ..]) => set_id(ctx, args, key, last, rest),

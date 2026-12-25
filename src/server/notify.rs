@@ -144,7 +144,24 @@ fn events<'a>(
                 (out, None)
             }
             St::Setnx | St::Getset => keep(STRING, "set"),
-            St::Getdel | St::Delifeq => keep(GENERIC, "del"),
+            St::Getdel | St::Delifeq | St::Delex => keep(GENERIC, "del"),
+            St::Increx if logged(changes, "DEL") => keep(EXPIRED, "expired"),
+            St::Increx if changes.is_empty() => (Vec::new(), None),
+            St::Increx => {
+                let float = args.iter().any(|a| a.eq_ignore_ascii_case(b"BYFLOAT"));
+                let added = if float { "incrbyfloat" } else { "incrby" };
+                let mut events = vec![event(STRING, added, key)];
+
+                if logged(changes, "PEXPIREAT") {
+                    events.push(event(GENERIC, "expire", key));
+                }
+
+                if logged(changes, "PERSIST") {
+                    events.push(event(GENERIC, "persist", key));
+                }
+
+                (events, None)
+            }
             St::Getex if logged(changes, "PERSIST") => keep(GENERIC, "persist"),
             St::Getex if logged(changes, "DEL") => keep(EXPIRED, "expired"),
             St::Getex => keep(GENERIC, "expire"),
@@ -174,7 +191,9 @@ fn events<'a>(
             St::Incr | St::Incrby | St::Decr | St::Decrby => keep(STRING, "incrby"),
             St::Incrbyfloat => keep(STRING, "incrbyfloat"),
             St::Append => keep(STRING, "append"),
-            St::Get | St::Mget | St::Getrange | St::Substr | St::Strlen => (Vec::new(), None),
+            St::Get | St::Mget | St::Getrange | St::Substr | St::Strlen | St::Lcs => {
+                (Vec::new(), None)
+            }
         },
         Command::Keys(c) => match c {
             // Only the keys that were there are logged.
@@ -319,6 +338,11 @@ fn events<'a>(
             }
             X::Xtrim => keep(STREAM, "xtrim"),
             X::Xdel => keep(STREAM, "xdel"),
+            // Only if something went, whatever was acknowledged.
+            X::Xdelex | X::Xackdel if logged(changes, "XDEL") => {
+                (vec![event(STREAM, "xdel", key)], None)
+            }
+            X::Xdelex | X::Xackdel => (Vec::new(), None),
             X::Xsetid => keep(STREAM, "xsetid"),
             // The consumer may be new.
             X::Xreadgroup | X::Xclaim | X::Xautoclaim => (

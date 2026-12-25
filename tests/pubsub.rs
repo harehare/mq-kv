@@ -68,3 +68,33 @@ fn replicas_subscribers_get_the_messages() {
     Client::new(primary).run("PUBLISH c hi");
     assert_eq!(sub.read(), "[message c hi]");
 }
+
+#[test]
+fn shard_channels_are_their_own() {
+    let primary = start(Config::default);
+    let replica = start(Config::default);
+    let mut sub = Client::new(replica);
+    let mut patterns = Client::new(replica);
+    let mut r = Client::new(replica);
+    r.run(&format!("REPLICAOF 127.0.0.1 {}", primary.port()));
+    r.until("INFO replication", |v| v.contains("master_link_status:up"));
+
+    assert_eq!(sub.run("SUBSCRIBE c"), "[subscribe c :1]");
+    // Counted apart from the others.
+    assert_eq!(sub.run("SSUBSCRIBE c"), "[ssubscribe c :1]");
+    patterns.run("PSUBSCRIBE *");
+    assert_eq!(r.run("PUBSUB SHARDCHANNELS"), "[c]");
+    assert_eq!(r.run("PUBSUB SHARDNUMSUB c d"), "[c :1 d :0]");
+
+    let mut publisher = Client::new(primary);
+    publisher.run("SPUBLISH c shard");
+    publisher.run("PUBLISH c plain");
+    assert_eq!(sub.read(), "[smessage c shard]");
+    assert_eq!(sub.read(), "[message c plain]");
+    // A pattern does not see a shard channel.
+    assert_eq!(patterns.read(), "[pmessage * c plain]");
+
+    assert_eq!(sub.run("SUNSUBSCRIBE"), "[sunsubscribe c :0]");
+    assert_eq!(r.run("SPUBLISH c x"), ":0");
+    assert_eq!(sub.run("UNSUBSCRIBE"), "[unsubscribe c :0]");
+}

@@ -1070,6 +1070,92 @@ OBJECT ENCODING mid
 SADD few 1 2 3
 SADD few x
 OBJECT ENCODING few
+SET l1 ohmytext
+SET l2 mynewtext
+LCS l1 l2
+LCS l1 l2 LEN
+LCS l1 l2 IDX
+LCS l1 l2 IDX MINMATCHLEN 4
+LCS l1 l2 IDX WITHMATCHLEN
+LCS l1 l2 LEN IDX
+LCS l1 l2 BOGUS
+LCS l1 none
+LCS none none IDX
+RPUSH ll a
+LCS l1 ll
+SET dx v
+DELEX dx IFEQ w
+DELEX dx IFNE v
+DELEX dx BOGUS v
+DELEX dx IFEQ v
+DELEX dx IFEQ v
+DELEX ll IFEQ v
+DELEX dx IFEQ
+INCREX ic
+INCREX ic BYINT 5
+INCREX ic BYINT 5 UBOUND 8
+INCREX ic BYINT 5 UBOUND 8 SATURATE
+INCREX ic BYINT -100 LBOUND 0
+INCREX ic BYINT -100 LBOUND 0 SATURATE
+INCREX ic NX
+INCREX ic XX BYINT 2
+INCREX nokey XX
+EXISTS nokey
+INCREX ic EX 100
+TTL ic
+INCREX ic EX 500 ENX
+TTL ic
+INCREX ic
+TTL ic
+INCREX ic PERSIST
+TTL ic
+INCREX ic ENX
+INCREX ic EX 0
+INCREX ic EXAT 1
+EXISTS ic
+INCREX fl BYFLOAT 1.5
+INCREX fl BYFLOAT 2 UBOUND 3 SATURATE
+GET fl
+INCREX fl BYINT 1
+INCREX ic2 BYINT 9223372036854775807
+INCREX ic2 BYINT 1
+INCREX ic2 BYINT 1 SATURATE
+INCREX ic2 LBOUND 5 UBOUND 1
+INCREX ic2 BYINT 1 BYFLOAT 1
+INCREX ic2 BYINT x
+INCREX ic2 NX XX
+INCREX ic2 BOGUS
+INCREX ll
+XADD xd 1-1 a 1
+XADD xd 2-1 a 2
+XADD xd 3-1 a 3
+XADD xd 4-1 a 4
+XADD xd 5-1 a 5
+XGROUP CREATE xd g1 0
+XGROUP CREATE xd g2 0
+XREADGROUP GROUP g1 c COUNT 3 STREAMS xd >
+XREADGROUP GROUP g2 c COUNT 2 STREAMS xd >
+XDELEX xd ACKED IDS 2 1-1 5-1
+XDELEX xd KEEPREF IDS 2 1-1 9-9
+XPENDING xd g1
+XDELEX xd DELREF IDS 1 2-1
+XPENDING xd g1
+XPENDING xd g2
+XACKDEL xd g1 IDS 2 3-1 9-9
+XPENDING xd g1
+XACKDEL xd g2 ACKED IDS 1 1-1
+XACKDEL xd nogroup IDS 1 4-1
+XACKDEL nokey g IDS 2 1-1 2-1
+XDELEX nokey IDS 1 1-1
+XDELEX xd IDS 0
+XDELEX xd IDS 2 1-1
+XDELEX xd IDS 1 bad
+XDELEX xd BOGUS 1 1-1
+XRANGE xd - +
+XINFO STREAM xd
+SPUBLISH ch hello
+PUBSUB SHARDCHANNELS
+PUBSUB SHARDNUMSUB ch
 """.strip().splitlines()
 
 
@@ -1159,9 +1245,9 @@ def main():
     listed = theirs([b"COMMAND", b"LIST"])
     top = {c.decode().upper() for c in listed if b"|" not in c}
     # Sent bare, these end the connection, or in mq-kv's case mean something else.
-    skip = {"QUIT", "SYNC"}
+    skip = {"QUIT", "SYNC", "SHUTDOWN"}
     have = [c for c in top - skip if not str(ours([c.encode()])).count("unknown command")]
-    have += ["QUIT"]
+    have += ["QUIT", "SHUTDOWN"]
     ours([b"FLUSHALL"])
     print(f"commands: {len(have)} of Valkey's {len(top)}")
 

@@ -23,6 +23,9 @@ fn every_command_in_the_table_exists() {
         "LASTSAVE",
         "BGREWRITEAOF",
         "REPLICAOF",
+        "SLAVEOF",
+        // It would stop the server.
+        "SHUTDOWN",
         "SYNC",
         "CLIENT",
         "AUTH",
@@ -264,4 +267,27 @@ fn a_replica_reconnects_and_resyncs() {
     assert_eq!(p.run(&format!("CLIENT KILL ID {id}")), ":1");
     p.run("SET k 2");
     r.until("GET k", |v| v == "2");
+}
+
+#[test]
+fn shutdown_closes_the_connection_after_the_log_is_on_disk() {
+    let path = std::env::temp_dir().join(format!("mq-kv-shutdown-{}", std::process::id()));
+    let log = path.clone();
+    let addr = common::serve(move || {
+        let mut store = Store::new(Config::default());
+        store.aof = Some(Aof::open(&log, Fsync::EverySec, &mut store.db).unwrap());
+        store
+    });
+    let mut client = Client::new(addr);
+    assert_eq!(client.run("SET k v"), "+OK");
+    assert!(
+        client
+            .run("SHUTDOWN SAVE NOSAVE")
+            .starts_with("-ERR syntax")
+    );
+    assert!(client.run("SHUTDOWN ABORT").starts_with("-ERR"));
+    client.send("SHUTDOWN NOSAVE");
+    assert!(client.closed());
+    assert!(std::fs::read(&path).unwrap().windows(1).any(|b| b == b"k"));
+    std::fs::remove_file(path).unwrap();
 }

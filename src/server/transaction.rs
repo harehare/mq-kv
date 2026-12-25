@@ -22,9 +22,17 @@ fn queueable(command: Command) -> bool {
         // These block, change the server's role, or would log half a transaction.
         Command::Server(c) => !matches!(
             c,
-            ServerCmd::Sync | ServerCmd::Save | ServerCmd::Replicaof | ServerCmd::Bgrewriteaof
+            ServerCmd::Sync
+                | ServerCmd::Save
+                | ServerCmd::Replicaof
+                | ServerCmd::Slaveof
+                | ServerCmd::Shutdown
+                | ServerCmd::Bgrewriteaof
         ),
-        Command::PubSub(c) => matches!(c, PubSubCmd::Publish | PubSubCmd::Pubsub),
+        Command::PubSub(c) => matches!(
+            c,
+            PubSubCmd::Publish | PubSubCmd::Spublish | PubSubCmd::Pubsub
+        ),
         Command::Transaction(c) => c == TransactionCmd::Unwatch,
         Command::Keys(_)
         | Command::String(_)

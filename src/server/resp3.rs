@@ -1,7 +1,7 @@
 //! RESP3 says more about a reply than RESP2 does. Commands answer the same for
 //! both, and this adds the types on the way out.
 
-use crate::command::table::{Command, HashCmd, ServerCmd, SetCmd, StreamCmd, ZSetCmd};
+use crate::command::table::{Command, HashCmd, ServerCmd, SetCmd, StreamCmd, StringCmd, ZSetCmd};
 use crate::db::Bytes;
 use crate::resp::Reply;
 
@@ -43,6 +43,9 @@ pub(super) fn shape(command: Command, args: &[Bytes], reply: Reply) -> Reply {
 
     match (command, reply) {
         (Command::Hash(H::Hgetall), Reply::Array(items)) => Reply::Map(items),
+        (Command::String(StringCmd::Increx), Reply::Array(items)) if has(args, "BYFLOAT") => {
+            Reply::Array(items.into_iter().map(double).collect())
+        }
         // By stream.
         (Command::Stream(St::Xread | St::Xreadgroup), Reply::Array(streams)) => Reply::Map(
             streams

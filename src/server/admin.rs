@@ -61,7 +61,12 @@ impl Store {
             ServerCmd::Lastsave => Reply::count(self.backups.last_saved() / 1000),
             ServerCmd::Bgrewriteaof => self.rewrite(),
             ServerCmd::Role => self.role(),
-            ServerCmd::Replicaof => self.replicaof(args),
+            ServerCmd::Replicaof | ServerCmd::Slaveof => self.replicaof(args),
+            ServerCmd::Shutdown => match self.shutdown(args) {
+                // The connection closes instead.
+                None => return Ok(None),
+                Some(refused) => refused,
+            },
             ServerCmd::Sync => return Ok(self.sync(id, args)),
             ServerCmd::Vote => self.vote(args),
             ServerCmd::Leader => self.meet_leader(args),

@@ -14,6 +14,8 @@ pub mod script;
 
 /// The commands that recreate a memory.
 pub(crate) use recall::dump as dump_memory;
+mod increx;
+mod lcs;
 mod set;
 pub(crate) mod sort;
 mod stream;

@@ -394,6 +394,8 @@ commands! {
         Lastsave = "LASTSAVE": admin(1),
         Bgrewriteaof = "BGREWRITEAOF": admin(1),
         Replicaof = "REPLICAOF": admin(3),
+        Slaveof = "SLAVEOF": admin(3),
+        Shutdown = "SHUTDOWN": admin(-1),
         Role = "ROLE": admin(1),
         Sync = "SYNC": admin(-1),
         Vote = "VOTE": admin(6),
@@ -408,6 +410,9 @@ commands! {
         Punsubscribe = "PUNSUBSCRIBE": pubsub(-1),
         Publish = "PUBLISH": pubsub(3).channels(Channels::First),
         Pubsub = "PUBSUB": pubsub(-2),
+        Ssubscribe = "SSUBSCRIBE": pubsub(-2).channels(Channels::All),
+        Sunsubscribe = "SUNSUBSCRIBE": pubsub(-1),
+        Spublish = "SPUBLISH": pubsub(3).channels(Channels::First),
     }
     Transaction(TransactionCmd) {
         Multi = "MULTI": connection(1),
@@ -464,6 +469,9 @@ commands! {
         Msetex = "MSETEX": write(-4).keys(Keys::CountedPairs).grows(),
         Substr = "SUBSTR": read(4),
         Getex = "GETEX": write(-2),
+        Lcs = "LCS": read(-3).keys(Keys::Two),
+        Delex = "DELEX": write(4),
+        Increx = "INCREX": write(-2).grows(),
         Delifeq = "DELIFEQ": write(3),
         Incrbyfloat = "INCRBYFLOAT": write(3).grows(),
     }
@@ -583,6 +591,8 @@ commands! {
         Xrange = "XRANGE": read(-4),
         Xrevrange = "XREVRANGE": read(-4),
         Xdel = "XDEL": write(-3),
+        Xdelex = "XDELEX": write(-5),
+        Xackdel = "XACKDEL": write(-6),
         Xtrim = "XTRIM": write(-4),
         Xsetid = "XSETID": write(-3),
         Xread = "XREAD": read(-4).keys(Keys::Streams).blocks(Blocks::Option),

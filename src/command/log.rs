@@ -254,6 +254,17 @@ impl Log {
         }
     }
 
+    /// `XDEL key id...`
+    pub fn xdel(&mut self, key: &[u8], ids: &[StreamId]) {
+        for part in ids.chunks(1024) {
+            self.push(|| {
+                let mut command = args([b"XDEL", key]);
+                command.extend(part.iter().map(|id| id.to_string().into_bytes()));
+                command
+            });
+        }
+    }
+
     /// `XGROUP CREATE key group id MKSTREAM ENTRIESREAD n`
     pub fn xgroup_create(&mut self, key: &[u8], group: &[u8], id: StreamId, read: Option<u64>) {
         self.push(|| {

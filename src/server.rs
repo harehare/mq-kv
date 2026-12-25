@@ -164,6 +164,8 @@ pub struct Store {
     /// Backup state.
     pub backups: Backups,
     stats: Stats,
+    /// `SHUTDOWN` was run.
+    stopping: bool,
     sessions: HashMap<ClientId, Session, Trusted>,
     pubsub: PubSub,
     blocking: Blocking,
@@ -223,6 +225,7 @@ impl Store {
             acl,
             backups: Backups::default(),
             stats: Stats::new(),
+            stopping: false,
             sessions: HashMap::default(),
             pubsub: PubSub::default(),
             blocking: Blocking::default(),
@@ -366,8 +369,10 @@ impl Store {
             }
 
             // Messages reach replicas' subscribers but are not kept.
-            let publish = Command::PubSub(PubSubCmd::Publish);
-            let kept = table::lookup(&command[0]).is_none_or(|s| s.command != publish);
+            let kept = !matches!(
+                table::lookup(&command[0]).map(|s| s.command),
+                Some(Command::PubSub(PubSubCmd::Publish | PubSubCmd::Spublish))
+            );
 
             if let Some(aof) = &mut self.aof
                 && kept

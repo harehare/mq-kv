@@ -74,6 +74,8 @@ pub(super) struct Watch {
 pub(super) struct Subscriptions {
     pub channels: BTreeSet<Bytes>,
     pub patterns: BTreeSet<Bytes>,
+    /// Channels of `SSUBSCRIBE`, which are counted apart.
+    pub shards: BTreeSet<Bytes>,
 }
 
 impl Subscriptions {

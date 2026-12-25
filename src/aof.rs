@@ -427,6 +427,12 @@ impl Aof {
         Ok(())
     }
 
+    /// Writes appended commands and waits for the disk to have them.
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.commit()?;
+        self.current().sync_data()
+    }
+
     /// Bytes buffered for the log, which `maxmemory` leaves out.
     pub fn buffered(&self) -> usize {
         self.pending.capacity()

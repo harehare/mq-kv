@@ -281,3 +281,31 @@ fn counts_at_their_limit_are_still_read_back() {
 
     assert_eq!(stream(&pair.db, "s").log.added(), max.unsigned_abs());
 }
+
+#[test]
+fn deleting_by_reference_is_logged_as_what_it_did() {
+    let mut pair = Pair {
+        now: 1000,
+        ..Pair::default()
+    };
+
+    for line in [
+        "XADD s 1-0 f v",
+        "XADD s 2-0 f v",
+        "XADD s 3-0 f v",
+        "XADD s 4-0 f v",
+        "XGROUP CREATE s a 0",
+        "XGROUP CREATE s b 0",
+        "XREADGROUP GROUP a c COUNT 3 STREAMS s >",
+        "XREADGROUP GROUP b c COUNT 2 STREAMS s >",
+        "XDELEX s ACKED IDS 2 1-0 4-0",
+        "XDELEX s KEEPREF IDS 1 1-0",
+        "XDELEX s DELREF IDS 2 2-0 9-9",
+        "XACKDEL s a IDS 2 3-0 9-9",
+        "XACKDEL s b ACKED IDS 1 1-0",
+    ] {
+        let reply = pair.run(line);
+        assert!(!matches!(reply, Reply::Error(_)), "{line}: {reply:?}");
+        pair.assert_same("s");
+    }
+}

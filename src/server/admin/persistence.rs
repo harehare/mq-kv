@@ -1,6 +1,7 @@
 //! `SAVE`, `BGSAVE` and `BGREWRITEAOF`.
 
 use super::{Store, error};
+use crate::db::Bytes;
 use crate::db::now_ms;
 use crate::resp::Reply;
 
@@ -11,6 +12,52 @@ impl Store {
             Ok(()) => Reply::ok(),
             Err(e) => error(format!("ERR {e}")),
         }
+    }
+
+    /// `SHUTDOWN [NOSAVE|SAVE] [NOW] [FORCE] | ABORT`. `None` once the server
+    /// is to stop; what is logged is made durable first.
+    pub(super) fn shutdown(&mut self, args: &[Bytes]) -> Option<Reply> {
+        let (mut save, mut no_save, mut force, mut abort) = (false, false, false, false);
+
+        for word in &args[1..] {
+            match word.to_ascii_uppercase().as_slice() {
+                b"SAVE" => save = true,
+                b"NOSAVE" => no_save = true,
+                // Nothing is waited for, so there is nothing to hurry.
+                b"NOW" => {}
+                b"FORCE" => force = true,
+                b"ABORT" => abort = true,
+                _ => return Some(error("ERR syntax error")),
+            }
+        }
+
+        if (save && no_save) || (abort && args.len() > 2) {
+            return Some(error("ERR syntax error"));
+        }
+
+        if abort {
+            return Some(error("ERR No shutdown in progress."));
+        }
+
+        if save {
+            let saved = self.backups.save(&self.db, now_ms());
+
+            if let Err(e) = saved
+                && !force
+            {
+                return Some(error(format!("ERR {e}")));
+            }
+        }
+
+        if let Some(aof) = &mut self.aof
+            && let Err(e) = aof.sync()
+            && !force
+        {
+            return Some(error(format!("ERR {e}")));
+        }
+
+        self.stopping = true;
+        None
     }
 
     /// `BGSAVE`
