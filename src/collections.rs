@@ -2,6 +2,7 @@
 //! `Pack` that is searched from the start and scanned in one reply; a large one
 //! is a hash table that can be scanned a part at a time.
 
+use crate::footprint::Samples;
 use std::ops::Bound;
 
 use crate::db::{Bytes, End, Score};
@@ -150,6 +151,19 @@ impl<'a, V: Cell> View<'a, V> {
 }
 
 impl<V: Cell> Table<V> {
+    /// Whether the entries are packed, not in a hash table.
+    pub fn is_packed(&self) -> bool {
+        matches!(self, Self::Small(_))
+    }
+
+    /// Bytes it holds on the heap, with what `held` says each value holds.
+    pub fn heap_size(&self, samples: Samples, held: impl Fn(&V) -> usize) -> usize {
+        match self {
+            Self::Small(pack) => pack.heap_size(),
+            Self::Large(dict) => size_of::<Dict<V>>() + dict.heap_size(samples, held),
+        }
+    }
+
     /// Stores a value; true if `name` is new.
     pub fn insert(&mut self, name: &[u8], value: &[u8]) -> bool {
         let pack = match self {
@@ -259,6 +273,16 @@ impl<V: Cell> Table<V> {
 pub struct Set(Table<()>);
 
 impl Set {
+    /// Whether the members are packed, not in a hash table.
+    pub fn is_packed(&self) -> bool {
+        self.0.is_packed()
+    }
+
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        self.0.heap_size(samples, |_| 0)
+    }
+
     /// True if `member` is new.
     pub fn insert(&mut self, member: &[u8]) -> bool {
         self.0.insert(member, &[])
@@ -370,6 +394,19 @@ fn remove_pair(pack: &mut Pack, at: usize) {
 }
 
 impl SortedSet {
+    /// Whether the members are packed, not ranked.
+    pub fn is_packed(&self) -> bool {
+        matches!(self, Self::Small(_))
+    }
+
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        match self {
+            Self::Small(pack) => pack.heap_size(),
+            Self::Large(ranked) => size_of::<Ranked>() + ranked.heap_size(samples),
+        }
+    }
+
     /// Returns `true` if `member` is new.
     pub fn insert(&mut self, member: &[u8], score: f64) -> bool {
         // -0.0 sorts apart from 0.0 under `total_cmp`.

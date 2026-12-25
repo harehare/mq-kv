@@ -2,6 +2,7 @@
 //! which remember what each of their consumers has been given and not yet
 //! acknowledged.
 
+use crate::footprint::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
@@ -199,6 +200,26 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Bytes it holds on the heap. Those of the trees themselves are judged
+    /// from the size of what they hold.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        // A node of a tree has room for 11, and appending leaves them with 6.
+        let entry = size_of::<(StreamId, Pack)>() * 11 / 6;
+        let entries = self.log.entries.values().map(|p| entry + p.heap_size());
+        let groups = self.groups.iter().map(|(name, group)| {
+            let pending = size_of::<(StreamId, Pending)>() + size_of::<StreamId>();
+            let consumers = group
+                .consumers
+                .keys()
+                .map(|c| size_of::<(Bytes, Consumer)>() + c.capacity());
+            size_of::<(Bytes, Group)>()
+                + name.capacity()
+                + group.pending.len() * pending
+                + consumers.sum::<usize>()
+        });
+        samples.total(self.log.len(), entries) + groups.sum::<usize>()
+    }
+
     /// A group to change, with the entries it reads.
     pub fn group_mut(&mut self, name: &[u8]) -> Option<(&EntryLog, &mut Group)> {
         Some((&self.log, self.groups.get_mut(name)?))

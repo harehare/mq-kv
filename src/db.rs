@@ -1,5 +1,6 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
+use crate::footprint::Samples;
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -301,6 +302,75 @@ impl Value {
             Self::List(l) => l.is_empty(),
             Self::Set(s) => s.is_empty(),
             Self::ZSet(z) => z.is_empty(),
+        }
+    }
+}
+
+impl Value {
+    /// The name Valkey gives the form closest to the one this is kept in, under
+    /// a key this long.
+    pub fn encoding(&self, key_len: usize) -> &'static str {
+        let packed_or = |packed, other| if packed { "listpack" } else { other };
+
+        match self {
+            // Numbers are not kept as such: this tells what the text is.
+            Self::Str(s) if is_integer(s) => "int",
+            // As far as Valkey puts the key and value in one allocation.
+            Self::Str(s) if key_len + s.len() <= 112 => "embstr",
+            Self::Str(_) | Self::Markdown(_) | Self::Memory(_) => "raw",
+            Self::Hash(h) => packed_or(matches!(h, Hash::Small(_)), "hashtable"),
+            Self::List(l) => packed_or(l.is_packed(), "quicklist"),
+            Self::Set(s) => packed_or(s.is_packed(), "hashtable"),
+            Self::ZSet(z) => packed_or(z.is_packed(), "skiplist"),
+            Self::Stream(_) => "stream",
+        }
+    }
+
+    /// Bytes it holds on the heap, beyond its own place in the key's entry.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        match self {
+            Self::Str(s) => s.heap_size(),
+            Self::Hash(h) => h.heap_size(samples),
+            Self::List(l) => l.heap_size(samples),
+            Self::Set(s) => s.heap_size(samples),
+            Self::ZSet(z) => z.heap_size(samples),
+            Self::Stream(s) => size_of::<Stream>() + s.heap_size(samples),
+            Self::Markdown(d) => cloned_size(d),
+            Self::Memory(m) => cloned_size(m),
+        }
+    }
+}
+
+/// Whether `text` is a whole number spelled the one way it is written back.
+fn is_integer(text: &[u8]) -> bool {
+    crate::resp::number(text).is_some_and(|n| n.to_string().as_bytes() == text)
+}
+
+/// What a copy of `value` allocates, for those made of too many nested parts to
+/// add up one by one.
+fn cloned_size<T: Clone>(value: &T) -> usize {
+    let before = crate::memory::used();
+    let copy = value.clone();
+    let size = crate::memory::used().saturating_sub(before);
+    drop(copy);
+    size_of::<T>() + size
+}
+
+impl Hash {
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        match self {
+            Self::Small(pack) => pack.heap_size(),
+            Self::Full(hash) => {
+                let expiries = hash.expiries.as_ref().map_or(0, |e| {
+                    let times = e
+                        .times
+                        .keys()
+                        .map(|field| size_of::<(Bytes, u64)>() + field.capacity());
+                    size_of::<Expiries>() + samples.total(e.times.len(), times)
+                });
+                size_of::<FullHash>() + hash.fields.heap_size(samples, Field::heap_size) + expiries
+            }
         }
     }
 }

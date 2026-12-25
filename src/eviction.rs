@@ -118,6 +118,16 @@ impl Access {
             .saturating_sub(u8::try_from(idle).unwrap_or(u8::MAX))
     }
 
+    /// Whole seconds since the last use.
+    pub fn idle_seconds(self, now: u64) -> u32 {
+        ((now / 1000) as u32).saturating_sub(self.at)
+    }
+
+    /// How often it is used: a logarithmic count, lower the longer it is idle.
+    pub fn frequency(self, now: u64) -> u8 {
+        self.decayed(now)
+    }
+
     /// Records a use.
     pub fn touch(&mut self, now: u64, rng: &mut Rng) {
         let mut frequency = self.decayed(now);

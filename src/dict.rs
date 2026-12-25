@@ -1,6 +1,7 @@
 //! Hash table with incremental rehashing, in buckets of one cache line, after
 //! Valkey's `hashtable`.
 
+use crate::footprint::Samples;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::iter;
 use std::time::{Duration, Instant};
@@ -131,6 +132,24 @@ impl<V> Default for Dict<V> {
 }
 
 impl<V> Dict<V> {
+    /// Bytes it holds on the heap, with what `held` says each value holds.
+    pub fn heap_size(&self, samples: Samples, held: impl Fn(&V) -> usize) -> usize {
+        let buckets: usize = self
+            .tables
+            .iter()
+            .map(|table| {
+                let overflow = table.iter().flat_map(|bucket| {
+                    iter::successors(bucket.next.as_deref(), |b| b.next.as_deref())
+                });
+                (table.capacity() + overflow.count()) * size_of::<Bucket<V>>()
+            })
+            .sum();
+        let entries = self
+            .iter()
+            .map(|(name, value)| Entry::<V>::size_for(name.len()) + held(value));
+        buckets + samples.total(self.len(), entries)
+    }
+
     /// An empty table.
     pub fn new() -> Self {
         Self {

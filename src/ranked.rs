@@ -5,6 +5,7 @@
 use crate::db::Score;
 use crate::dict::Dict;
 use crate::entry::Ref;
+use crate::footprint::Samples;
 
 /// The most members of a block. Adding one moves the pointers after it.
 const FULL: usize = 256;
@@ -127,6 +128,17 @@ impl Order {
 }
 
 impl Ranked {
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        let order = &self.order;
+        let blocks = order.blocks.iter();
+        let pointers: usize = blocks.map(|b| b.capacity() * size_of::<Ref<Score>>()).sum();
+        self.members.heap_size(samples, |_| 0)
+            + order.blocks.capacity() * size_of::<Vec<Ref<Score>>>()
+            + pointers
+            + order.counts.capacity() * size_of::<u16>()
+    }
+
     /// True if `member` is new.
     pub fn insert(&mut self, member: &[u8], score: Score) -> bool {
         let old = self.score(member);

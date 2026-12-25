@@ -53,6 +53,11 @@ fn layout<V>(len: usize) -> Layout {
 }
 
 impl<V> Entry<V> {
+    /// Bytes the allocation of one with a name this long takes.
+    pub fn size_for(name_len: usize) -> usize {
+        layout::<V>(name_len).size()
+    }
+
     /// Where it starts, for a prefetch.
     pub fn address(&self) -> *const u8 {
         self.at.as_ptr()

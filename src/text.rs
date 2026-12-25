@@ -39,6 +39,15 @@ impl<const N: usize> Text<N> {
         Some(Self(Form::Short { len, bytes }))
     }
 
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self) -> usize {
+        match &self.0 {
+            Form::Short { .. } => 0,
+            Form::Long(entry) => Entry::<()>::size_for(entry.name().len()),
+            Form::Growing(bytes) => size_of::<Vec<u8>>() + bytes.capacity(),
+        }
+    }
+
     /// Changes the bytes. Costs a copy the first time and for short ones.
     pub fn edit(&mut self, change: impl FnOnce(&mut Vec<u8>)) {
         if let Form::Growing(bytes) = &mut self.0 {

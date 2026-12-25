@@ -81,6 +81,11 @@ fn read_varint<'a>(bytes: impl Iterator<Item = &'a u8>) -> (usize, usize) {
 }
 
 impl Pack {
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self) -> usize {
+        self.0.len()
+    }
+
     /// Number of items.
     pub fn len(&self) -> usize {
         match *self.0 {

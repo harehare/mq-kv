@@ -1,6 +1,7 @@
 //! Lists: items packed together, in several packs once there are many, after
 //! Valkey's `quicklist`.
 
+use crate::footprint::Samples;
 use std::collections::VecDeque;
 
 use crate::db::Bytes;
@@ -120,6 +121,24 @@ impl Packs {
 }
 
 impl List {
+    /// Whether it is a single pack.
+    pub fn is_packed(&self) -> bool {
+        matches!(self, Self::Small(_))
+    }
+
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self, samples: Samples) -> usize {
+        match self {
+            Self::Small(pack) => pack.heap_size(),
+            Self::Large(list) => {
+                let packs = list.packs.iter().map(Pack::heap_size);
+                size_of::<Packs>()
+                    + list.packs.capacity() * size_of::<Pack>()
+                    + samples.total(list.packs.len(), packs)
+            }
+        }
+    }
+
     /// Number of items.
     pub fn len(&self) -> usize {
         match self {

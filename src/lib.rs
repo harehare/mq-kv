@@ -14,6 +14,7 @@ pub mod dict;
 #[allow(unsafe_code)]
 pub mod entry;
 pub mod eviction;
+pub mod footprint;
 /// Glob matching for key and channel patterns.
 pub mod glob;
 pub mod hash;

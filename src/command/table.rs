@@ -541,6 +541,10 @@ commands! {
         Bitfield = "BITFIELD": write(-2).grows(),
         BitfieldRo = "BITFIELD_RO": read(-2),
     }
+    Inspect(InspectCmd) {
+        Object = "OBJECT": read(-2).keys(Keys::Second),
+        MemoryOf = "MEMORY": read(-2).keys(Keys::Second),
+    }
     Markdown(MarkdownCmd) {
         Set = "MD.SET": write(3).grows(),
         Get = "MD.GET": read(2),

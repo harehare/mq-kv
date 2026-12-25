@@ -288,6 +288,7 @@ fn events<'a>(
             }
             _ => (Vec::new(), None),
         },
+        Command::Inspect(_) => (Vec::new(), None),
         Command::Stream(c) => match c {
             X::Xadd => {
                 let mut out = one(STREAM, "xadd");

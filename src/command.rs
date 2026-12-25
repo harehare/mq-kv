@@ -4,6 +4,7 @@
 mod bits;
 mod connection;
 mod hash;
+mod inspect;
 mod keys;
 mod list;
 mod log;
@@ -512,6 +513,7 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::Set(c) => set::execute(ctx, c, args),
         Command::ZSet(c) => zset::execute(ctx, c, args),
         Command::Stream(c) => stream::execute(ctx, c, args),
+        Command::Inspect(c) => inspect::execute(ctx, c, args),
         Command::Bitmap(c) => bits::execute(ctx, c, args),
         Command::Markdown(c) => markdown::execute(ctx, c, args),
         Command::Memory(c) => recall::execute(ctx, c, args),
