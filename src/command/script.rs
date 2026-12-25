@@ -92,14 +92,7 @@ fn argument(value: &RuntimeValue) -> std::result::Result<Bytes, HostFunctionErro
 }
 
 /// Runs `name key [value]` for the script.
-fn call(name: &str, command: StringCmd, values: &[RuntimeValue], wanted: usize) -> HostFnResult {
-    if values.len() != wanted {
-        return Err(HostFunctionError::new(format!(
-            "expected {wanted} arguments, got {}",
-            values.len()
-        )));
-    }
-
+fn call(name: &str, command: StringCmd, values: &[RuntimeValue]) -> HostFnResult {
     let mut args = vec![name.as_bytes().to_vec()];
 
     for value in values {
@@ -139,14 +132,15 @@ fn new_engine() -> DefaultEngine {
     engine.load_builtin_module();
     engine.set_timeout(TIMEOUT);
     engine.set_max_call_stack_depth(CALL_DEPTH);
-    engine.register_fn("kv_get", |v: &[RuntimeValue]| {
-        call("GET", StringCmd::Get, v, 1)
+    // Typed arguments let the piped value stand in for the key.
+    engine.register_fn("kv_get", |key: RuntimeValue| {
+        call("GET", StringCmd::Get, &[key])
     });
-    engine.register_fn("kv_set", |v: &[RuntimeValue]| {
-        call("SET", StringCmd::Set, v, 2)
+    engine.register_fn("kv_set", |key: RuntimeValue, value: RuntimeValue| {
+        call("SET", StringCmd::Set, &[key, value])
     });
-    engine.register_fn("kv_incr", |v: &[RuntimeValue]| {
-        call("INCR", StringCmd::Incr, v, 1)
+    engine.register_fn("kv_incr", |key: RuntimeValue| {
+        call("INCR", StringCmd::Incr, &[key])
     });
     engine
 }
