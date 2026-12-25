@@ -171,6 +171,14 @@ impl Store {
             }
         }
 
+        // Those that only read would not notice, and go on reading what may be old.
+        // Connecting again, they can look for the primary.
+        if self.group.is_some() {
+            for session in self.sessions.values_mut() {
+                session.close = Some(Close::Now);
+            }
+        }
+
         self.replicas.clear();
         self.abort_waits();
         self.abandon_unsynced();

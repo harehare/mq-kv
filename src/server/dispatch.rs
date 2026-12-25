@@ -2,6 +2,7 @@
 
 use std::io;
 
+use super::replica::join_address;
 use super::{ClientId, Close, Store, resp3};
 use crate::command;
 use crate::command::script::{self, Permit};
@@ -180,9 +181,14 @@ impl Store {
         }
 
         if spec.category == Category::Write && self.is_replica() {
-            return Err(error(
-                "READONLY You can't write against a read only replica.",
-            ));
+            let mut why = String::from("READONLY You can't write against a read only replica.");
+
+            // Saves the client from asking around.
+            if let Some((host, port)) = &self.primary {
+                why += &format!(" The primary is {}.", join_address(host, *port));
+            }
+
+            return Err(error(why));
         }
 
         Ok(())

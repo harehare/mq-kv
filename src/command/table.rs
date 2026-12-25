@@ -279,6 +279,7 @@ commands! {
         Lastsave = "LASTSAVE": admin(1),
         Bgrewriteaof = "BGREWRITEAOF": admin(1),
         Replicaof = "REPLICAOF": admin(3),
+        Role = "ROLE": admin(1),
         Sync = "SYNC": admin(-1),
         Vote = "VOTE": admin(6),
         Leader = "LEADER": admin(3),

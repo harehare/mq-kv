@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use super::Store;
+use super::replica::split_address;
 use crate::db::Bytes;
 use crate::eviction::Rng;
 use crate::replication;
@@ -97,13 +98,6 @@ impl Group {
     }
 }
 
-/// Splits `host:port`, where an IPv6 host is in brackets.
-fn split(member: &str) -> Option<(String, u16)> {
-    let (host, port) = member.rsplit_once(':')?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    (!host.is_empty()).then_some((host.to_string(), port.parse().ok()?))
-}
-
 fn number(arg: &[u8]) -> Option<u64> {
     std::str::from_utf8(arg).ok()?.parse().ok()
 }
@@ -115,7 +109,7 @@ fn args<const N: usize>(parts: [&str; N]) -> Vec<Bytes> {
 impl Store {
     /// Makes this server, reached by the others at `me`, one of `members`.
     pub fn join_group(&mut self, members: Vec<String>, me: &str) -> Result<(), String> {
-        if let Some(bad) = members.iter().find(|m| split(m).is_none()) {
+        if let Some(bad) = members.iter().find(|m| split_address(m).is_none()) {
             return Err(format!("'{bad}' in the group is not HOST:PORT"));
         }
 
@@ -211,7 +205,7 @@ impl Store {
         };
 
         for peer in &group.peers {
-            let Some((host, port)) = split(peer) else {
+            let Some((host, port)) = split_address(peer) else {
                 continue;
             };
             let (round, question) = (group.round, question.clone());
@@ -371,7 +365,7 @@ impl Store {
             return Reply::Error("ERR syntax error".into());
         };
         let leader = String::from_utf8_lossy(leader).into_owned();
-        let (Some(term), Some(target)) = (number(term), split(&leader)) else {
+        let (Some(term), Some(target)) = (number(term), split_address(&leader)) else {
             return Reply::Error("ERR syntax error".into());
         };
 

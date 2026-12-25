@@ -60,6 +60,7 @@ impl Store {
             ServerCmd::Bgsave => self.background_save(),
             ServerCmd::Lastsave => Reply::Int((self.backups.last_saved() / 1000) as i64),
             ServerCmd::Bgrewriteaof => self.rewrite(),
+            ServerCmd::Role => self.role(),
             ServerCmd::Replicaof => self.replicaof(args),
             ServerCmd::Sync => return Ok(self.sync(id, args)),
             ServerCmd::Vote => self.vote(args),

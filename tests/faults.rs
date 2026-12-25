@@ -760,3 +760,52 @@ fn a_backup_is_of_one_moment() {
     assert!(moved > 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn clients_can_find_the_primary_after_a_switch() {
+    let dir = temp("clients");
+    let mut nodes = group(&dir);
+
+    for node in &mut nodes {
+        node.start(None);
+    }
+
+    let old = elected(&nodes);
+    let mut reader = nodes[old].client();
+    write(&nodes[old], "k", 1);
+    assert_eq!(reader.run("GET k:0"), "0");
+    assert!(reader.run("ROLE").starts_with("[master "));
+
+    nodes[old].signal("-STOP");
+    let others: Vec<usize> = (0..3).filter(|&i| i != old).collect();
+    wait_until(|| {
+        let leads = |&i: &usize| nodes[i].client().run("ROLE").starts_with("[master ");
+        others.iter().any(leads)
+    });
+    let new = *others
+        .iter()
+        .find(|&&i| nodes[i].client().run("ROLE").starts_with("[master "))
+        .unwrap();
+    nodes[old].signal("-CONT");
+    nodes[old].up();
+
+    // One that only reads is let go, rather than left with a replica.
+    assert!(reader.closed());
+
+    let addr = nodes[new].addr;
+    let role = nodes[old].client().run("ROLE");
+    let wanted = format!("[slave {} :{} connected ", addr.ip(), addr.port());
+    assert!(role.starts_with(&wanted), "{role}");
+    let refused = nodes[old].client().run("SET k v");
+    assert!(refused.starts_with("-READONLY"), "{refused}");
+    assert!(
+        refused.ends_with(&format!("The primary is {addr}.")),
+        "{refused}"
+    );
+
+    // The primary knows its replicas by where they listen.
+    let role = nodes[new].client().run("ROLE");
+    let port = nodes[old].addr.port();
+    assert!(role.contains(&format!("[127.0.0.1 {port} ")), "{role}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

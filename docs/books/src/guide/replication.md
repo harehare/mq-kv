@@ -101,11 +101,34 @@ All that is said of `--group-size` above holds too; the size is that of the list
   hits enough servers.
 - Give a password for the others with `--primaryauth`, and TLS with `--repl-tls-ca`. The
   user needs `SYNC`, `VOTE` and `LEADER`.
-- Clients must find the primary: `role:master` with `master_quorum:1` in
-  `INFO replication`. Others answer writes with `READONLY`.
+- Clients must find the primary; see [below](#finding-the-primary).
 - The list cannot change while servers run, and `REPLICAOF` is refused.
 - `SAVE` stalls the primary for as long as it takes to write out all data. Beyond a second,
   the others may replace it; use `BGSAVE`.
+
+## Finding the primary
+
+`ROLE` replies as in Valkey: `master`, or `slave` with the host and port of the primary. A
+replica also names the primary when it refuses a write:
+
+```
+READONLY You can't write against a read only replica. The primary is 10.0.0.2:6380.
+```
+
+A primary of a group that is replaced closes its clients' connections, so that those that
+only read do not stay with what is now a replica. A client should then ask the servers for
+their `ROLE` again. One that says `master` but answers `NOQUORUM` is cut off: try another.
+
+What to do with the command that failed depends on how it did:
+
+| Outcome | The command | Send it again |
+| --- | --- | --- |
+| `READONLY`, `NOQUORUM`, `NOREPLICAS` | did not run | always |
+| Connection lost or timed out | may have run | only if running twice does no harm |
+
+Client libraries may send a command again by themselves after losing the connection. With
+`redis-py`, pass `retry=Retry(NoBackoff(), 0)` to decide for yourself.
+`scripts/switch.py` has a small client that does all this.
 
 ## Catching up
 

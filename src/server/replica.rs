@@ -248,6 +248,51 @@ impl Store {
         None
     }
 
+    /// `ROLE`: how clients tell a primary from a replica, and find the primary.
+    pub(super) fn role(&self) -> Reply {
+        let text = |s: &str| Reply::Bulk(s.as_bytes().to_vec());
+        let number = |n: u64| Reply::Int(i64::try_from(n).unwrap_or(i64::MAX));
+
+        if self.is_replica() || self.primary.is_some() {
+            let (host, port) = match &self.primary {
+                Some((host, port)) => (host.as_str(), *port),
+                None => ("", 0),
+            };
+            let state = match &self.upstream {
+                None => "connect",
+                Some(upstream) if upstream.up => "connected",
+                Some(upstream) if upstream.loading.is_some() => "sync",
+                Some(_) => "connecting",
+            };
+            return Reply::Array(vec![
+                text("slave"),
+                text(host),
+                number(port.into()),
+                text(state),
+                number(self.data_position().1),
+            ]);
+        }
+
+        let replicas = self.replicas.iter().map(|(id, replica)| {
+            // Outside a group, a replica does not say where it listens.
+            let seen = self.sessions.get(id).map_or("", |s| s.addr.as_str());
+            let (host, port) = match replica.member.as_deref().and_then(split_address) {
+                Some(address) => address,
+                None => (split_address(seen).map_or(String::new(), |(h, _)| h), 0),
+            };
+            Reply::Array(vec![
+                text(&host),
+                text(&port.to_string()),
+                text(&replica.acked.unwrap_or(0).to_string()),
+            ])
+        });
+        Reply::Array(vec![
+            text("master"),
+            number(self.offset()),
+            Reply::Array(replicas.collect()),
+        ])
+    }
+
     /// The replication section of `INFO`.
     pub(super) fn replication_info(&self) -> String {
         let nobody = (String::from("?"), 0);
@@ -561,6 +606,21 @@ impl Store {
             }
             _ => {}
         }
+    }
+}
+
+/// Splits `host:port`, where an IPv6 host is in brackets.
+pub(super) fn split_address(address: &str) -> Option<(String, u16)> {
+    let (host, port) = address.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (!host.is_empty()).then_some((host.to_string(), port.parse().ok()?))
+}
+
+pub(super) fn join_address(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
