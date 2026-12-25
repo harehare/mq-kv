@@ -3,12 +3,13 @@
 
 mod common;
 
-use std::net::{SocketAddr, TcpListener};
+use std::fs::File;
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use common::{Client, temp};
+use common::{Client, free_addr, starting, temp};
 
 /// One `mq-kv` process that keeps its port and AOF across restarts.
 struct Node {
@@ -20,11 +21,7 @@ struct Node {
 
 impl Node {
     fn new(dir: &std::path::Path, name: &str) -> Self {
-        // Free when asked, and taken again at once.
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let addr = free_addr();
         Self {
             addr,
             aof: dir.join(name),
@@ -43,14 +40,27 @@ impl Node {
             command.args([primary.ip().to_string(), primary.port().to_string()]);
         }
 
-        command.arg(self.addr.to_string()).stderr(Stdio::null());
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(self.log())
+            .unwrap();
+        command.arg(self.addr.to_string()).stderr(log);
+        let alone = starting();
         self.process = Some(command.spawn().unwrap());
+        drop(alone);
         wait_until(|| std::net::TcpStream::connect(self.addr).is_ok());
+    }
+
+    /// What it said, over all its runs.
+    fn log(&self) -> PathBuf {
+        self.aof.with_extension("log")
     }
 
     /// Stops it answering without closing its connections, or lets it go on.
     fn signal(&self, signal: &str) {
         let id = self.process.as_ref().unwrap().id().to_string();
+        let _alone = starting();
         let status = Command::new("kill").args([signal, &id]).status().unwrap();
         assert!(status.success());
     }
@@ -104,7 +114,13 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
+        let ended = self.process.as_mut().map(|p| p.try_wait());
         self.kill();
+
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(self.log()).unwrap_or_default();
+            eprintln!("{} at {}, {ended:?}:\n{log}", self.aof.display(), self.addr);
+        }
     }
 }
 
@@ -486,6 +502,36 @@ fn assert_same(a: &Node, b: &Node, reads: &[String]) {
     }
 }
 
+/// Has `replica`, which holds nothing, follow `primary`, and stops it before it
+/// has been sent everything.
+fn stop_while_copied_to(replica: &mut Node, primary: &Node) {
+    let copying = || primary.info("slaves_being_copied_to:").unwrap() == "1";
+
+    for _ in 0..10 {
+        replica.follow(primary);
+        wait_until(|| {
+            copying()
+                || replica
+                    .info("master_link_status:")
+                    .is_some_and(|s| s == "up")
+        });
+        replica.signal("-STOP");
+        // What sockets hold may still go out.
+        std::thread::sleep(Duration::from_millis(50));
+
+        if copying() {
+            return;
+        }
+
+        // It was done already, if this test had to wait for its turn.
+        replica.kill();
+        std::fs::remove_file(&replica.aof).unwrap();
+        replica.start(None);
+    }
+
+    panic!("every copy was over too soon");
+}
+
 #[test]
 fn a_copy_takes_in_what_changes_meanwhile() {
     let dir = temp("copying");
@@ -506,9 +552,7 @@ fn a_copy_takes_in_what_changes_meanwhile() {
         client.run(&format!("RPUSH l:{i} a b c d e f"));
     }
 
-    b.follow(&a);
-    wait_until(|| a.info("slaves_being_copied_to:").unwrap() == "1");
-    b.signal("-STOP");
+    stop_while_copied_to(&mut b, &a);
 
     for i in 0..200 {
         let next = (i + 1) % 200;
@@ -558,9 +602,7 @@ fn a_flush_during_a_copy_leaves_nothing_behind() {
         client.run(&format!("SET large:{i} {large}"));
     }
 
-    b.follow(&a);
-    wait_until(|| a.info("slaves_being_copied_to:").unwrap() == "1");
-    b.signal("-STOP");
+    stop_while_copied_to(&mut b, &a);
     client.run("FLUSHALL");
     client.run("SET after 1");
     b.signal("-CONT");
@@ -710,8 +752,19 @@ fn a_rewrite_takes_in_what_changes_meanwhile() {
 
     // On the primary, then on the replica, which gets its changes another way.
     for node in [&a, &b] {
-        assert!(node.client().run("BGREWRITEAOF").starts_with("+Back"));
-        let during = change_during(&mut client, node, "aof_rewrite_in_progress:1");
+        let mut during = 0;
+
+        // One may be over before much has changed, if this test has to wait for
+        // its turn meanwhile.
+        for _ in 0..10 {
+            assert!(node.client().run("BGREWRITEAOF").starts_with("+Back"));
+            during += change_during(&mut client, node, "aof_rewrite_in_progress:1");
+
+            if during > 10 {
+                break;
+            }
+        }
+
         assert!(during > 10, "{during}");
     }
 
@@ -739,8 +792,20 @@ fn a_backup_is_of_one_moment() {
     a.start(None);
     let mut client = a.client();
     fill(&mut client);
-    assert_eq!(client.run("BGSAVE"), "+Background saving started");
-    let during = change_during(&mut client, &a, "rdb_bgsave_in_progress:1");
+    let mut during = 0;
+
+    // As with a rewrite, one may be over too soon. Only the last is looked at.
+    for _ in 0..10 {
+        let _ = std::fs::remove_dir_all(&backups);
+        std::fs::create_dir(&backups).unwrap();
+        assert_eq!(client.run("BGSAVE"), "+Background saving started");
+        during = change_during(&mut client, &a, "rdb_bgsave_in_progress:1");
+
+        if during > 10 {
+            break;
+        }
+    }
+
     assert!(during > 10, "{during}");
 
     let mut files = std::fs::read_dir(&backups).unwrap();

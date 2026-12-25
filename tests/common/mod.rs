@@ -2,11 +2,42 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use mq_kv::server::{Config, Store};
+
+/// Held while looking for a port, and while starting a server. On macOS a socket
+/// is not marked as private to its process in the moment it is made, so a server
+/// started just then would inherit it, and keep the port taken.
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// Waits for a turn to start a process.
+pub fn starting() -> MutexGuard<'static, ()> {
+    // A test that failed holding it left nothing half done.
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An address no other server gets. Below the ports that systems give to outgoing
+/// connections: one of those could take it before its server does, or while its
+/// server is down.
+pub fn free_addr() -> SocketAddr {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Runs at the same time start apart.
+    let base = 10_000 + (std::process::id() % 200) as u16 * 100;
+    let _alone = starting();
+
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed);
+
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return listener.local_addr().unwrap();
+        }
+    }
+}
 
 /// Serves `store` on a free port in the background.
 pub fn serve(store: impl FnOnce() -> Store + Send + 'static) -> SocketAddr {

@@ -1,5 +1,7 @@
+mod common;
+
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -80,18 +82,15 @@ fn start(path: &Path) -> (Server, TcpStream) {
 }
 
 fn start_with(path: &Path, extra: &[&str]) -> (Server, TcpStream) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let addr = common::free_addr();
+    let alone = common::starting();
     let child = Command::new(env!("CARGO_BIN_EXE_mq-kv"))
         .args(["--aof", path.to_str().unwrap(), "--appendfsync", "always"])
         .args(extra)
         .arg(addr.to_string())
         .spawn()
         .unwrap();
+    drop(alone);
     let server = Server(child);
     let started = Instant::now();
 
