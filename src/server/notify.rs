@@ -3,8 +3,8 @@
 
 use super::Store;
 use crate::command::table::{
-    self, Command, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md, MemoryCmd as Mem,
-    SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
+    self, BitCmd as B, Command, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md,
+    MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
 };
 use crate::db::Bytes;
 use crate::resp::{Args, Reply};
@@ -273,6 +273,19 @@ fn events<'a>(
             S::Sinterstore => stored(SET, "sinterstore"),
             S::Sunionstore => stored(SET, "sunionstore"),
             S::Sdiffstore => stored(SET, "sdiffstore"),
+            _ => (Vec::new(), None),
+        },
+        Command::Bitmap(c) => match c {
+            B::Setbit | B::Bitfield => keep(STRING, "setbit"),
+            // The destination comes after the operation.
+            B::Bitop => {
+                let (class, name) = if matches!(reply, Reply::Int(0)) {
+                    (GENERIC, "del")
+                } else {
+                    (STRING, "set")
+                };
+                (vec![event(class, name, second)], None)
+            }
             _ => (Vec::new(), None),
         },
         Command::Stream(c) => match c {

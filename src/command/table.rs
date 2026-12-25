@@ -44,6 +44,8 @@ pub enum Keys {
     Stored,
     /// The argument after the subcommand.
     Second,
+    /// Every argument after the first.
+    AllFromSecond,
     /// The first half of what follows `STREAMS`.
     Streams,
 }
@@ -161,6 +163,10 @@ impl Spec {
                 destination = args.get(1);
                 skip = 3;
                 counted(2)
+            }
+            Keys::AllFromSecond => {
+                skip = 2;
+                usize::MAX
             }
             Keys::Second => {
                 skip = 2;
@@ -525,6 +531,15 @@ commands! {
         Xclaim = "XCLAIM": write(-6),
         Xautoclaim = "XAUTOCLAIM": write(-6),
         Xinfo = "XINFO": read(-2).keys(Keys::Second),
+    }
+    Bitmap(BitCmd) {
+        Setbit = "SETBIT": write(4).grows(),
+        Getbit = "GETBIT": read(3),
+        Bitcount = "BITCOUNT": read(-2),
+        Bitpos = "BITPOS": read(-3),
+        Bitop = "BITOP": write(-4).keys(Keys::AllFromSecond).grows(),
+        Bitfield = "BITFIELD": write(-2).grows(),
+        BitfieldRo = "BITFIELD_RO": read(-2),
     }
     Markdown(MarkdownCmd) {
         Set = "MD.SET": write(3).grows(),

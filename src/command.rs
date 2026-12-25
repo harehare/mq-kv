@@ -1,6 +1,7 @@
 //! Commands on the data. Writes are reported as deterministic commands, for the
 //! AOF and the replicas.
 
+mod bits;
 mod connection;
 mod hash;
 mod keys;
@@ -511,6 +512,7 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::Set(c) => set::execute(ctx, c, args),
         Command::ZSet(c) => zset::execute(ctx, c, args),
         Command::Stream(c) => stream::execute(ctx, c, args),
+        Command::Bitmap(c) => bits::execute(ctx, c, args),
         Command::Markdown(c) => markdown::execute(ctx, c, args),
         Command::Memory(c) => recall::execute(ctx, c, args),
         // The server narrows what a script may do to what its user may.
