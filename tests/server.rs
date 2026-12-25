@@ -1,3 +1,5 @@
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
@@ -139,4 +141,30 @@ fn hello_switches_the_protocol() {
 
     c.write_all(b"RESET\r\nHGETALL h\r\n").unwrap();
     expect(&mut c, b"+RESET\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n");
+}
+
+#[test]
+fn keyspace_events_are_published() {
+    let mut config = Config::default();
+    assert!(!config.set_notify("KQ"));
+    assert!(config.set_notify("Exe"));
+    let addr = common::start(move || config);
+    let (mut events, mut client) = (common::Client::new(addr), common::Client::new(addr));
+    events.run("PSUBSCRIBE __key*");
+
+    // Only expiries and evictions were asked for.
+    client.run("SET k v PX 20");
+    assert_eq!(events.read(), "[pmessage __key* __keyevent@0__:expired k]");
+
+    assert_eq!(client.run("CONFIG SET notify-keyspace-events KA"), "+OK");
+    client.run("RPUSH l a");
+    client.run("LPOP l");
+
+    for want in ["l rpush", "l lpop", "l del"] {
+        let (key, event) = want.split_once(' ').unwrap();
+        assert_eq!(
+            events.read(),
+            format!("[pmessage __key* __keyspace@0__:{key} {event}]")
+        );
+    }
 }

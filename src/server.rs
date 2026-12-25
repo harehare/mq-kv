@@ -9,6 +9,7 @@ mod blocking;
 mod clock;
 mod dispatch;
 mod event_loop;
+mod notify;
 mod pubsub;
 mod replica;
 mod resp3;
@@ -68,6 +69,19 @@ pub struct Config {
     pub acl_file: Option<PathBuf>,
     /// How to authenticate to a primary.
     pub primary: Credentials,
+    /// Which keyspace events to publish, as bits; 0 for none. Set with
+    /// [`Config::set_notify`].
+    pub notify: u16,
+}
+
+impl Config {
+    /// Sets the keyspace events to publish, such as `KEA`. False if `flags`
+    /// has a letter that is not one.
+    pub fn set_notify(&mut self, flags: &str) -> bool {
+        let parsed = notify::parse(flags);
+        self.notify = parsed.unwrap_or(self.notify);
+        parsed.is_some()
+    }
 }
 
 impl Default for Config {
@@ -83,6 +97,7 @@ impl Default for Config {
             slowlog_max: 128,
             acl_file: None,
             primary: Credentials::default(),
+            notify: 0,
         }
     }
 }
@@ -185,6 +200,8 @@ impl Store {
             self.db.remove(&key);
             self.stats.evicted += 1;
             self.record_deletion(&key);
+            self.log
+                .removed(crate::command::EVICTED_EVENT, "evicted", &key);
             self.drain_log();
         }
 
@@ -201,6 +218,7 @@ impl Store {
             || !self.replicas.is_empty()
             || !self.watchers.is_empty()
             || !self.blocking.is_idle()
+            || self.config.notify != 0
     }
 
     fn record_deletion(&mut self, key: &[u8]) {
@@ -211,6 +229,10 @@ impl Store {
     /// Passes changes on: to watchers, the AOF and the replicas. A replica's own
     /// changes, such as expiring a key, stay local.
     fn drain_log(&mut self) {
+        // Those not announced by a command: found by the cycle, a watch or
+        // eviction.
+        self.publish_removals();
+
         if self.in_exec || self.log.is_empty() {
             return;
         }
@@ -264,11 +286,19 @@ impl Store {
         if !self.is_replica() {
             for key in self.db.expire_cycle(now, CRON_EXPIRE_BUDGET) {
                 self.record_deletion(&key);
+                self.log
+                    .removed(crate::command::EXPIRED_EVENT, "expired", &key);
             }
 
             for (key, fields) in self.db.field_expire_cycle(now, CRON_EXPIRE_BUDGET) {
                 self.log.set_enabled(self.logging());
                 self.log.hdel(&key, fields);
+                self.log
+                    .removed(crate::command::EXPIRED_EVENT, "hexpired", &key);
+
+                if self.db.value(&key).is_none() {
+                    self.log.removed(crate::command::GENERIC_EVENT, "del", &key);
+                }
             }
 
             self.drain_log();

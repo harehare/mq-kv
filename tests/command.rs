@@ -467,3 +467,36 @@ fn a_member_present_throughout_is_scanned_despite_changes() {
     assert_eq!(cursor, "0");
     assert!((0..300).all(|i| seen.contains(format!("keep{i}").as_bytes())));
 }
+
+#[test]
+fn set_and_get_hash_fields_with_an_expiry() {
+    let mut s = Session::new();
+    assert_eq!(s.run("HSETEX h EX 10 FIELDS 1 a 1"), Reply::Int(1));
+    assert_eq!(s.run("HSETEX h FNX FIELDS 1 a 2"), Reply::Int(0));
+    assert_eq!(s.run("HSETEX h KEEPTTL FIELDS 1 a 3"), Reply::Int(1));
+    assert_eq!(
+        s.run("HGETEX h PERSIST FIELDS 2 a b"),
+        Reply::Array(vec![bulk("3"), Reply::Null])
+    );
+    // Replaying the log gives the same expiries.
+    assert_eq!(
+        s.logged(),
+        [
+            "HSET h a 1",
+            "HPEXPIREAT h 1010000 FIELDS 1 a",
+            "HSET h a 3",
+            "HPEXPIREAT h 1010000 FIELDS 1 a",
+            "HPERSIST h FIELDS 1 a"
+        ]
+    );
+}
+
+#[test]
+fn only_what_was_removed_is_logged() {
+    let mut s = Session::new();
+    s.run("SET a 1");
+    assert_eq!(s.run("DEL a none"), Reply::Int(1));
+    assert_eq!(s.run("DEL none"), Reply::Int(0));
+    assert_eq!(s.run("SINTERSTORE d none"), Reply::Int(0));
+    assert_eq!(s.logged(), ["SET a 1", "DEL a"]);
+}

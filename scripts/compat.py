@@ -363,6 +363,41 @@ KEYS h[ae]llo
 KEYS h[^e]llo
 KEYS h[a-i]llo
 FLUSHALL
+HSETEX hx FIELDS 2 a 1 b 2
+HSETEX hx FNX FIELDS 1 a 3
+HSETEX hx FNX FIELDS 1 c 3
+HSETEX hx FXX FIELDS 2 a 4 z 4
+HSETEX hx FXX EX 100 FIELDS 1 a 4
+HTTL hx FIELDS 3 a b c
+HSETEX hx KEEPTTL FIELDS 1 a 5
+HTTL hx FIELDS 1 a
+HSETEX hx FIELDS 1 a 6
+HTTL hx FIELDS 1 a
+HSETEX hx EX 100 KEEPTTL FIELDS 1 a 6
+HSETEX hx FNX FXX FIELDS 1 a 6
+HSETEX hx EX -1 FIELDS 1 a 6
+HSETEX hx EX nope FIELDS 1 a 6
+HSETEX hx FIELDS 2 a 6
+HSETEX hx FIELDS 0
+HSETEX hx FIELDS 1 a
+HSETEX hx PXAT 1 FIELDS 1 gone v
+HGET hx gone
+HSETEX missing FXX FIELDS 1 a 1
+EXISTS missing
+HGETEX hx FIELDS 3 a b nope
+HGETEX hx EX 100 FIELDS 2 a nope
+HTTL hx FIELDS 2 a b
+HGETEX hx PERSIST FIELDS 1 a
+HTTL hx FIELDS 1 a
+HGETEX hx PXAT 1 FIELDS 1 b
+HEXISTS hx b
+HGETEX missing FIELDS 2 a b
+HGETEX hx EX 1 PERSIST FIELDS 1 a
+HGETEX hx FIELDS 2 a
+SET str v
+HGETEX str FIELDS 1 a
+HSETEX str FIELDS 1 a 1
+FLUSHALL
 HSET rh f v
 HGETALL rh
 HGETALL missing
@@ -580,4 +615,5 @@ def main():
     print(f"commands: {len(have)} of Valkey's {len(top)}")
 
 
-main()
+if __name__ == "__main__":
+    main()

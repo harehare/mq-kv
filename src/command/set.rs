@@ -27,13 +27,15 @@ fn combine(ctx: &mut Context, command: SetCmd, keys: &[Bytes]) -> std::result::R
 fn store(ctx: &mut Context, command: SetCmd, to: &Bytes, args: &[Bytes]) -> Result {
     let result = combine(ctx, command, &args[2..])?;
     let size = result.len();
-    ctx.db.remove(to);
+    let existed = ctx.db.remove(to).is_some();
 
     if size > 0 {
         ctx.db.set(to.clone(), Value::Set(result), ctx.now);
     }
 
-    ctx.record(args);
+    if existed || size > 0 {
+        ctx.record(args);
+    }
     Ok(Reply::Int(size as i64))
 }
 

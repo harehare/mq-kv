@@ -296,7 +296,7 @@ impl SetOptions {
 }
 
 /// The unit and base of `EX`, `PX`, `EXAT` or `PXAT`.
-fn time_option(name: &[u8]) -> Option<(TimeUnit, TimeBase)> {
+pub(super) fn time_option(name: &[u8]) -> Option<(TimeUnit, TimeBase)> {
     Some(match name.to_ascii_uppercase().as_slice() {
         b"EX" => (TimeUnit::Seconds, TimeBase::Now),
         b"PX" => (TimeUnit::Millis, TimeBase::Now),

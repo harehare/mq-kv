@@ -98,16 +98,22 @@ fn del(ctx: &mut Context, args: &[Bytes]) -> Result {
         return Err(Error::Arity);
     }
 
-    let mut removed = 0;
+    // Only the keys that were there are logged, which tells what was removed.
+    let mut removed = vec![args[0].clone()];
 
     for key in &args[1..] {
         ctx.expire_if_due(key);
-        removed += i64::from(ctx.db.remove(key).is_some());
+
+        if ctx.db.remove(key).is_some() {
+            removed.push(key.clone());
+        }
     }
 
-    if removed > 0 {
-        ctx.record(args);
+    if removed.len() > 1 {
+        ctx.record(&removed);
     }
+
+    let removed = removed.len() as i64 - 1;
 
     Ok(Reply::Int(removed))
 }

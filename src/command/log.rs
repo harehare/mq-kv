@@ -10,7 +10,12 @@ use crate::resp::Args;
 pub struct Log {
     commands: Vec<Args>,
     enabled: bool,
+    /// Keys and fields that expired or were evicted, to be announced.
+    removals: Vec<Removal>,
 }
+
+/// The class of event, its name and the key.
+pub type Removal = (u16, &'static str, Bytes);
 
 fn args<const N: usize>(parts: [&[u8]; N]) -> Args {
     parts.iter().map(|p| p.to_vec()).collect()
@@ -26,6 +31,7 @@ impl Log {
         Self {
             commands: Vec::new(),
             enabled: true,
+            removals: Vec::new(),
         }
     }
 
@@ -61,6 +67,23 @@ impl Log {
         }
     }
 
+    /// Notes a removal the server did on its own, to be announced.
+    pub fn removed(&mut self, class: u16, name: &'static str, key: &[u8]) {
+        if self.enabled {
+            self.removals.push((class, name, key.to_vec()));
+        }
+    }
+
+    /// The removals not yet announced.
+    pub fn removals(&self) -> &[Removal] {
+        &self.removals
+    }
+
+    /// Removes and returns the removals.
+    pub fn take_removals(&mut self) -> Vec<Removal> {
+        std::mem::take(&mut self.removals)
+    }
+
     /// Records a command that replays as it was received.
     pub fn verbatim(&mut self, command: &[Bytes]) {
         self.push(|| command.to_vec());
@@ -87,6 +110,16 @@ impl Log {
     /// `PEXPIREAT key at`
     pub fn expire_at(&mut self, key: &[u8], at: u64) {
         self.push(|| args([b"PEXPIREAT", key, &number(at)]));
+    }
+
+    /// `HPERSIST key FIELDS n field...`
+    pub fn hpersist(&mut self, key: &[u8], fields: &[Bytes]) {
+        self.push(|| {
+            let count = number(fields.len() as u64);
+            let mut command = args([b"HPERSIST", key, b"FIELDS", &count]);
+            command.extend_from_slice(fields);
+            command
+        });
     }
 
     /// `PERSIST key`

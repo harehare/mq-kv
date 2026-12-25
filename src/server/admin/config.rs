@@ -6,6 +6,7 @@ use crate::db::Bytes;
 use crate::eviction::Policy;
 use crate::glob::matches;
 use crate::resp::Reply;
+use crate::server::notify;
 
 type Change = Box<dyn FnOnce(&mut Store)>;
 
@@ -29,6 +30,7 @@ impl Store {
             ("timeout", c.idle_timeout.to_string()),
             ("slowlog-log-slower-than", c.slower_than.to_string()),
             ("slowlog-max-len", c.slowlog_max.to_string()),
+            ("notify-keyspace-events", notify::describe(c.notify)),
             ("save", String::new()),
             (
                 "appendonly",
@@ -55,6 +57,10 @@ impl Store {
         let number = || value.parse::<u64>().ok();
         let has_aof = self.aof.is_some();
         Some(match name {
+            "notify-keyspace-events" => {
+                let flags = notify::parse(value)?;
+                Box::new(move |s| s.config.notify = flags)
+            }
             "maxmemory" => {
                 let bytes = parse_bytes(value)?;
                 Box::new(move |s| s.config.max_memory = bytes)

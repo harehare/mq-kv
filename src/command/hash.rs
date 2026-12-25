@@ -1,4 +1,5 @@
 use super::keys::ExpireIf;
+use super::string::time_option;
 use super::table::HashCmd;
 use super::{
     Context, Error, Result, ScanArgs, TimeBase, TimeUnit, bulks, float_sum, parse_float, parse_int,
@@ -126,6 +127,178 @@ fn persist(ctx: &mut Context, args: &[Bytes], key: &Bytes, rest: &[Bytes]) -> Re
     }
 
     Ok(reply)
+}
+
+/// Splits the options of `HSETEX` and `HGETEX` from `FIELDS n ...`.
+fn split_fields(rest: &[Bytes]) -> std::result::Result<(&[Bytes], &[Bytes]), Error> {
+    let start = rest
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case(b"FIELDS"))
+        .ok_or(Error::Syntax)?;
+    Ok(rest.split_at(start))
+}
+
+/// The absolute time of `EX`, `PX`, `EXAT` or `PXAT` with its value.
+fn time(ctx: &Context, name: &[u8], value: &[u8]) -> std::result::Result<u64, Error> {
+    let (unit, base) = time_option(name).ok_or(Error::Syntax)?;
+    let invalid = Error::Other("ERR invalid expire time");
+    let value = u64::try_from(parse_int(value)?).map_err(|_| invalid)?;
+
+    value
+        .checked_mul(unit.millis())
+        .and_then(|t| t.checked_add(base.millis(ctx.now)))
+        .ok_or(Error::Other("ERR invalid expire time"))
+}
+
+/// `HSETEX key [FNX|FXX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL] FIELDS n field
+/// value...`. 1 if the fields were set, 0 if the condition stopped it.
+fn set_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
+    let (mut options, fields) = split_fields(rest)?;
+    let (mut none_exist, mut all_exist, mut keep, mut at) = (false, false, false, None);
+
+    while let [option, tail @ ..] = options {
+        options = tail;
+
+        match option.to_ascii_uppercase().as_slice() {
+            b"FNX" => none_exist = true,
+            b"FXX" => all_exist = true,
+            b"KEEPTTL" => keep = true,
+            _ => {
+                let (value, tail) = options.split_first().ok_or(Error::Syntax)?;
+
+                if at.replace(time(ctx, option, value)?).is_some() {
+                    return Err(Error::Syntax);
+                }
+
+                options = tail;
+            }
+        }
+    }
+
+    if (none_exist && all_exist) || (keep && at.is_some()) {
+        return Err(Error::Syntax);
+    }
+
+    let pairs = match fields {
+        [_, count, pairs @ ..]
+            if !pairs.is_empty()
+                && pairs.len() % 2 == 0
+                && usize::try_from(parse_int(count)?).ok() == Some(pairs.len() / 2) =>
+        {
+            pairs
+        }
+        _ => return Err(Error::Syntax),
+    };
+    let names: Vec<Bytes> = pairs.iter().step_by(2).cloned().collect();
+    let existing = typed!(ctx, key, Hash);
+    let holds = |f: &Bytes| existing.as_ref().is_some_and(|h| h.contains_key(f));
+
+    if (none_exist && names.iter().any(holds)) || (all_exist && !names.iter().all(holds)) {
+        return Ok(Reply::Int(0));
+    }
+
+    let now = ctx.now;
+    let hash = typed_or_insert!(ctx, key, Hash);
+    // Each field's expiry is logged after it, as `HSET` drops it.
+    let mut expiries = Vec::new();
+
+    for pair in pairs.chunks(2) {
+        let (field, value) = (pair[0].clone(), pair[1].clone());
+        let kept = keep.then(|| hash.expiry(&field)).flatten();
+        hash.insert(field.clone(), value);
+
+        if let Some(at) = at.or(kept) {
+            hash.expire_at(&field, at);
+            expiries.push((at, field));
+        }
+    }
+
+    let gone: Vec<Bytes> = if at.is_some_and(|at| at <= now) {
+        names.iter().filter(|f| hash.remove(f)).cloned().collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut command = vec![b"HSET".to_vec(), key.clone()];
+    command.extend_from_slice(pairs);
+    ctx.record(&command);
+
+    if !gone.is_empty() {
+        ctx.remove_if_empty(key);
+        ctx.log.hdel(key, gone);
+    } else if !expiries.is_empty() {
+        ctx.db.watch_fields(key);
+
+        for (at, field) in expiries {
+            ctx.log.hexpire_at(key, at, std::slice::from_ref(&field));
+        }
+    }
+
+    Ok(Reply::Int(1))
+}
+
+/// `HGETEX key [EX s|PX ms|EXAT s|PXAT ms|PERSIST] FIELDS n field...`
+fn get_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
+    let (options, fields) = split_fields(rest)?;
+    let fields = field_list(fields)?;
+    // `None` leaves the expiry, `Some(None)` removes it.
+    let change = match options {
+        [] => None,
+        [word] if word.eq_ignore_ascii_case(b"PERSIST") => Some(None),
+        [name, value] => Some(Some(time(ctx, name, value)?)),
+        _ => return Err(Error::Syntax),
+    };
+    let now = ctx.now;
+    let mut hash = typed!(ctx, key, Hash);
+    let mut touched = Vec::new();
+
+    let reply = fields
+        .iter()
+        .map(|field| {
+            let Some(hash) = hash.as_deref_mut() else {
+                return Reply::Null;
+            };
+            let Some(value) = hash.get(field).cloned() else {
+                return Reply::Null;
+            };
+
+            match change {
+                None => {}
+                Some(None) => {
+                    if hash.persist(field) {
+                        touched.push(field.clone());
+                    }
+                }
+                Some(Some(at)) => {
+                    if at <= now {
+                        hash.remove(field);
+                    } else {
+                        hash.expire_at(field, at);
+                    }
+
+                    touched.push(field.clone());
+                }
+            }
+
+            Reply::Bulk(value)
+        })
+        .collect();
+
+    if !touched.is_empty() {
+        match change {
+            Some(Some(at)) if at <= now => {
+                ctx.remove_if_empty(key);
+                ctx.log.hdel(key, touched);
+            }
+            Some(Some(at)) => {
+                ctx.db.watch_fields(key);
+                ctx.log.hexpire_at(key, at, &touched);
+            }
+            _ => ctx.log.hpersist(key, &touched),
+        }
+    }
+
+    Ok(Reply::Array(reply))
 }
 
 /// `HRANDFIELD key [count [WITHVALUES]]`
@@ -259,6 +432,8 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             ttl(ctx, key, rest, TimeUnit::Millis, TimeBase::Epoch)
         }
         (C::Hpersist, [_, key, rest @ ..]) => persist(ctx, args, key, rest),
+        (C::Hsetex, [_, key, rest @ ..]) => set_with_expiry(ctx, key, rest),
+        (C::Hgetex, [_, key, rest @ ..]) => get_with_expiry(ctx, key, rest),
         (C::Hrandfield, [_, key, options @ ..]) => random_field(ctx, key, options),
         (C::Hsetnx, [_, key, field, value]) => {
             let hash = typed_or_insert!(ctx, key, Hash);

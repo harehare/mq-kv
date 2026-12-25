@@ -1,0 +1,377 @@
+//! Keyspace notifications: events published when keys change, expire or are
+//! evicted, on `__keyspace@0__:<key>` and `__keyevent@0__:<event>`.
+
+use super::Store;
+use crate::command::table::{
+    self, Command, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md, MemoryCmd as Mem,
+    SetCmd as S, StringCmd as St, ZSetCmd as Z,
+};
+use crate::db::Bytes;
+use crate::resp::{Args, Reply};
+
+/// Which channels to publish on.
+const KEYSPACE: u16 = 1 << 0;
+const KEYEVENT: u16 = 1 << 1;
+/// Which events to publish.
+pub(super) const GENERIC: u16 = 1 << 2;
+const STRING: u16 = 1 << 3;
+const LIST: u16 = 1 << 4;
+const SET: u16 = 1 << 5;
+const HASH: u16 = 1 << 6;
+const ZSET: u16 = 1 << 7;
+pub(super) const EXPIRED: u16 = 1 << 8;
+pub(super) const EVICTED: u16 = 1 << 9;
+const MODULE: u16 = 1 << 10;
+
+/// What `A` stands for, in the order `CONFIG GET` spells them.
+const ALL: [(char, u16); 9] = [
+    ('g', GENERIC),
+    ('$', STRING),
+    ('l', LIST),
+    ('s', SET),
+    ('h', HASH),
+    ('z', ZSET),
+    ('x', EXPIRED),
+    ('e', EVICTED),
+    ('d', MODULE),
+];
+
+/// Reads a `notify-keyspace-events` value such as `KEA` or `Ex`.
+pub(super) fn parse(text: &str) -> Option<u16> {
+    text.chars().try_fold(0, |flags, c| {
+        let flag = match c {
+            'A' => ALL.iter().fold(0, |all, &(_, f)| all | f),
+            'K' => KEYSPACE,
+            'E' => KEYEVENT,
+            _ => ALL.iter().find(|&&(name, _)| name == c)?.1,
+        };
+        Some(flags | flag)
+    })
+}
+
+/// The canonical spelling of `flags`.
+pub(super) fn describe(flags: u16) -> String {
+    let every = ALL.iter().all(|&(_, f)| flags & f != 0);
+    let mut out = if every {
+        "A".to_string()
+    } else {
+        ALL.iter()
+            .filter(|&&(_, f)| flags & f != 0)
+            .map(|&(name, _)| name)
+            .collect()
+    };
+
+    for (name, flag) in [('K', KEYSPACE), ('E', KEYEVENT)] {
+        if flags & flag != 0 {
+            out.push(name);
+        }
+    }
+
+    out
+}
+
+/// One thing that happened to one key.
+struct Event {
+    class: u16,
+    name: &'static str,
+    key: Bytes,
+}
+
+fn event(class: u16, name: &'static str, key: &[u8]) -> Event {
+    Event {
+        class,
+        name,
+        key: key.to_vec(),
+    }
+}
+
+fn has(args: &[Bytes], word: &str) -> bool {
+    args.iter().any(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+}
+
+/// Whether some logged change is called `name`.
+fn logged(changes: &[Args], name: &str) -> bool {
+    changes
+        .iter()
+        .any(|c| c[0].eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// The events of a command that logged `changes`, and the keys it may have
+/// emptied.
+fn events<'a>(
+    command: Command,
+    args: &'a [Bytes],
+    reply: &Reply,
+    changes: &'a [Args],
+) -> (Vec<Event>, Option<&'a [u8]>) {
+    let Some(key) = args.get(1).map(Vec::as_slice) else {
+        return (Vec::new(), None);
+    };
+    let one = |class, name| vec![event(class, name, key)];
+    let keep = |class, name| (one(class, name), None);
+    let shrink = |class, name| (one(class, name), Some(key));
+    let second = args.get(2).map_or(key, Vec::as_slice);
+    let stored = |class, name| {
+        let name = if matches!(reply, Reply::Int(0)) {
+            return (vec![event(GENERIC, "del", key)], None);
+        } else {
+            name
+        };
+        (vec![event(class, name, key)], None)
+    };
+
+    match command {
+        Command::String(c) => match c {
+            St::Set | St::Setex | St::Psetex => {
+                let mut out = one(STRING, "set");
+                let expires = c != St::Set
+                    || ["EX", "PX", "EXAT", "PXAT"]
+                        .iter()
+                        .any(|w| has(args.get(3..).unwrap_or_default(), w));
+
+                if expires {
+                    out.push(event(GENERIC, "expire", key));
+                }
+
+                (out, None)
+            }
+            St::Setnx | St::Getset => keep(STRING, "set"),
+            St::Getdel | St::Delifeq => keep(GENERIC, "del"),
+            St::Getex if logged(changes, "PERSIST") => keep(GENERIC, "persist"),
+            St::Getex if logged(changes, "DEL") => keep(EXPIRED, "expired"),
+            St::Getex => keep(GENERIC, "expire"),
+            St::Setrange => keep(STRING, "setrange"),
+            St::Mset | St::Msetnx => (
+                args[1..]
+                    .iter()
+                    .step_by(2)
+                    .map(|k| event(STRING, "set", k))
+                    .collect(),
+                None,
+            ),
+            // Valkey names all four alike.
+            St::Incr | St::Incrby | St::Decr | St::Decrby => keep(STRING, "incrby"),
+            St::Incrbyfloat => keep(STRING, "incrbyfloat"),
+            St::Append => keep(STRING, "append"),
+            St::Get | St::Mget | St::Getrange | St::Strlen => (Vec::new(), None),
+        },
+        Command::Keys(c) => match c {
+            // Only the keys that were there are logged.
+            K::Del | K::Unlink => (
+                changes
+                    .iter()
+                    .filter(|c| c[0].eq_ignore_ascii_case(&args[0]))
+                    .flat_map(|c| &c[1..])
+                    .map(|k| event(GENERIC, "del", k))
+                    .collect(),
+                None,
+            ),
+            K::Rename | K::Renamenx => (
+                vec![
+                    event(GENERIC, "rename_from", key),
+                    event(GENERIC, "rename_to", second),
+                ],
+                None,
+            ),
+            K::Copy => (vec![event(GENERIC, "copy_to", second)], None),
+            K::Expire | K::Pexpire | K::Expireat | K::Pexpireat => {
+                // A time that has passed.
+                if logged(changes, "DEL") {
+                    keep(EXPIRED, "expired")
+                } else {
+                    keep(GENERIC, "expire")
+                }
+            }
+            K::Persist => keep(GENERIC, "persist"),
+            _ => (Vec::new(), None),
+        },
+        Command::Hash(c) => match c {
+            H::Hset | H::Hsetnx => keep(HASH, "hset"),
+            H::Hincrby => keep(HASH, "hincrby"),
+            H::Hincrbyfloat => keep(HASH, "hincrbyfloat"),
+            H::Hdel => shrink(HASH, "hdel"),
+            H::Hpersist => keep(HASH, "hpersist"),
+            H::Hexpire | H::Hpexpire | H::Hexpireat | H::Hpexpireat | H::Hgetex | H::Hsetex => {
+                let mut out = Vec::new();
+
+                if c == H::Hsetex {
+                    out.push(event(HASH, "hset", key));
+                }
+
+                // `HSETEX` announces the time even when it has passed.
+                if logged(changes, "HPEXPIREAT") || (c == H::Hsetex && logged(changes, "HDEL")) {
+                    out.push(event(HASH, "hexpire", key));
+                }
+
+                if logged(changes, "HPERSIST") {
+                    out.push(event(HASH, "hpersist", key));
+                }
+
+                if logged(changes, "HDEL") {
+                    out.push(event(HASH, "hexpired", key));
+                }
+
+                (out, Some(key))
+            }
+            _ => (Vec::new(), None),
+        },
+        Command::List(c) => match c {
+            L::Lpush | L::Lpushx => keep(LIST, "lpush"),
+            L::Rpush | L::Rpushx => keep(LIST, "rpush"),
+            L::Lpop => shrink(LIST, "lpop"),
+            L::Rpop => shrink(LIST, "rpop"),
+            // Logged as the pop it amounts to.
+            L::Blpop | L::Brpop => changes.first().map_or((Vec::new(), None), |pop| {
+                let name = if pop[0] == b"LPOP" { "lpop" } else { "rpop" };
+                (vec![event(LIST, name, &pop[1])], Some(&pop[1]))
+            }),
+            L::Lmove | L::Blmove | L::Rpoplpush | L::Brpoplpush => {
+                changes.first().map_or((Vec::new(), None), |moved| {
+                    let [_, from, to, take, put] = &moved[..] else {
+                        return (Vec::new(), None);
+                    };
+                    let push = if put == b"LEFT" { "lpush" } else { "rpush" };
+                    let pop = if take == b"LEFT" { "lpop" } else { "rpop" };
+                    (
+                        vec![event(LIST, push, to), event(LIST, pop, from)],
+                        Some(from.as_slice()),
+                    )
+                })
+            }
+            L::Lset => keep(LIST, "lset"),
+            L::Linsert => keep(LIST, "linsert"),
+            L::Lrem => shrink(LIST, "lrem"),
+            L::Ltrim => shrink(LIST, "ltrim"),
+            L::Llen | L::Lrange | L::Lindex | L::Lpos => (Vec::new(), None),
+        },
+        Command::Set(c) => match c {
+            S::Sadd => keep(SET, "sadd"),
+            S::Srem => shrink(SET, "srem"),
+            S::Spop => shrink(SET, "spop"),
+            S::Smove => (
+                vec![event(SET, "srem", key), event(SET, "sadd", second)],
+                Some(key),
+            ),
+            S::Sinterstore => stored(SET, "sinterstore"),
+            S::Sunionstore => stored(SET, "sunionstore"),
+            S::Sdiffstore => stored(SET, "sdiffstore"),
+            _ => (Vec::new(), None),
+        },
+        Command::ZSet(c) => match c {
+            Z::Zadd if has(args, "INCR") => keep(ZSET, "zincr"),
+            Z::Zadd => keep(ZSET, "zadd"),
+            Z::Zincrby => keep(ZSET, "zincr"),
+            Z::Zrem => shrink(ZSET, "zrem"),
+            Z::Zpopmin => shrink(ZSET, "zpopmin"),
+            Z::Zpopmax => shrink(ZSET, "zpopmax"),
+            Z::Bzpopmin | Z::Bzpopmax => changes.first().map_or((Vec::new(), None), |pop| {
+                let name = if c == Z::Bzpopmin {
+                    "zpopmin"
+                } else {
+                    "zpopmax"
+                };
+                (vec![event(ZSET, name, &pop[1])], Some(&pop[1]))
+            }),
+            Z::Zremrangebyrank => shrink(ZSET, "zremrangebyrank"),
+            Z::Zremrangebyscore => shrink(ZSET, "zremrangebyscore"),
+            Z::Zunionstore => stored(ZSET, "zunionstore"),
+            Z::Zinterstore => stored(ZSET, "zinterstore"),
+            Z::Zdiffstore => stored(ZSET, "zdiffstore"),
+            _ => (Vec::new(), None),
+        },
+        Command::Markdown(c) => match c {
+            Md::Set => keep(MODULE, "md.set"),
+            Md::Append => keep(MODULE, "md.append"),
+            _ => (Vec::new(), None),
+        },
+        Command::Memory(c) => match c {
+            Mem::Add => keep(MODULE, "mem.add"),
+            Mem::Del => shrink(MODULE, "mem.del"),
+            _ => (Vec::new(), None),
+        },
+        _ => (Vec::new(), None),
+    }
+}
+
+impl Store {
+    fn publish_event(&mut self, class: u16, name: &str, key: &[u8]) {
+        let flags = self.config.notify;
+
+        if flags & class == 0 {
+            return;
+        }
+
+        if flags & KEYSPACE != 0 {
+            let channel = [b"__keyspace@0__:", key].concat();
+            self.pubsub.publish(&channel, name.as_bytes());
+        }
+
+        if flags & KEYEVENT != 0 {
+            let channel = format!("__keyevent@0__:{name}");
+            self.pubsub.publish(channel.as_bytes(), key);
+        }
+    }
+
+    /// Announces the keys and fields found to have expired, or evicted.
+    pub(super) fn publish_removals(&mut self) {
+        for (class, name, key) in self.log.take_removals() {
+            self.publish_event(class, name, &key);
+        }
+    }
+
+    /// Announces what `command` did, given what it added to the log.
+    pub(super) fn notify(&mut self, command: Command, args: &[Bytes], reply: &Reply, from: usize) {
+        if self.config.notify == 0 || self.is_replica() {
+            return;
+        }
+
+        // Removals of what had expired are logged too, but announced apart.
+        let expiries = self.log.removals();
+        let changes: Vec<Args> = self.log.commands()[from..]
+            .iter()
+            .filter(|c| {
+                !expiries
+                    .iter()
+                    .any(|(_, name, key)| is_removal(c, name, key))
+            })
+            .cloned()
+            .collect();
+        self.publish_removals();
+
+        if changes.is_empty() {
+            return;
+        }
+
+        // A script's changes are the commands it ran.
+        if matches!(command, Command::Script(_)) {
+            for change in &changes {
+                if let Some(spec) = table::lookup(&change[0]) {
+                    let (events, _) = events(spec.command, change, &Reply::Null, &changes);
+                    self.publish_all(events, None);
+                }
+            }
+            return;
+        }
+
+        let (events, emptied) = events(command, args, reply, &changes);
+        self.publish_all(events, emptied);
+    }
+
+    fn publish_all(&mut self, events: Vec<Event>, emptied: Option<&[u8]>) {
+        for e in events {
+            self.publish_event(e.class, e.name, &e.key);
+        }
+
+        if let Some(key) = emptied
+            && self.db.value(key).is_none()
+        {
+            self.publish_event(GENERIC, "del", key);
+        }
+    }
+}
+
+/// Whether `command` is the logged form of the expiry `name` of `key`.
+fn is_removal(command: &Args, name: &str, key: &[u8]) -> bool {
+    let logged_as: &[u8] = if name == "hexpired" { b"HDEL" } else { b"DEL" };
+    command.len() > 1 && command[0] == logged_as && command[1] == key
+}

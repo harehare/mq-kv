@@ -503,13 +503,15 @@ fn store(
     let wanted = combine_args(operation, rest, true)?;
     let result = combine(ctx, operation, &wanted)?;
     let size = result.len();
-    ctx.db.remove(to);
+    let existed = ctx.db.remove(to).is_some();
 
     if size > 0 {
         ctx.db.set(to.clone(), Value::ZSet(result), ctx.now);
     }
 
-    ctx.record(args);
+    if existed || size > 0 {
+        ctx.record(args);
+    }
     Ok(Reply::Int(size as i64))
 }
 

@@ -16,6 +16,7 @@
 | `--maxclients N` | Connections at once | 10000 |
 | `--timeout SECONDS` | Close idle connections | off |
 | `--slowlog-log-slower-than MICROS` | Slow log threshold; -1 disables | 10000 |
+| `--notify-keyspace-events FLAGS` | Keyspace events to publish, such as `KEA` | none |
 | `--slowlog-max-len N` | Slow commands kept | 128 |
 | `--requirepass PASSWORD` | Password of the default user | none |
 | `--aclfile PATH` | Users and rules | none |

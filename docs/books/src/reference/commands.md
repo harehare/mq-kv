@@ -9,7 +9,7 @@
 | Keys | `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `KEYS` `SCAN` `DBSIZE` `RENAME` `RENAMENX` `RANDOMKEY` `COPY` `FLUSHDB` `FLUSHALL` |
 | Expiry | `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` |
 | String | `GET` `SET` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETRANGE` `SETRANGE` `MGET` `MSET` `INCR` `DECR` `INCRBY` `DECRBY` `APPEND` `STRLEN` `MSETNX` `GETEX` `DELIFEQ` `INCRBYFLOAT` |
-| Hash | `HSET` `HSETNX` `HGET` `HMGET` `HDEL` `HGETALL` `HKEYS` `HVALS` `HLEN` `HSTRLEN` `HEXISTS` `HINCRBY` `HINCRBYFLOAT` `HSCAN` `HRANDFIELD` `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME` `HPERSIST` |
+| Hash | `HSET` `HSETNX` `HGET` `HMGET` `HDEL` `HGETALL` `HKEYS` `HVALS` `HLEN` `HSTRLEN` `HEXISTS` `HINCRBY` `HINCRBYFLOAT` `HSCAN` `HRANDFIELD` `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME` `HPERSIST` `HSETEX` `HGETEX` |
 | List | `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `LINDEX` `LSET` `LREM` `LTRIM` `LPUSHX` `RPUSHX` `LINSERT` `LMOVE` `RPOPLPUSH` `BLPOP` `BRPOP` `BLMOVE` `BRPOPLPUSH` `LPOS` |
 | Set | `SADD` `SREM` `SPOP` `SMEMBERS` `SISMEMBER` `SCARD` `SINTER` `SUNION` `SDIFF` `SSCAN` `SMISMEMBER` `SMOVE` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SRANDMEMBER` `SINTERCARD` |
 | Sorted set | `ZADD` `ZREM` `ZSCORE` `ZMSCORE` `ZCARD` `ZCOUNT` `ZRANGE` `ZRANGEBYSCORE` `ZRANK` `ZINCRBY` `ZPOPMIN` `ZPOPMAX` `ZSCAN` `ZREVRANGE` `ZREVRANK` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `BZPOPMIN` `BZPOPMAX` `ZREVRANGEBYSCORE` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` |
@@ -33,7 +33,8 @@ if it does. `ZADD` takes `NX`, `XX`, `GT`, `LT`, `CH` and `INCR`. Patterns for `
 takes `WEIGHTS` and `AGGREGATE`, and treats a set as scoring 1.
 
 A hash field can expire on its own: `HEXPIRE key seconds FIELDS n field...`. `HSET` drops a
-field's expiry, and `HINCRBY` keeps it.
+field's expiry, and `HINCRBY` keeps it. `HSETEX` sets fields together with an expiry, and
+`HGETEX` reads them while changing it.
 
 ## Scripts
 
@@ -49,6 +50,21 @@ MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 coun
 - A script has 100 ms. Writes made before it fails stay.
 - The writes are logged and replicated, not the script.
 - mq numbers are 64-bit floats, so `to_number` rounds integers above 2^53.
+
+## Keyspace notifications
+
+Changes to keys can be published, as in Redis. They are off until
+`--notify-keyspace-events` or `CONFIG SET notify-keyspace-events` says what to publish:
+
+```
+CONFIG SET notify-keyspace-events KEA
+PSUBSCRIBE __key*
+```
+
+`K` publishes on `__keyspace@0__:<key>` and `E` on `__keyevent@0__:<event>`. The events are
+chosen by class: `g` generic, `$` string, `l` list, `s` set, `h` hash, `z` sorted set, `x`
+expired, `e` evicted and `d` the `MD.*` and `MEM.*` commands. `A` stands for all of them.
+Replicas do not publish events.
 
 ## Blocking
 

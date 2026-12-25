@@ -5,7 +5,9 @@ use std::io;
 use super::{ClientId, Close, Store, resp3};
 use crate::command;
 use crate::command::script::{self, Permit};
-use crate::command::table::{self, Category, Command, ConnectionCmd, Spec, TransactionCmd};
+use crate::command::table::{
+    self, Category, Command, ConnectionCmd, ScriptCmd, Spec, TransactionCmd,
+};
 use crate::db::Bytes;
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Slow};
@@ -227,8 +229,11 @@ impl Store {
         };
         let now = self.clock.now_ms();
         let mut ctx = self.context(now);
+        let from = ctx.log.commands().len();
         let reply = script::eval(&mut ctx, args, permit)
             .unwrap_or_else(|e| Reply::Error(e.message().into()));
+        let script = Command::Script(ScriptCmd::Eval);
+        self.notify(script, args, &reply, from);
 
         // So that the writes are replayed together or not at all.
         if !self.in_exec {
@@ -242,7 +247,9 @@ impl Store {
     pub(super) fn run_on_data(&mut self, command: Command, args: &[Bytes]) -> Reply {
         let now = self.clock.now_ms();
         let mut ctx = self.context(now);
+        let from = ctx.log.commands().len();
         let reply = command::run(&mut ctx, command, args);
+        self.notify(command, args, &reply, from);
         self.drain_log();
         reply
     }

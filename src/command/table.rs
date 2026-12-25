@@ -363,6 +363,8 @@ commands! {
         Hexpiretime = "HEXPIRETIME": read(-5),
         Hpexpiretime = "HPEXPIRETIME": read(-5),
         Hpersist = "HPERSIST": write(-5),
+        Hsetex = "HSETEX": write(-5).grows(),
+        Hgetex = "HGETEX": write(-4),
         Hincrbyfloat = "HINCRBYFLOAT": write(4).grows(),
     }
     List(ListCmd) {

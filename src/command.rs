@@ -69,6 +69,12 @@ pub struct Context<'a> {
     pub log: &'a mut Log,
 }
 
+/// The classes of events that commands note themselves, as the server numbers
+/// them.
+pub(crate) const GENERIC_EVENT: u16 = 1 << 2;
+pub(crate) const EXPIRED_EVENT: u16 = 1 << 8;
+pub(crate) const EVICTED_EVENT: u16 = 1 << 9;
+
 /// The time while replaying, so that nothing expires.
 pub const REPLAY_TIME: u64 = 0;
 
@@ -88,6 +94,7 @@ impl<'a> Context<'a> {
             self.db.expired += 1;
             self.db.remove(key);
             self.log.del(key);
+            self.log.removed(EXPIRED_EVENT, "expired", key);
             return;
         }
 
@@ -96,6 +103,11 @@ impl<'a> Context<'a> {
 
         if !due.is_empty() {
             self.log.hdel(key, due);
+            self.log.removed(EXPIRED_EVENT, "hexpired", key);
+
+            if self.db.value(key).is_none() {
+                self.log.removed(GENERIC_EVENT, "del", key);
+            }
         }
     }
 

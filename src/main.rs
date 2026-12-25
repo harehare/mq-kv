@@ -15,6 +15,7 @@ backup       --backup-dir DIR  --backup-every SECONDS  --backup-keep N
 limits       --maxmemory BYTES[kb|mb|gb]  --maxmemory-policy NAME
              --maxclients N  --timeout SECONDS
              --slowlog-log-slower-than MICROS  --slowlog-max-len N
+events       --notify-keyspace-events FLAGS
 access       --requirepass PASSWORD  --aclfile PATH
              --tls-cert FILE  --tls-key FILE  --tls-ca-cert FILE
 replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
@@ -79,6 +80,13 @@ fn run() -> io::Result<()> {
             }
             "--slowlog-max-len" => {
                 config.slowlog_max = number(&args.next().ok_or_else(usage)?)?;
+            }
+            "--notify-keyspace-events" => {
+                let flags = args.next().ok_or_else(usage)?;
+
+                if !config.set_notify(&flags) {
+                    return Err(io::Error::other(format!("invalid event flags '{flags}'")));
+                }
             }
             "--aclfile" => config.acl_file = Some(args.next().ok_or_else(usage)?.into()),
             "--backup-dir" => backup_dir = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
