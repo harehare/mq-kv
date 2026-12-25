@@ -5,6 +5,7 @@
 pub mod acl;
 pub mod aof;
 pub mod backup;
+pub mod collections;
 pub mod command;
 pub mod db;
 pub mod dict;

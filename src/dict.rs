@@ -13,6 +13,7 @@ const EMPTY_VISITS: usize = 10;
 type Bucket<K, V> = Vec<(K, V)>;
 
 /// A hash table that resizes a few buckets at a time.
+#[derive(Clone)]
 pub struct Dict<K, V> {
     /// `[1]` is non-empty only while rehashing.
     tables: [Vec<Bucket<K, V>>; 2],

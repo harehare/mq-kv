@@ -1,16 +1,11 @@
 use super::table::SetCmd;
-use super::{Context, Error, Result, bulks, parse_int, sample, scan_reply, typed, typed_or_insert};
-use std::collections::HashSet;
-
+use super::{Context, Error, Result, ScanArgs, bulks, parse_int, sample, typed, typed_or_insert};
+use crate::collections::Set;
 use crate::db::{Bytes, Value};
 use crate::resp::Reply;
 
-fn combine(
-    ctx: &mut Context,
-    command: SetCmd,
-    keys: &[Bytes],
-) -> std::result::Result<HashSet<Bytes>, Error> {
-    let mut result: Option<HashSet<Bytes>> = None;
+fn combine(ctx: &mut Context, command: SetCmd, keys: &[Bytes]) -> std::result::Result<Set, Error> {
+    let mut result: Option<Set> = None;
 
     for key in keys {
         let set = typed!(ctx, key, Set);
@@ -90,7 +85,9 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
         if take > 0 {
             // O(n): a run from a random place.
             let skip = start as usize % set.len();
-            popped = set.iter().cycle().skip(skip).take(take).cloned().collect();
+            // Twice over, to wrap around.
+            let members = set.iter().chain(set.iter());
+            popped = members.skip(skip).take(take).cloned().collect();
 
             for member in &popped {
                 set.remove(member);
@@ -173,7 +170,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         }
         (C::Srem, [_, key, members @ ..]) => {
             let removed = match typed!(ctx, key, Set) {
-                Some(s) => members.iter().filter(|m| s.remove(*m)).count(),
+                Some(s) => members.iter().filter(|m| s.remove(m)).count(),
                 None => 0,
             };
 
@@ -197,7 +194,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         )),
         (C::Spop, [_, key, count @ ..]) => pop(ctx, key, count),
         (C::Sinter | C::Sunion | C::Sdiff, [_, keys @ ..]) => {
-            Ok(bulks(&combine(ctx, command, keys)?))
+            Ok(bulks(combine(ctx, command, keys)?.iter()))
         }
         (C::Sinterstore | C::Sunionstore | C::Sdiffstore, [_, to, _, ..]) => {
             store(ctx, command, to, args)
@@ -217,8 +214,8 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         }
         (C::Sscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, Set);
-            let items = set.iter().flat_map(|s| s.iter());
-            scan_reply(cursor, options, items.map(|m| (m, None)))
+            let table = set.as_ref().map(|s| s.table());
+            Ok(ScanArgs::parse(cursor, options)?.run(table, |()| None))
         }
         _ => Err(Error::Arity),
     }

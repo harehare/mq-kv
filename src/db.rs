@@ -1,9 +1,10 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::collections::{Set, Table};
 use crate::eviction::{Access, Rng};
 use crate::keyspace::Keyspace;
 
@@ -49,7 +50,7 @@ pub enum End {
 /// Members ordered by score.
 #[derive(Clone, Default)]
 pub struct SortedSet {
-    scores: HashMap<Bytes, Score>,
+    scores: Table<Score>,
     order: BTreeSet<(Score, Bytes)>,
 }
 
@@ -89,6 +90,11 @@ impl SortedSet {
     /// Whether there are no members.
     pub fn is_empty(&self) -> bool {
         self.scores.is_empty()
+    }
+
+    /// The table of scores, for scanning.
+    pub fn table(&self) -> &Table<Score> {
+        &self.scores
     }
 
     /// Members from the lowest score to the highest.
@@ -146,7 +152,7 @@ impl SortedSet {
 /// Fields and values, where a field may have its own expiry.
 #[derive(Clone, Default)]
 pub struct Hash {
-    fields: HashMap<Bytes, Bytes>,
+    fields: Table<Bytes>,
     /// Absolute times in ms, only for fields that have one.
     expires: HashMap<Bytes, u64>,
     /// No field expires before this, so that reads can skip looking.
@@ -189,6 +195,11 @@ impl Hash {
     /// Whether there are no fields.
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
+    }
+
+    /// The table of fields, for scanning.
+    pub fn table(&self) -> &Table<Bytes> {
+        &self.fields
     }
 
     /// Fields and values, in no particular order.
@@ -254,7 +265,7 @@ pub enum Value {
     /// A list.
     List(VecDeque<Bytes>),
     /// A set.
-    Set(HashSet<Bytes>),
+    Set(Set),
     /// A sorted set.
     ZSet(SortedSet),
     /// A Markdown document.

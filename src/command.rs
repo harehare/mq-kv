@@ -19,6 +19,7 @@ mod zset;
 
 use std::time::Duration;
 
+use crate::collections::Table;
 use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
 pub use list::Side;
@@ -220,47 +221,74 @@ pub fn bulks<'a>(items: impl IntoIterator<Item = &'a Bytes>) -> Reply {
     Reply::Array(items.into_iter().cloned().map(Reply::Bulk).collect())
 }
 
-/// `[MATCH pattern] [COUNT n]` over the fields or members of one key. All of
-/// them come back at once, so the cursor returned is always 0.
-pub fn scan_reply<'a>(
-    cursor: &[u8],
-    options: &[Bytes],
-    items: impl Iterator<Item = (&'a Bytes, Option<Bytes>)>,
-) -> Result {
-    if std::str::from_utf8(cursor)
-        .ok()
-        .and_then(|c| c.parse::<u64>().ok())
-        .is_none()
-    {
-        return Err(Error::Other("ERR invalid cursor"));
-    }
-    let mut pattern = None;
+/// `cursor [MATCH pattern] [COUNT n]` over the fields or members of one key.
+pub(crate) struct ScanArgs<'a> {
+    cursor: u64,
+    pattern: Option<&'a [u8]>,
+    count: usize,
+}
 
-    for option in options.chunks(2) {
-        let [name, value] = option else {
-            return Err(Error::Syntax);
+impl<'a> ScanArgs<'a> {
+    pub(crate) fn parse(cursor: &[u8], options: &'a [Bytes]) -> std::result::Result<Self, Error> {
+        let cursor = std::str::from_utf8(cursor)
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .ok_or(Error::Other("ERR invalid cursor"))?;
+        let mut parsed = Self {
+            cursor,
+            pattern: None,
+            count: 10,
         };
 
-        if name.eq_ignore_ascii_case(b"MATCH") {
-            pattern = Some(value.as_slice());
-        } else if !name.eq_ignore_ascii_case(b"COUNT") || parse_int(value)? < 1 {
-            return Err(Error::Syntax);
+        for option in options.chunks(2) {
+            let [name, given] = option else {
+                return Err(Error::Syntax);
+            };
+
+            if name.eq_ignore_ascii_case(b"MATCH") {
+                parsed.pattern = Some(given);
+            } else if name.eq_ignore_ascii_case(b"COUNT") {
+                parsed.count = usize::try_from(parse_int(given)?)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(Error::Syntax)?;
+            } else {
+                return Err(Error::Syntax);
+            }
         }
+
+        Ok(parsed)
     }
 
-    let mut found = Vec::new();
-
-    for (item, value) in items {
-        if pattern.is_none_or(|p| crate::glob::matches(p, item)) {
-            found.push(Reply::Bulk(item.clone()));
-            found.extend(value.map(Reply::Bulk));
-        }
+    pub(crate) fn matches(&self, name: &[u8]) -> bool {
+        self.pattern.is_none_or(|p| crate::glob::matches(p, name))
     }
 
-    Ok(Reply::Array(vec![
-        Reply::Bulk(b"0".to_vec()),
+    /// The next part of `table`. `value` gives what follows each name.
+    pub(crate) fn run<V>(
+        &self,
+        table: Option<&Table<V>>,
+        value: impl Fn(&V) -> Option<Bytes>,
+    ) -> Reply {
+        let mut found = Vec::new();
+        let next = table.map_or(0, |table| {
+            table.scan(self.cursor, self.count, |name, held| {
+                if self.matches(name) {
+                    found.push(Reply::Bulk(name.clone()));
+                    found.extend(value(held).map(Reply::Bulk));
+                }
+            })
+        });
+        scan_page(next, found)
+    }
+}
+
+/// The reply of a `*SCAN`: where to go on from, and what was found.
+pub(crate) fn scan_page(next: u64, found: Vec<Reply>) -> Reply {
+    Reply::Array(vec![
+        Reply::Bulk(next.to_string().into_bytes()),
         Reply::Array(found),
-    ]))
+    ])
 }
 
 /// Clamps Redis-style inclusive indexes, where negatives count from the end.

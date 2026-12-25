@@ -377,3 +377,93 @@ fn the_cycle_removes_untouched_fields() {
     assert_eq!(removed, [(b"moved".to_vec(), vec![b"a".to_vec()])]);
     assert_eq!(s.run("HLEN moved"), Reply::Int(1));
 }
+
+/// Every item of a whole scan of one key, and how many calls it took.
+fn scan_all(s: &mut Session, command: &str, key: &str) -> (Vec<Vec<u8>>, usize) {
+    let (mut cursor, mut items, mut calls) = ("0".to_string(), Vec::new(), 0);
+
+    loop {
+        let Reply::Array(reply) = s.run(&format!("{command} {key} {cursor} COUNT 50")) else {
+            panic!("no scan reply");
+        };
+        let [Reply::Bulk(next), Reply::Array(found)] = &reply[..] else {
+            panic!("odd scan reply");
+        };
+        items.extend(found.iter().map(|item| match item {
+            Reply::Bulk(b) => b.clone(),
+            other => panic!("{other:?}"),
+        }));
+        cursor = String::from_utf8(next.clone()).unwrap();
+        calls += 1;
+
+        if cursor == "0" {
+            return (items, calls);
+        }
+    }
+}
+
+#[test]
+fn large_collections_scan_in_parts() {
+    let mut s = Session::new();
+
+    for i in 0..1000 {
+        s.run(&format!("SADD s {i}"));
+        s.run(&format!("HSET h {i} v{i}"));
+        s.run(&format!("ZADD z {i} {i}"));
+    }
+
+    for (command, key, per_entry) in [("SSCAN", "s", 1), ("HSCAN", "h", 2), ("ZSCAN", "z", 2)] {
+        let (items, calls) = scan_all(&mut s, command, key);
+        assert!(calls > 5, "{command} took {calls} calls");
+        let mut names: Vec<_> = items.iter().step_by(per_entry).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 1000, "{command}");
+    }
+
+    s.run("SADD small a b");
+    assert_eq!(scan_all(&mut s, "SSCAN", "small").1, 1);
+}
+
+#[test]
+fn a_member_present_throughout_is_scanned_despite_changes() {
+    let mut s = Session::new();
+
+    for i in 0..300 {
+        s.run(&format!("SADD s keep{i}"));
+    }
+
+    let (mut cursor, mut seen) = ("0".to_string(), std::collections::HashSet::new());
+    let mut round = 0;
+
+    loop {
+        let Reply::Array(reply) = s.run(&format!("SSCAN s {cursor}")) else {
+            panic!("no scan reply");
+        };
+        let [Reply::Bulk(next), Reply::Array(found)] = &reply[..] else {
+            panic!("odd scan reply");
+        };
+
+        for item in found {
+            if let Reply::Bulk(b) = item {
+                seen.insert(b.clone());
+            }
+        }
+
+        // Growth and shrinking, so that the table is rehashed mid-scan.
+        for i in 0..2000 {
+            let verb = if round % 4 < 2 { "SADD" } else { "SREM" };
+            s.run(&format!("{verb} s other{i}"));
+        }
+
+        cursor = String::from_utf8(next.clone()).unwrap();
+        round += 1;
+
+        if cursor == "0" || round > 10_000 {
+            break;
+        }
+    }
+
+    assert_eq!(cursor, "0");
+    assert!((0..300).all(|i| seen.contains(format!("keep{i}").as_bytes())));
+}

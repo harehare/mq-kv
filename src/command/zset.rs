@@ -1,11 +1,12 @@
 use super::table::ZSetCmd;
 use super::{
-    Context, Error, Result, block_timeout, parse_float, parse_int, range, scan_reply, typed,
-    typed_or_insert,
+    Context, Error, Result, ScanArgs, block_timeout, parse_float, parse_int, range, scan_page,
+    typed, typed_or_insert,
 };
 use std::collections::HashMap;
 use std::ops::Bound;
 
+use crate::collections::SMALL;
 use crate::db::{Bytes, End, SortedSet, Value};
 use crate::resp::Reply;
 
@@ -699,12 +700,23 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zpopmax, [_, key, count @ ..]) => pop(ctx, key, count, End::Highest),
         (C::Zscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, ZSet);
-            let items = set.iter().flat_map(|z| z.iter());
-            scan_reply(
-                cursor,
-                options,
-                items.map(|(m, s)| (m, Some(format_score(s).into_bytes()))),
-            )
+            let scan = ScanArgs::parse(cursor, options)?;
+
+            match set {
+                // A small set replies whole, in score order, as Valkey does.
+                Some(z) if z.len() <= SMALL => {
+                    let mut found = Vec::new();
+
+                    for (member, score) in z.iter().filter(|(m, _)| scan.matches(m)) {
+                        member_reply(&mut found, member, score, true);
+                    }
+
+                    Ok(scan_page(0, found))
+                }
+                set => Ok(scan.run(set.map(|z| z.table()), |s| {
+                    Some(format_score(s.0).into_bytes())
+                })),
+            }
         }
         _ => Err(Error::Arity),
     }

@@ -1,8 +1,8 @@
 use super::keys::ExpireIf;
 use super::table::HashCmd;
 use super::{
-    Context, Error, Result, TimeBase, TimeUnit, bulks, float_sum, parse_float, parse_int, sample,
-    scan_reply, typed, typed_or_insert,
+    Context, Error, Result, ScanArgs, TimeBase, TimeUnit, bulks, float_sum, parse_float, parse_int,
+    sample, typed, typed_or_insert,
 };
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -291,8 +291,8 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         )),
         (C::Hscan, [_, key, cursor, options @ ..]) => {
             let hash = typed!(ctx, key, Hash);
-            let items = hash.iter().flat_map(|h| h.iter());
-            scan_reply(cursor, options, items.map(|(f, v)| (f, Some(v.clone()))))
+            let table = hash.as_ref().map(|h| h.table());
+            Ok(ScanArgs::parse(cursor, options)?.run(table, |v| Some(v.clone())))
         }
         _ => Err(Error::Arity),
     }
