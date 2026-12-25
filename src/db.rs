@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::collections::{Set, SortedSet, Table, Text};
+use crate::collections::{Set, SortedSet, Table};
 use crate::eviction::{Access, Rng};
 use crate::keyspace::Keyspace;
 use crate::list::List;
+use crate::text::{Field, Str};
 
 /// A binary-safe string.
 pub type Bytes = Vec<u8>;
@@ -50,7 +51,7 @@ pub enum End {
 /// Fields and values, where a field may have its own expiry.
 #[derive(Clone, Default)]
 pub struct Hash {
-    fields: Table<Text>,
+    fields: Table<Field>,
     /// Only while some field has an expiry.
     expiries: Option<Box<Expiries>>,
 }
@@ -102,7 +103,7 @@ impl Hash {
     }
 
     /// The table of fields, for scanning.
-    pub fn table(&self) -> &Table<Text> {
+    pub fn table(&self) -> &Table<Field> {
         &self.fields
     }
 
@@ -174,11 +175,11 @@ impl Hash {
     }
 }
 
-/// What a key holds. All but strings are boxed, as every key pays for the largest.
+/// What a key holds. Collections are boxed, as every key pays for the largest.
 #[derive(Clone)]
 pub enum Value {
     /// A string.
-    Str(Bytes),
+    Str(Str),
     /// A hash.
     Hash(Box<Hash>),
     /// A list.

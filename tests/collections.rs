@@ -9,6 +9,7 @@ use mq_kv::db::{End, Hash};
 use mq_kv::eviction::Rng;
 use mq_kv::list::{List, Side};
 use mq_kv::pack::Pack;
+use mq_kv::text::{Field, Str};
 
 struct Random(Rng);
 
@@ -354,4 +355,35 @@ fn ranks_and_ranges_hold_while_blocks_split_and_join() {
 
         assert_eq!(set.rank(b"missing"), None);
     }
+}
+
+#[test]
+fn a_text_agrees_with_a_vec_as_it_changes_form() {
+    runs(300, |random, steps| {
+        let (mut text, mut model) = (Str::default(), Vec::new());
+
+        for _ in 0..steps {
+            let item = random.item();
+
+            match random.below(6) {
+                0 => {
+                    text = item.as_slice().into();
+                    model = item;
+                }
+                1 => {
+                    let len = random.below(40);
+                    text.edit(|bytes| bytes.truncate(len));
+                    model.truncate(len);
+                }
+                _ => {
+                    text.edit(|bytes| bytes.extend_from_slice(&item));
+                    model.extend_from_slice(&item);
+                }
+            }
+
+            assert_eq!(*text, *model);
+            assert_eq!(*text.clone(), *model);
+            assert_eq!(*Field::from(&*model), *model);
+        }
+    });
 }

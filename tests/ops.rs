@@ -189,7 +189,7 @@ fn backups_restore_and_are_pruned() {
 
     let mut db = Db::new();
     Aof::open(&files[0], Fsync::No, &mut db).unwrap();
-    assert!(matches!(db.value(b"k"), Some(mq_kv::db::Value::Str(v)) if v == b"2"));
+    assert!(matches!(db.value(b"k"), Some(mq_kv::db::Value::Str(v)) if **v == *b"2"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

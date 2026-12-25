@@ -25,6 +25,7 @@ pub mod resp;
 pub mod server;
 pub mod slot;
 pub mod stats;
+pub mod text;
 pub mod transport;
 pub mod writer;
 

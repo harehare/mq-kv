@@ -17,7 +17,8 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
             let absent = ctx.value(key).is_none();
 
             if absent {
-                ctx.db.set(key, Value::Str(value.clone()), ctx.now);
+                ctx.db
+                    .set(key, Value::Str(value.as_slice().into()), ctx.now);
                 ctx.record(args);
             }
 
@@ -42,7 +43,7 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
         (C::Msetex, [_, numkeys, rest @ ..]) => set_many(ctx, numkeys, rest),
         (C::Getrange | C::Substr, [_, key, start, end]) => {
             let (start, end) = (parse_int(start)?, parse_int(end)?);
-            let value = typed!(ctx, key, Str).map_or(&[][..], |v| v.as_slice());
+            let value = typed!(ctx, key, Str).map_or(&[][..], |v| &**v);
 
             // Both counted from the end and reversed means empty.
             let (skip, take) = if start < 0 && end < 0 && start > end {
@@ -58,14 +59,15 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
         (C::Mget, [_, keys @ ..]) => Ok(Reply::Array(
             keys.iter()
                 .map(|k| match ctx.value(k) {
-                    Some(Value::Str(v)) => Reply::Bulk(v.clone()),
+                    Some(Value::Str(v)) => Reply::Bulk(v.to_vec()),
                     _ => Reply::Null,
                 })
                 .collect(),
         )),
         (C::Mset, [_, pairs @ ..]) if pairs.len() % 2 == 0 => {
             for pair in pairs.chunks(2) {
-                ctx.db.set(&pair[0], Value::Str(pair[1].clone()), ctx.now);
+                ctx.db
+                    .set(&pair[0], Value::Str(pair[1].as_slice().into()), ctx.now);
             }
 
             ctx.record(args);
@@ -77,7 +79,8 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
             }
 
             for pair in pairs.chunks(2) {
-                ctx.db.set(&pair[0], Value::Str(pair[1].clone()), ctx.now);
+                ctx.db
+                    .set(&pair[0], Value::Str(pair[1].as_slice().into()), ctx.now);
             }
 
             ctx.record(args);
@@ -123,18 +126,20 @@ fn setrange(ctx: &mut Context, args: &[Bytes], key: &Bytes, offset: &[u8], patch
         .ok_or(Error::Other("ERR string exceeds maximum allowed size"))?;
     let value = typed_or_insert!(ctx, key, Str);
 
-    if value.len() < end {
-        value.resize(end, 0);
-    }
+    value.edit(|bytes| {
+        if bytes.len() < end {
+            bytes.resize(end, 0);
+        }
 
-    value[offset..end].copy_from_slice(patch);
+        bytes[offset..end].copy_from_slice(patch);
+    });
     let len = value.len();
     ctx.record(args);
     Ok(Reply::Int(len as i64))
 }
 
 fn get(ctx: &mut Context, key: &[u8]) -> Result {
-    Ok(typed!(ctx, key, Str).map_or(Reply::Null, |v| Reply::Bulk(v.clone())))
+    Ok(typed!(ctx, key, Str).map_or(Reply::Null, |v| Reply::Bulk(v.to_vec())))
 }
 
 /// `GETEX key [EX s|PX ms|EXAT s|PXAT ms|PERSIST]`
@@ -179,7 +184,7 @@ fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
 
 /// Deletes the key only if it holds `expected`, as for releasing a lock.
 fn delifeq(ctx: &mut Context, key: &Bytes, expected: &[u8]) -> Result {
-    let equal = typed!(ctx, key, Str).is_some_and(|v| v.as_slice() == expected);
+    let equal = typed!(ctx, key, Str).is_some_and(|v| **v == *expected);
 
     if equal {
         ctx.db.remove(key);
@@ -200,8 +205,10 @@ fn add_float(ctx: &mut Context, key: &Bytes, by: &[u8]) -> Result {
     let value = float_sum(current, by)?;
 
     match typed!(ctx, key, Str) {
-        Some(v) => v.clone_from(&value),
-        None => ctx.db.set(key, Value::Str(value.clone()), ctx.now),
+        Some(v) => *v = value.as_slice().into(),
+        None => ctx
+            .db
+            .set(key, Value::Str(value.as_slice().into()), ctx.now),
     }
 
     let expire_at = ctx.db.expires.peek(key.as_slice()).copied();
@@ -378,7 +385,7 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
         Condition::Always => false,
         Condition::IfMissing => exists,
         Condition::IfPresent => !exists,
-        Condition::IfEqual(expected) => typed!(ctx, key, Str).is_none_or(|v| v != expected),
+        Condition::IfEqual(expected) => typed!(ctx, key, Str).is_none_or(|v| **v != **expected),
     };
 
     if refused {
@@ -391,7 +398,8 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
         Expiry::At(at) => Some(at),
     };
 
-    ctx.db.set(key, Value::Str(value.clone()), ctx.now);
+    ctx.db
+        .set(key, Value::Str(value.as_slice().into()), ctx.now);
 
     if let Some(at) = expire_at {
         ctx.db.expires.insert(key, at);
@@ -413,12 +421,12 @@ fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, by: i64) -> Result {
     let next = match typed!(ctx, key, Str) {
         Some(value) => {
             let next = sum(parse_int(value)?)?;
-            *value = next.to_string().into_bytes();
+            *value = next.to_string().as_bytes().into();
             next
         }
         None => {
             let next = sum(0)?;
-            let value = Value::Str(next.to_string().into_bytes());
+            let value = Value::Str(next.to_string().as_bytes().into());
             ctx.db.set(key, value, ctx.now);
             next
         }
@@ -435,11 +443,11 @@ fn append(ctx: &mut Context, args: &[Bytes], key: &Bytes, tail: &[u8]) -> Result
                 return Err(Error::Other("ERR string exceeds maximum allowed size"));
             }
 
-            v.extend_from_slice(tail);
+            v.edit(|bytes| bytes.extend_from_slice(tail));
             v.len()
         }
         None => {
-            ctx.db.set(key, Value::Str(tail.to_vec()), ctx.now);
+            ctx.db.set(key, Value::Str(tail.into()), ctx.now);
             tail.len()
         }
     };

@@ -41,7 +41,7 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
 
     match &object.value {
         Value::Str(v) => {
-            let mut rest = vec![v.clone()];
+            let mut rest = vec![v.to_vec()];
 
             if let Some(at) = expiry {
                 rest.extend([b"PXAT".to_vec(), at.to_string().into_bytes()]);

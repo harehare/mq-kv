@@ -8,15 +8,12 @@ use crate::db::{Bytes, End, Score};
 use crate::dict::Dict;
 use crate::pack::Pack;
 use crate::ranked::Ranked;
+use crate::text::Field;
 
 /// The most entries that are packed together.
 pub const SMALL: usize = 128;
 /// The longest name or value that is packed with others.
 const SHORT: usize = 64;
-
-/// The value of a field in a large hash. `Box<[u8]>` is 8 bytes less than `Vec`,
-/// as it has no spare room.
-pub type Text = Box<[u8]>;
 
 /// What a `Table` has beside each name.
 pub trait Cell {
@@ -39,7 +36,7 @@ impl Cell for () {
     }
 }
 
-impl Cell for Text {
+impl Cell for Field {
     const HELD: bool = true;
 
     fn of(bytes: &[u8]) -> Self {
