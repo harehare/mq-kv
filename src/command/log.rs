@@ -89,6 +89,40 @@ impl Log {
         self.push(|| args([b"PEXPIREAT", key, &number(at)]));
     }
 
+    /// `PERSIST key`
+    pub fn persist(&mut self, key: &[u8]) {
+        self.push(|| args([b"PERSIST", key]));
+    }
+
+    /// `HSET key field value`
+    pub fn hset(&mut self, key: &[u8], field: &[u8], value: &[u8]) {
+        self.push(|| args([b"HSET", key, field, value]));
+    }
+
+    /// `HDEL key field...`
+    pub fn hdel(&mut self, key: &[u8], fields: Vec<Bytes>) {
+        self.push(|| {
+            let mut command = args([b"HDEL", key]);
+            command.extend(fields);
+            command
+        });
+    }
+
+    /// `HPEXPIREAT key at FIELDS n field...`
+    pub fn hexpire_at(&mut self, key: &[u8], at: u64, fields: &[Bytes]) {
+        self.push(|| {
+            let mut command = args([
+                b"HPEXPIREAT",
+                key,
+                &number(at),
+                b"FIELDS",
+                &number(fields.len() as u64),
+            ]);
+            command.extend_from_slice(fields);
+            command
+        });
+    }
+
     /// `SREM key member...`
     pub fn srem(&mut self, key: &[u8], members: &[Bytes]) {
         self.push(|| {

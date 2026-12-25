@@ -229,3 +229,151 @@ fn spop_is_logged_as_what_it_removed() {
     assert_eq!(last.split(' ').count(), 5);
     assert_eq!(s.run("SCARD s"), Reply::Int(1));
 }
+
+#[test]
+fn compare_and_set_or_delete() {
+    let mut s = Session::new();
+    assert_eq!(s.run("SET k b IFEQ a"), Reply::Null);
+    assert_eq!(s.run("SET k a"), Reply::ok());
+    assert_eq!(s.run("SET k b IFEQ x GET"), bulk("a"));
+    assert_eq!(s.run("SET k b IFEQ a"), Reply::ok());
+    assert!(is_error(s.run("SET k c NX IFEQ b"), "ERR"));
+    assert_eq!(s.run("DELIFEQ k a"), Reply::Int(0));
+    assert_eq!(s.run("DELIFEQ k b"), Reply::Int(1));
+    assert_eq!(s.run("DELIFEQ k b"), Reply::Int(0));
+    s.run("RPUSH l a");
+    assert!(is_error(s.run("DELIFEQ l a"), "WRONGTYPE"));
+    assert!(is_error(s.run("SET l v IFEQ a"), "WRONGTYPE"));
+}
+
+#[test]
+fn getex_changes_the_expiry() {
+    let mut s = Session::new();
+    s.run("SET k v");
+    assert_eq!(s.run("GETEX k EX 10"), bulk("v"));
+    assert_eq!(s.run("TTL k"), Reply::Int(10));
+    assert_eq!(s.run("GETEX k PERSIST"), bulk("v"));
+    assert_eq!(s.run("TTL k"), Reply::Int(-1));
+    assert_eq!(s.run("GETEX k PXAT 1"), bulk("v"));
+    assert_eq!(s.run("GET k"), Reply::Null);
+    assert_eq!(s.run("GETEX k EX 10"), Reply::Null);
+    assert_eq!(
+        s.logged(),
+        ["SET k v", "PEXPIREAT k 1010000", "PERSIST k", "DEL k"]
+    );
+}
+
+#[test]
+fn float_increments_log_the_result() {
+    let mut s = Session::new();
+    s.run("SET k 10 PX 5000");
+    assert_eq!(s.run("INCRBYFLOAT k 0.5"), bulk("10.5"));
+    assert_eq!(s.run("HINCRBYFLOAT h f -1.5"), bulk("-1.5"));
+    assert!(is_error(s.run("INCRBYFLOAT k inf"), "ERR"));
+    assert!(is_error(s.run("HINCRBYFLOAT h f x"), "ERR"));
+    assert_eq!(
+        s.logged(),
+        [
+            "SET k 10 PXAT 1005000",
+            "SET k 10.5 PXAT 1005000",
+            "HSET h f -1.5"
+        ]
+    );
+}
+
+#[test]
+fn zadd_options() {
+    let mut s = Session::new();
+    assert_eq!(s.run("ZADD z XX 1 a"), Reply::Int(0));
+    assert_eq!(s.run("EXISTS z"), Reply::Int(0));
+    assert_eq!(s.run("ZADD z 5 a"), Reply::Int(1));
+    assert_eq!(s.run("ZADD z NX 9 a 2 b"), Reply::Int(1));
+    assert_eq!(s.run("ZADD z GT CH 3 a 4 b"), Reply::Int(1));
+    assert_eq!(s.run("ZADD z LT CH 1 a 9 b"), Reply::Int(1));
+    assert_eq!(s.run("ZADD z INCR 2 a"), bulk("3"));
+    assert_eq!(s.run("ZADD z NX INCR 2 a"), Reply::Null);
+    assert_eq!(
+        s.run("ZRANGE z 0 -1 WITHSCORES"),
+        array(&["a", "3", "b", "4"])
+    );
+    assert!(is_error(s.run("ZADD z NX XX 1 a"), "ERR"));
+    assert!(is_error(s.run("ZADD z GT LT 1 a"), "ERR"));
+    assert!(is_error(s.run("ZADD z INCR 1 a 2 b"), "ERR"));
+    assert!(is_error(s.run("ZADD z CH 1"), "ERR"));
+}
+
+#[test]
+fn copy_is_independent_of_its_source() {
+    let mut s = Session::new();
+    s.run("RPUSH a x");
+    s.run("PEXPIRE a 5000");
+    assert_eq!(s.run("COPY a b"), Reply::Int(1));
+    assert_eq!(s.run("PTTL b"), Reply::Int(5000));
+    s.run("RPUSH a y");
+    assert_eq!(s.run("LRANGE b 0 -1"), array(&["x"]));
+    assert_eq!(s.run("COPY a b"), Reply::Int(0));
+    assert_eq!(s.run("COPY a b DB 0 REPLACE"), Reply::Int(1));
+    assert_eq!(s.run("LLEN b"), Reply::Int(2));
+    assert_eq!(s.run("COPY none c"), Reply::Int(0));
+    assert!(is_error(s.run("COPY a a"), "ERR"));
+}
+
+#[test]
+fn hash_fields_expire_on_their_own() {
+    let mut s = Session::new();
+    s.run("HSET h a 1 b 2 c 3");
+    assert_eq!(
+        s.run("HEXPIRE h 10 FIELDS 2 a none"),
+        Reply::Array(vec![Reply::Int(1), Reply::Int(-2)])
+    );
+    assert_eq!(
+        s.run("HTTL h FIELDS 2 a b"),
+        Reply::Array(vec![Reply::Int(10), Reply::Int(-1)])
+    );
+    // `HINCRBY` keeps the expiry and `HSET` drops it.
+    s.run("HINCRBY h a 1");
+    s.run("HEXPIRE h 10 FIELDS 1 b");
+    s.run("HSET h b 5");
+    s.now += 10_000;
+    assert_eq!(s.run("HGET h a"), Reply::Null);
+    assert_eq!(s.run("HGET h b"), bulk("5"));
+    assert_eq!(s.run("HLEN h"), Reply::Int(2));
+    assert_eq!(s.logged().last().map(String::as_str), Some("HDEL h a"));
+}
+
+#[test]
+fn a_hash_goes_when_its_last_field_does() {
+    let mut s = Session::new();
+    s.run("HSET h a 1");
+    s.run("HPEXPIRE h 5 FIELDS 1 a");
+    s.now += 5;
+    assert_eq!(s.run("TYPE h"), Reply::Simple("none"));
+    assert_eq!(
+        s.logged(),
+        ["HSET h a 1", "HPEXPIREAT h 1000005 FIELDS 1 a", "HDEL h a"]
+    );
+}
+
+#[test]
+fn a_float_increment_replays_with_the_field_expiry() {
+    let mut s = Session::new();
+    s.run("HSET h a 1");
+    s.run("HPEXPIRE h 5000 FIELDS 1 a");
+    s.run("HINCRBYFLOAT h a 0.5");
+    assert_eq!(
+        s.logged()[2..],
+        ["HSET h a 1.5", "HPEXPIREAT h 1005000 FIELDS 1 a"]
+    );
+}
+
+#[test]
+fn the_cycle_removes_untouched_fields() {
+    let mut s = Session::new();
+    s.run("HSET h a 1 b 2");
+    s.run("HPEXPIRE h 5 FIELDS 1 a");
+    s.run("RENAME h moved");
+    let removed =
+        s.db.field_expire_cycle(s.now + 5, std::time::Duration::from_secs(1));
+    assert_eq!(removed, [(b"moved".to_vec(), vec![b"a".to_vec()])]);
+    assert_eq!(s.run("HLEN moved"), Reply::Int(1));
+}

@@ -86,6 +86,14 @@ impl<'a> Context<'a> {
             self.db.expired += 1;
             self.db.remove(key);
             self.log.del(key);
+            return;
+        }
+
+        // During replay `now` is 0, so fields stay too.
+        let due = self.db.expire_fields(key, self.now);
+
+        if !due.is_empty() {
+            self.log.hdel(key, due);
         }
     }
 
@@ -156,6 +164,54 @@ pub fn parse_float(arg: &[u8]) -> std::result::Result<f64, Error> {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|f| !f.is_nan())
         .ok_or(Error::NotFloat)
+}
+
+/// `current + by`, spelled for storing. Infinities are refused.
+pub(crate) fn float_sum(current: f64, by: f64) -> std::result::Result<Bytes, Error> {
+    let sum = current + by;
+
+    if !sum.is_finite() {
+        return Err(Error::Other("ERR increment would produce NaN or Infinity"));
+    }
+
+    // -0 is written as 0.
+    let sum = if sum == 0.0 { 0.0 } else { sum };
+    Ok(sum.to_string().into_bytes())
+}
+
+/// Most items a random pick with repeats may ask for.
+const MAX_SAMPLE: u64 = 1 << 20;
+
+/// Positions to pick from `len` items: `count` different ones, or for a
+/// negative count, `-count` with repeats.
+pub(crate) fn sample(len: usize, count: i64, seed: u64) -> std::result::Result<Vec<usize>, Error> {
+    let mut rng = crate::eviction::Rng::seeded(seed);
+
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+
+    if count < 0 {
+        if count.unsigned_abs() > MAX_SAMPLE {
+            return Err(Error::Other("ERR value is out of range"));
+        }
+
+        return Ok((0..count.unsigned_abs())
+            .map(|_| (rng.draw() % len as u64) as usize)
+            .collect());
+    }
+
+    let take = usize::try_from(count).map_or(len, |c| c.min(len));
+    let mut all: Vec<usize> = (0..len).collect();
+
+    // The first `take` steps of a shuffle.
+    for i in 0..take {
+        let j = i + (rng.draw() % (len - i) as u64) as usize;
+        all.swap(i, j);
+    }
+
+    all.truncate(take);
+    Ok(all)
 }
 
 /// An array reply of strings.

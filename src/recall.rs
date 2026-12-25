@@ -91,7 +91,7 @@ pub fn tokens(text: &str) -> usize {
 }
 
 /// The notes under one key, with a search index.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Memory {
     entries: BTreeMap<u64, Entry>,
     /// term -> id -> occurrences.

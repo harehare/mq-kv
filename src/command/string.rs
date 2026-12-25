@@ -1,5 +1,8 @@
 use super::table::StringCmd;
-use super::{Context, Error, Result, TimeBase, TimeUnit, parse_int, range, typed, typed_or_insert};
+use super::{
+    Context, Error, Result, TimeBase, TimeUnit, float_sum, parse_float, parse_int, range, typed,
+    typed_or_insert,
+};
 use crate::db::{Bytes, Value};
 use crate::resp::Reply;
 
@@ -89,6 +92,9 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
             .and_then(|by| add(ctx, args, key, by)),
         (C::Append, [_, key, tail]) => append(ctx, args, key, tail),
         (C::Strlen, [_, key]) => strlen(ctx, key),
+        (C::Getex, [_, key, options @ ..]) => getex(ctx, key, options),
+        (C::Delifeq, [_, key, expected]) => delifeq(ctx, key, expected),
+        (C::Incrbyfloat, [_, key, by]) => add_float(ctx, key, by),
         _ => Err(Error::Arity),
     }
 }
@@ -132,11 +138,84 @@ fn get(ctx: &mut Context, key: &[u8]) -> Result {
     Ok(typed!(ctx, key, Str).map_or(Reply::Null, |v| Reply::Bulk(v.clone())))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// `GETEX key [EX s|PX ms|EXAT s|PXAT ms|PERSIST]`
+fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
+    // `None` removes the expiry.
+    let change = match options {
+        [] => return get(ctx, key),
+        [option] if option.eq_ignore_ascii_case(b"PERSIST") => None,
+        [option, time] => {
+            let (unit, base) = time_option(option).ok_or(Error::Syntax)?;
+            let invalid = Error::Other("ERR invalid expire time in 'getex' command");
+            let at = expire_time(parse_int(time)?, unit, base, ctx.now).map_err(|_| invalid)?;
+            Some(at)
+        }
+        _ => return Err(Error::Syntax),
+    };
+
+    let reply = get(ctx, key)?;
+
+    if reply == Reply::Null {
+        return Ok(reply);
+    }
+
+    match change {
+        None => {
+            if ctx.db.expires.remove(key.as_slice()).is_some() {
+                ctx.log.persist(key);
+            }
+        }
+        Some(at) if at <= ctx.now => {
+            ctx.db.remove(key);
+            ctx.log.del(key);
+        }
+        Some(at) => {
+            ctx.db.expires.insert(key.clone(), at);
+            ctx.log.expire_at(key, at);
+        }
+    }
+
+    Ok(reply)
+}
+
+/// Deletes the key only if it holds `expected`, as for releasing a lock.
+fn delifeq(ctx: &mut Context, key: &Bytes, expected: &[u8]) -> Result {
+    let equal = typed!(ctx, key, Str).is_some_and(|v| v.as_slice() == expected);
+
+    if equal {
+        ctx.db.remove(key);
+        ctx.log.del(key);
+    }
+
+    Ok(Reply::Int(equal.into()))
+}
+
+/// Keeps the key's expiry. Logged as the resulting value, so that replaying
+/// does not repeat the rounding.
+fn add_float(ctx: &mut Context, key: &Bytes, by: &[u8]) -> Result {
+    let by = parse_float(by)?;
+    let current = match typed!(ctx, key, Str) {
+        Some(v) => parse_float(v)?,
+        None => 0.0,
+    };
+    let value = float_sum(current, by)?;
+
+    match typed!(ctx, key, Str) {
+        Some(v) => v.clone_from(&value),
+        None => ctx.db.set(key.clone(), Value::Str(value.clone()), ctx.now),
+    }
+
+    let expire_at = ctx.db.expires.peek(key.as_slice()).copied();
+    ctx.log.set(key, &value, expire_at);
+    Ok(Reply::Bulk(value))
+}
+
+#[derive(PartialEq)]
 enum Condition {
     Always,
     IfMissing,
     IfPresent,
+    IfEqual(Bytes),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -146,7 +225,7 @@ enum Expiry {
     At(u64),
 }
 
-/// `SET key value [NX|XX] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
+/// `SET key value [NX|XX|IFEQ old] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
 struct SetOptions {
     condition: Condition,
     expiry: Expiry,
@@ -172,6 +251,11 @@ impl SetOptions {
                     parsed.set_condition(Condition::IfPresent)?;
                     continue;
                 }
+                b"IFEQ" => {
+                    let expected = options.next().ok_or(Error::Syntax)?;
+                    parsed.set_condition(Condition::IfEqual(expected.clone()))?;
+                    continue;
+                }
                 b"GET" => {
                     parsed.return_old = true;
                     continue;
@@ -180,11 +264,7 @@ impl SetOptions {
                     parsed.set_expiry(Expiry::Keep)?;
                     continue;
                 }
-                b"EX" => (TimeUnit::Seconds, TimeBase::Now),
-                b"PX" => (TimeUnit::Millis, TimeBase::Now),
-                b"EXAT" => (TimeUnit::Seconds, TimeBase::Epoch),
-                b"PXAT" => (TimeUnit::Millis, TimeBase::Epoch),
-                _ => return Err(Error::Syntax),
+                _ => time_option(option).ok_or(Error::Syntax)?,
             };
 
             let time = parse_int(options.next().ok_or(Error::Syntax)?)?;
@@ -215,6 +295,17 @@ impl SetOptions {
     }
 }
 
+/// The unit and base of `EX`, `PX`, `EXAT` or `PXAT`.
+fn time_option(name: &[u8]) -> Option<(TimeUnit, TimeBase)> {
+    Some(match name.to_ascii_uppercase().as_slice() {
+        b"EX" => (TimeUnit::Seconds, TimeBase::Now),
+        b"PX" => (TimeUnit::Millis, TimeBase::Now),
+        b"EXAT" => (TimeUnit::Seconds, TimeBase::Epoch),
+        b"PXAT" => (TimeUnit::Millis, TimeBase::Epoch),
+        _ => return None,
+    })
+}
+
 fn expire_time(
     time: i64,
     unit: TimeUnit,
@@ -243,10 +334,11 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
 
     let exists = ctx.value(key).is_some();
 
-    let refused = match options.condition {
+    let refused = match &options.condition {
         Condition::Always => false,
         Condition::IfMissing => exists,
         Condition::IfPresent => !exists,
+        Condition::IfEqual(expected) => typed!(ctx, key, Str).is_none_or(|v| v != expected),
     };
 
     if refused {

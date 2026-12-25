@@ -63,12 +63,29 @@ pub fn snapshot(db: &Db, now: u64) -> Vec<u8> {
                 key,
                 vec![d.source().as_bytes().to_vec()],
             ),
-            Value::Hash(h) => batched(
-                &mut out,
-                "HSET",
-                key,
-                h.iter().map(|(f, v)| [Some(f.clone()), Some(v.clone())]),
-            ),
+            Value::Hash(h) => {
+                let live = |f: &Bytes| h.expiry(f).is_none_or(|at| at > now);
+                batched(
+                    &mut out,
+                    "HSET",
+                    key,
+                    h.iter()
+                        .filter(|(f, _)| live(f))
+                        .map(|(f, v)| [Some(f.clone()), Some(v.clone())]),
+                );
+
+                for (field, _) in h.iter().filter(|(f, _)| live(f)) {
+                    if let Some(at) = h.expiry(field) {
+                        let rest = vec![
+                            at.to_string().into_bytes(),
+                            b"FIELDS".to_vec(),
+                            b"1".to_vec(),
+                            field.clone(),
+                        ];
+                        command(&mut out, "HPEXPIREAT", key, rest);
+                    }
+                }
+            }
             Value::List(l) => batched(&mut out, "RPUSH", key, l.iter().map(one)),
             Value::Set(s) => batched(&mut out, "SADD", key, s.iter().map(one)),
             Value::ZSet(z) => batched(

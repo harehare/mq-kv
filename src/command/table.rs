@@ -34,6 +34,10 @@ pub enum Keys {
     AllButLast,
     /// Key, value, key, value...
     Pairs,
+    /// As many as the argument at this position says, after it.
+    Counted(usize),
+    /// The first argument, then as many as the second says.
+    Stored,
 }
 
 /// Which arguments are Pub/Sub channels.
@@ -87,20 +91,38 @@ impl Spec {
 
     /// The arguments that are keys.
     pub fn keys<'a>(&self, args: &'a [Vec<u8>]) -> impl Iterator<Item = &'a [u8]> {
-        let (count, step) = match self.keys {
-            Keys::None => (0, 1),
-            Keys::First => (1, 1),
-            Keys::Two => (2, 1),
-            Keys::All => (usize::MAX, 1),
-            Keys::AllButLast => (args.len().saturating_sub(2), 1),
-            Keys::Pairs => (usize::MAX, 2),
+        let (mut skip, mut step) = (1, 1);
+        let mut destination = None;
+        let counted = |at: usize| {
+            args.get(at)
+                .and_then(|n| std::str::from_utf8(n).ok()?.parse().ok())
+                .unwrap_or(0)
+        };
+        let count = match self.keys {
+            Keys::None => 0,
+            Keys::First => 1,
+            Keys::Two => 2,
+            Keys::All => usize::MAX,
+            Keys::AllButLast => args.len().saturating_sub(2),
+            Keys::Pairs => {
+                step = 2;
+                usize::MAX
+            }
+            Keys::Counted(at) => {
+                skip = at + 1;
+                counted(at)
+            }
+            Keys::Stored => {
+                destination = args.get(1);
+                skip = 3;
+                counted(2)
+            }
         };
 
-        args.iter()
-            .skip(1)
+        destination
+            .into_iter()
+            .chain(args.iter().skip(skip).step_by(step).take(count))
             .map(Vec::as_slice)
-            .step_by(step)
-            .take(count)
     }
 }
 
@@ -292,6 +314,7 @@ commands! {
         Expiretime = "EXPIRETIME": read(2),
         Pexpiretime = "PEXPIRETIME": read(2),
         Randomkey = "RANDOMKEY": read(1).keys(Keys::None),
+        Copy = "COPY": write(-3).keys(Keys::Two).grows(),
     }
     String(StringCmd) {
         Get = "GET": read(2),
@@ -312,6 +335,9 @@ commands! {
         Append = "APPEND": write(3).grows(),
         Strlen = "STRLEN": read(2),
         Msetnx = "MSETNX": write(-3).keys(Keys::Pairs).grows(),
+        Getex = "GETEX": write(-2),
+        Delifeq = "DELIFEQ": write(3),
+        Incrbyfloat = "INCRBYFLOAT": write(3).grows(),
     }
     Hash(HashCmd) {
         Hset = "HSET": write(-4).grows(),
@@ -327,6 +353,17 @@ commands! {
         Hvals = "HVALS": read(2),
         Hincrby = "HINCRBY": write(4).grows(),
         Hscan = "HSCAN": read(-3),
+        Hrandfield = "HRANDFIELD": read(-2),
+        Hexpire = "HEXPIRE": write(-6),
+        Hpexpire = "HPEXPIRE": write(-6),
+        Hexpireat = "HEXPIREAT": write(-6),
+        Hpexpireat = "HPEXPIREAT": write(-6),
+        Httl = "HTTL": read(-5),
+        Hpttl = "HPTTL": read(-5),
+        Hexpiretime = "HEXPIRETIME": read(-5),
+        Hpexpiretime = "HPEXPIRETIME": read(-5),
+        Hpersist = "HPERSIST": write(-5),
+        Hincrbyfloat = "HINCRBYFLOAT": write(4).grows(),
     }
     List(ListCmd) {
         Lpush = "LPUSH": write(-3).grows(),
@@ -334,6 +371,7 @@ commands! {
         Lpop = "LPOP": write(-2),
         Rpop = "RPOP": write(-2),
         Llen = "LLEN": read(2),
+        Lpos = "LPOS": read(-3),
         Lrange = "LRANGE": read(4),
         Lindex = "LINDEX": read(3),
         Lset = "LSET": write(4).grows(),
@@ -360,6 +398,8 @@ commands! {
         Sunion = "SUNION": read(-2).keys(Keys::All),
         Sdiff = "SDIFF": read(-2).keys(Keys::All),
         Sscan = "SSCAN": read(-3),
+        Srandmember = "SRANDMEMBER": read(-2),
+        Sintercard = "SINTERCARD": read(-3).keys(Keys::Counted(1)),
         Smismember = "SMISMEMBER": read(-3),
         Smove = "SMOVE": write(4).keys(Keys::Two),
         Sinterstore = "SINTERSTORE": write(-3).keys(Keys::All).grows(),
@@ -380,6 +420,13 @@ commands! {
         Zpopmin = "ZPOPMIN": write(-2),
         Zpopmax = "ZPOPMAX": write(-2),
         Zscan = "ZSCAN": read(-3),
+        Zrevrangebyscore = "ZREVRANGEBYSCORE": read(-4),
+        Zunion = "ZUNION": read(-3).keys(Keys::Counted(1)),
+        Zinter = "ZINTER": read(-3).keys(Keys::Counted(1)),
+        Zdiff = "ZDIFF": read(-3).keys(Keys::Counted(1)),
+        Zunionstore = "ZUNIONSTORE": write(-4).keys(Keys::Stored).grows(),
+        Zinterstore = "ZINTERSTORE": write(-4).keys(Keys::Stored).grows(),
+        Zdiffstore = "ZDIFFSTORE": write(-4).keys(Keys::Stored).grows(),
         Zrevrange = "ZREVRANGE": read(-4),
         Zrevrank = "ZREVRANK": read(3),
         Zremrangebyrank = "ZREMRANGEBYRANK": write(4),

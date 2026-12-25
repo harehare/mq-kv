@@ -264,6 +264,11 @@ impl Store {
                 self.record_deletion(&key);
             }
 
+            for (key, fields) in self.db.field_expire_cycle(now, CRON_EXPIRE_BUDGET) {
+                self.log.set_enabled(self.logging());
+                self.log.hdel(&key, fields);
+            }
+
             self.drain_log();
         }
 

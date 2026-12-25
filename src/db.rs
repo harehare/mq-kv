@@ -47,7 +47,7 @@ pub enum End {
 }
 
 /// Members ordered by score.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SortedSet {
     scores: HashMap<Bytes, Score>,
     order: BTreeSet<(Score, Bytes)>,
@@ -143,12 +143,114 @@ impl SortedSet {
     }
 }
 
+/// Fields and values, where a field may have its own expiry.
+#[derive(Clone, Default)]
+pub struct Hash {
+    fields: HashMap<Bytes, Bytes>,
+    /// Absolute times in ms, only for fields that have one.
+    expires: HashMap<Bytes, u64>,
+    /// No field expires before this, so that reads can skip looking.
+    earliest: u64,
+}
+
+impl Hash {
+    /// Stores a value, dropping the field's expiry. True if the field is new.
+    pub fn insert(&mut self, field: Bytes, value: Bytes) -> bool {
+        self.expires.remove(&field);
+        self.fields.insert(field, value).is_none()
+    }
+
+    /// Stores a value, keeping the field's expiry.
+    pub fn update(&mut self, field: Bytes, value: Bytes) {
+        self.fields.insert(field, value);
+    }
+
+    /// Removes a field; false if there was none.
+    pub fn remove(&mut self, field: &[u8]) -> bool {
+        self.expires.remove(field);
+        self.fields.remove(field).is_some()
+    }
+
+    /// The value of a field.
+    pub fn get(&self, field: &[u8]) -> Option<&Bytes> {
+        self.fields.get(field)
+    }
+
+    /// Whether the field exists.
+    pub fn contains_key(&self, field: &[u8]) -> bool {
+        self.fields.contains_key(field)
+    }
+
+    /// Number of fields.
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Whether there are no fields.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Fields and values, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&Bytes, &Bytes)> {
+        self.fields.iter()
+    }
+
+    /// When the field expires, if it does.
+    pub fn expiry(&self, field: &[u8]) -> Option<u64> {
+        self.expires.get(field).copied()
+    }
+
+    /// Sets the expiry of an existing field.
+    pub fn expire_at(&mut self, field: &[u8], at: u64) {
+        if self.fields.contains_key(field) {
+            if self.expires.is_empty() || at < self.earliest {
+                self.earliest = at;
+            }
+
+            self.expires.insert(field.to_vec(), at);
+        }
+    }
+
+    /// Removes the field's expiry; false if it had none.
+    pub fn persist(&mut self, field: &[u8]) -> bool {
+        self.expires.remove(field).is_some()
+    }
+
+    /// Whether any field has an expiry.
+    pub fn is_volatile(&self) -> bool {
+        !self.expires.is_empty()
+    }
+
+    /// Removes the fields whose time has passed, returning them.
+    pub fn take_expired(&mut self, now: u64) -> Vec<Bytes> {
+        if self.expires.is_empty() || now < self.earliest {
+            return Vec::new();
+        }
+
+        let due: Vec<Bytes> = self
+            .expires
+            .iter()
+            .filter(|&(_, &at)| at <= now)
+            .map(|(field, _)| field.clone())
+            .collect();
+
+        for field in &due {
+            self.remove(field);
+        }
+
+        self.earliest = self.expires.values().copied().min().unwrap_or(0);
+        due
+    }
+}
+
 /// What a key holds.
+#[derive(Clone)]
 pub enum Value {
     /// A string.
     Str(Bytes),
     /// A hash.
-    Hash(HashMap<Bytes, Bytes>),
+    Hash(Hash),
     /// A list.
     List(VecDeque<Bytes>),
     /// A set.
@@ -206,6 +308,10 @@ pub struct Db {
     /// Absolute expiry in ms, only for keys that have one.
     pub expires: Keyspace<u64>,
     expire_cursor: u64,
+    /// Hashes that may have fields with an expiry. Stale names are dropped when
+    /// they are next looked at.
+    field_keys: Keyspace<()>,
+    field_cursor: u64,
     /// Keys removed because their time passed.
     pub expired: u64,
 }
@@ -224,6 +330,7 @@ impl Db {
     /// Deletes `key`, returning what it held.
     pub fn remove(&mut self, key: &[u8]) -> Option<Value> {
         self.expires.remove(key);
+        self.field_keys.remove(key);
         self.dict.remove(key).map(|o| o.value)
     }
 
@@ -235,6 +342,11 @@ impl Db {
     /// Sets `key`, dropping any expiry.
     pub fn set(&mut self, key: Bytes, value: Value, now: u64) {
         self.expires.remove(key.as_slice());
+
+        if matches!(&value, Value::Hash(h) if h.is_volatile()) {
+            self.field_keys.insert(key.clone(), ());
+        }
+
         let access = Access::new(now);
         self.dict.insert(key, Object { value, access });
     }
@@ -283,9 +395,68 @@ impl Db {
         }
     }
 
+    /// Notes that the hash at `key` has a field with an expiry.
+    pub fn watch_fields(&mut self, key: &[u8]) {
+        self.field_keys.insert(key.to_vec(), ());
+    }
+
+    /// Removes the fields of the hash at `key` whose time has passed, and the
+    /// key if none are left.
+    pub fn expire_fields(&mut self, key: &[u8], now: u64) -> Vec<Bytes> {
+        let Some(Value::Hash(hash)) = self.dict.get_mut(key).map(|o| &mut o.value) else {
+            return Vec::new();
+        };
+        let due = hash.take_expired(now);
+
+        // A hash just created is empty too, so only one emptied here goes.
+        if !due.is_empty() && hash.is_empty() {
+            self.remove(key);
+        }
+
+        due
+    }
+
+    /// Looks at some hashes with expiring fields for about `budget`, returning
+    /// the fields removed from each.
+    pub fn field_expire_cycle(&mut self, now: u64, budget: Duration) -> Vec<(Bytes, Vec<Bytes>)> {
+        let start = Instant::now();
+        let mut keys = Vec::new();
+
+        for _ in 0..EXPIRE_SAMPLE * 10 {
+            self.field_cursor = self
+                .field_keys
+                .scan(self.field_cursor, |k, ()| keys.push(k.clone()));
+
+            if keys.len() >= EXPIRE_SAMPLE || self.field_cursor == 0 {
+                break;
+            }
+        }
+
+        let mut removed = Vec::new();
+
+        for key in keys {
+            let due = self.expire_fields(&key, now);
+
+            if !due.is_empty() {
+                removed.push((key.clone(), due));
+            }
+
+            if !matches!(self.value(&key), Some(Value::Hash(h)) if h.is_volatile()) {
+                self.field_keys.remove(&key);
+            }
+
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+
+        removed
+    }
+
     /// Spends up to `budget` on unfinished rehashes.
     pub fn rehash_for(&mut self, budget: Duration) {
         self.dict.rehash_for(budget);
         self.expires.rehash_for(budget);
+        self.field_keys.rehash_for(budget);
     }
 }

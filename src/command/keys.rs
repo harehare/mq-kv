@@ -40,6 +40,7 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         KeyCmd::Expiretime => expire_time(ctx, args, TimeUnit::Seconds),
         KeyCmd::Pexpiretime => expire_time(ctx, args, TimeUnit::Millis),
         KeyCmd::Randomkey => Ok(random_key(ctx)),
+        KeyCmd::Copy => copy(ctx, args),
         KeyCmd::Persist => match args {
             [_, key] => {
                 ctx.expire_if_due(key);
@@ -196,6 +197,54 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
     ]))
 }
 
+/// `COPY source destination [DB 0] [REPLACE]`
+fn copy(ctx: &mut Context, args: &[Bytes]) -> Result {
+    let [_, from, to, options @ ..] = args else {
+        return Err(Error::Arity);
+    };
+    let mut replace = false;
+    let mut options = options.iter();
+
+    while let Some(option) = options.next() {
+        if option.eq_ignore_ascii_case(b"REPLACE") {
+            replace = true;
+        } else if option.eq_ignore_ascii_case(b"DB") {
+            // There is only one database.
+            if parse_int(options.next().ok_or(Error::Syntax)?)? != 0 {
+                return Err(Error::Other("ERR DB index is out of range"));
+            }
+        } else {
+            return Err(Error::Syntax);
+        }
+    }
+
+    if from == to {
+        return Err(Error::Other(
+            "ERR source and destination objects are the same",
+        ));
+    }
+
+    ctx.expire_if_due(from);
+    ctx.expire_if_due(to);
+
+    if !replace && ctx.db.value(to).is_some() {
+        return Ok(Reply::Int(0));
+    }
+
+    let Some(value) = ctx.db.value(from).cloned() else {
+        return Ok(Reply::Int(0));
+    };
+    let at = ctx.db.expires.peek(from.as_slice()).copied();
+    ctx.db.set(to.clone(), value, ctx.now);
+
+    if let Some(at) = at {
+        ctx.db.expires.insert(to.clone(), at);
+    }
+
+    ctx.record(args);
+    Ok(Reply::Int(1))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Replace,
@@ -238,7 +287,7 @@ fn rename(ctx: &mut Context, args: &[Bytes], target: Target) -> Result {
 }
 
 #[derive(Default)]
-struct ExpireIf {
+pub(super) struct ExpireIf {
     missing: bool,
     present: bool,
     later: bool,
@@ -246,7 +295,7 @@ struct ExpireIf {
 }
 
 impl ExpireIf {
-    fn parse(options: &[Bytes]) -> std::result::Result<Self, Error> {
+    pub(super) fn parse(options: &[Bytes]) -> std::result::Result<Self, Error> {
         let mut wanted = Self::default();
 
         for option in options {
@@ -271,7 +320,7 @@ impl ExpireIf {
     }
 
     /// No expiry counts as later than any time.
-    fn allows(&self, old: Option<u64>, new: u64) -> bool {
+    pub(super) fn allows(&self, old: Option<u64>, new: u64) -> bool {
         !(self.missing && old.is_some()
             || self.present && old.is_none()
             || self.later && old.is_none_or(|old| new <= old)

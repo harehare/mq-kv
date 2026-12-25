@@ -1,5 +1,5 @@
 use super::table::SetCmd;
-use super::{Context, Error, Result, bulks, parse_int, scan_reply, typed, typed_or_insert};
+use super::{Context, Error, Result, bulks, parse_int, sample, scan_reply, typed, typed_or_insert};
 use std::collections::HashSet;
 
 use crate::db::{Bytes, Value};
@@ -109,6 +109,53 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
     })
 }
 
+/// `SRANDMEMBER key [count]`
+fn random_member(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
+    let count = match count {
+        [] => None,
+        [n] => Some(parse_int(n)?),
+        _ => return Err(Error::Syntax),
+    };
+    let seed = ctx.db.rng.draw();
+    let set = typed!(ctx, key, Set);
+    let members: Vec<&Bytes> = set.iter().flat_map(|s| s.iter()).collect();
+    let picked = sample(members.len(), count.unwrap_or(1), seed)?;
+    let picked = picked.into_iter().map(|i| members[i]);
+
+    Ok(match count {
+        Some(_) => bulks(picked),
+        None => picked
+            .into_iter()
+            .next()
+            .map_or(Reply::Null, |m| Reply::Bulk(m.clone())),
+    })
+}
+
+/// `SINTERCARD numkeys key... [LIMIT n]`
+fn intersection_size(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Result {
+    let numkeys = usize::try_from(parse_int(numkeys)?)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or(Error::Other("ERR numkeys should be greater than 0"))?;
+
+    if numkeys > rest.len() {
+        return Err(Error::Other(
+            "ERR Number of keys can't be greater than number of args",
+        ));
+    }
+
+    let (keys, options) = rest.split_at(numkeys);
+    let limit = match options {
+        [] => 0,
+        [word, n] if word.eq_ignore_ascii_case(b"LIMIT") => usize::try_from(parse_int(n)?)
+            .map_err(|_| Error::Other("ERR LIMIT can't be negative"))?,
+        _ => return Err(Error::Syntax),
+    };
+    let size = combine(ctx, SetCmd::Sinter, keys)?.len();
+    let size = if limit > 0 { size.min(limit) } else { size };
+    Ok(Reply::Int(size as i64))
+}
+
 /// Runs one command of this group.
 pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Result {
     use SetCmd as C;
@@ -155,6 +202,8 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         (C::Sinterstore | C::Sunionstore | C::Sdiffstore, [_, to, _, ..]) => {
             store(ctx, command, to, args)
         }
+        (C::Srandmember, [_, key, count @ ..]) => random_member(ctx, key, count),
+        (C::Sintercard, [_, numkeys, rest @ ..]) => intersection_size(ctx, numkeys, rest),
         (C::Smove, [_, from, to, _]) => move_member(ctx, from, to, args),
         (C::Smismember, [_, key, members @ ..]) => {
             let set = typed!(ctx, key, Set);

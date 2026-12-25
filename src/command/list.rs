@@ -89,6 +89,61 @@ fn pop_first(ctx: &mut Context, keys: &[Bytes], side: Side) -> Result {
     Ok(Reply::NullArray)
 }
 
+/// `LPOS key element [RANK r] [COUNT n] [MAXLEN len]`
+fn position(ctx: &mut Context, key: &Bytes, item: &[u8], options: &[Bytes]) -> Result {
+    let (mut rank, mut count, mut max) = (1, None, 0);
+
+    for option in options.chunks(2) {
+        let [name, value] = option else {
+            return Err(Error::Syntax);
+        };
+        let value = parse_int(value)?;
+
+        if name.eq_ignore_ascii_case(b"RANK") {
+            if value == 0 || value == i64::MIN {
+                return Err(Error::Other("ERR RANK can't be zero"));
+            }
+
+            rank = value;
+        } else if name.eq_ignore_ascii_case(b"COUNT") {
+            count = Some(
+                usize::try_from(value).map_err(|_| Error::Other("ERR COUNT can't be negative"))?,
+            );
+        } else if name.eq_ignore_ascii_case(b"MAXLEN") {
+            max =
+                usize::try_from(value).map_err(|_| Error::Other("ERR MAXLEN can't be negative"))?;
+        } else {
+            return Err(Error::Syntax);
+        }
+    }
+
+    let mut found = Vec::new();
+
+    if let Some(list) = typed!(ctx, key, List) {
+        let len = list.len();
+        let looked = if max == 0 { len } else { max.min(len) };
+        let wanted = match count {
+            None => 1,
+            Some(0) => usize::MAX,
+            Some(n) => n,
+        };
+        let skip = rank.unsigned_abs() as usize - 1;
+        found = (0..looked)
+            // A negative rank searches from the tail.
+            .map(|i| if rank > 0 { i } else { len - 1 - i })
+            .filter(|&i| list[i] == item)
+            .skip(skip)
+            .take(wanted)
+            .map(|i| Reply::Int(i as i64))
+            .collect();
+    }
+
+    Ok(match count {
+        Some(_) => Reply::Array(found),
+        None => found.pop().unwrap_or(Reply::Null),
+    })
+}
+
 /// Runs one command of this group.
 pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Result {
     use ListCmd as C;
@@ -191,6 +246,7 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
             block_timeout(args)?;
             move_item(ctx, from, to, Side::Right, Side::Left)
         }
+        (C::Lpos, [_, key, item, options @ ..]) => position(ctx, key, item, options),
         (C::Llen, [_, key]) => Ok(Reply::Int(
             typed!(ctx, key, List).map_or(0, |l| l.len() as i64),
         )),

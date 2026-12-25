@@ -10,6 +10,7 @@ pub const MAX_DOCUMENT: usize = 4 * 1024 * 1024;
 const MAX_NESTING: usize = 64;
 
 /// A heading of a document.
+#[derive(Clone)]
 pub struct Heading {
     /// 1 for `#`, 2 for `##`, and so on.
     pub level: u8,
@@ -19,6 +20,7 @@ pub struct Heading {
 }
 
 /// A Markdown document with its headings indexed.
+#[derive(Clone)]
 pub struct Document {
     source: String,
     headings: Vec<Heading>,

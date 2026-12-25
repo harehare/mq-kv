@@ -3,9 +3,10 @@ use super::{
     Context, Error, Result, block_timeout, parse_float, parse_int, range, scan_reply, typed,
     typed_or_insert,
 };
+use std::collections::HashMap;
 use std::ops::Bound;
 
-use crate::db::{Bytes, End, SortedSet};
+use crate::db::{Bytes, End, SortedSet, Value};
 use crate::resp::Reply;
 
 /// Spells a score as Valkey does.
@@ -70,6 +71,133 @@ fn member_reply(items: &mut Vec<Reply>, member: &[u8], score: f64, with_scores: 
     }
 }
 
+/// The options before the pairs of `ZADD`.
+#[derive(Default)]
+struct AddOptions {
+    missing: bool,
+    present: bool,
+    greater: bool,
+    less: bool,
+    changed: bool,
+    increment: bool,
+}
+
+impl AddOptions {
+    /// Returns the options and the arguments after them.
+    fn parse(mut args: &[Bytes]) -> std::result::Result<(Self, &[Bytes]), Error> {
+        let mut options = Self::default();
+
+        while let [first, rest @ ..] = args {
+            match first.to_ascii_uppercase().as_slice() {
+                b"NX" => options.missing = true,
+                b"XX" => options.present = true,
+                b"GT" => options.greater = true,
+                b"LT" => options.less = true,
+                b"CH" => options.changed = true,
+                b"INCR" => options.increment = true,
+                _ => break,
+            }
+
+            args = rest;
+        }
+
+        if args.is_empty() || !args.len().is_multiple_of(2) {
+            return Err(Error::Syntax);
+        }
+
+        if options.missing && options.present {
+            return Err(Error::Other(
+                "ERR XX and NX options at the same time are not compatible",
+            ));
+        }
+
+        let exclusive = [options.greater, options.less, options.missing];
+
+        if exclusive.iter().filter(|&&set| set).count() > 1 {
+            return Err(Error::Other(
+                "ERR GT, LT, and/or NX options at the same time are not compatible",
+            ));
+        }
+
+        if options.increment && args.len() > 2 {
+            return Err(Error::Other(
+                "ERR INCR option supports a single increment-element pair",
+            ));
+        }
+
+        Ok((options, args))
+    }
+
+    /// The score to store, or `None` to leave the member alone.
+    fn next(&self, old: Option<f64>, given: f64) -> std::result::Result<Option<f64>, Error> {
+        let next = match old {
+            Some(old) if self.increment => old + given,
+            _ => given,
+        };
+
+        if next.is_nan() {
+            return Err(Error::Other("ERR resulting score is not a number (NaN)"));
+        }
+
+        let refused = match old {
+            None => self.present,
+            Some(old) => {
+                self.missing || (self.greater && next <= old) || (self.less && next >= old)
+            }
+        };
+
+        Ok((!refused).then_some(next))
+    }
+}
+
+/// `ZADD key [NX|XX] [GT|LT] [CH] [INCR] score member ...`
+fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, rest: &[Bytes]) -> Result {
+    let (options, pairs) = AddOptions::parse(rest)?;
+    // Check every score before changing anything.
+    let scores = pairs
+        .chunks(2)
+        .map(|p| parse_float(&p[0]))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // Read first, so that `XX` creates no key.
+    typed!(ctx, key, ZSet);
+
+    let (mut added, mut updated) = (0, 0);
+    let mut last = None;
+
+    for (pair, given) in pairs.chunks(2).zip(scores) {
+        let member = &pair[1];
+        let old = typed!(ctx, key, ZSet).and_then(|z| z.score(member));
+        last = options.next(old, given)?;
+
+        let Some(score) = last else {
+            continue;
+        };
+
+        if old == Some(score) {
+            continue;
+        }
+
+        typed_or_insert!(ctx, key, ZSet).insert(member.clone(), score);
+
+        match old {
+            None => added += 1,
+            Some(_) => updated += 1,
+        }
+    }
+
+    if added + updated > 0 {
+        ctx.record(args);
+    }
+
+    Ok(if options.increment {
+        last.map_or(Reply::Null, score_reply)
+    } else if options.changed {
+        Reply::Int(added + updated)
+    } else {
+        Reply::Int(added)
+    })
+}
+
 /// `ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]`
 fn by_score(ctx: &mut Context, key: &[u8], min: &[u8], max: &[u8], options: &[Bytes]) -> Result {
     let (min, max) = (bound(min)?, bound(max)?);
@@ -99,6 +227,289 @@ fn by_score(ctx: &mut Context, key: &[u8], min: &[u8], max: &[u8], options: &[By
         }
     }
     Ok(Reply::Array(items))
+}
+
+/// A lexical limit: `[a`, `(a`, `-` or `+`. The outer `None` is `+` as a
+/// lower limit or `-` as an upper one, which nothing satisfies.
+fn lex_bound(arg: &[u8], upper: bool) -> std::result::Result<Option<Bound<&[u8]>>, Error> {
+    Ok(match arg {
+        b"-" => (!upper).then_some(Bound::Unbounded),
+        b"+" => upper.then_some(Bound::Unbounded),
+        [b'[', rest @ ..] => Some(Bound::Included(rest)),
+        [b'(', rest @ ..] => Some(Bound::Excluded(rest)),
+        _ => return Err(Error::Other("ERR min or max not valid string range item")),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    Rank,
+    Score,
+    Lex,
+}
+
+/// `ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]`.
+/// With `REV`, `BYSCORE` and `BYLEX` take the upper limit first.
+fn ranged(ctx: &mut Context, key: &[u8], start: &[u8], stop: &[u8], options: &[Bytes]) -> Result {
+    let (mut by, mut reverse, mut with_scores, mut limit) = (By::Rank, false, false, None);
+    let mut options = options.iter();
+
+    while let Some(option) = options.next() {
+        match option.to_ascii_uppercase().as_slice() {
+            b"BYSCORE" if by != By::Lex => by = By::Score,
+            b"BYLEX" if by != By::Score => by = By::Lex,
+            b"REV" => reverse = true,
+            b"WITHSCORES" => with_scores = true,
+            b"LIMIT" => {
+                let offset = parse_int(options.next().ok_or(Error::Syntax)?)?;
+                let count = parse_int(options.next().ok_or(Error::Syntax)?)?;
+                limit = Some((offset, count));
+            }
+            _ => return Err(Error::Syntax),
+        }
+    }
+
+    if limit.is_some() && by == By::Rank {
+        return Err(Error::Other(
+            "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+        ));
+    }
+
+    if with_scores && by == By::Lex {
+        return Err(Error::Other(
+            "ERR syntax error, WITHSCORES not supported in combination with BYLEX",
+        ));
+    }
+
+    let (min, max) = if reverse && by != By::Rank {
+        (stop, start)
+    } else {
+        (start, stop)
+    };
+    let (offset, count) = limit.unwrap_or((0, -1));
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    let mut items = Vec::new();
+
+    let found: Vec<(&Bytes, f64)> = match by {
+        By::Rank => {
+            let (start, stop) = (parse_int(start)?, parse_int(stop)?);
+            typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
+                let (skip, take) = range(start, stop, z.len());
+
+                if reverse {
+                    z.iter().rev().skip(skip).take(take).collect()
+                } else {
+                    z.iter().skip(skip).take(take).collect()
+                }
+            })
+        }
+        By::Score => {
+            let (min, max) = (bound(min)?, bound(max)?);
+            typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
+                let mut found: Vec<_> = z.by_score(min, max).collect();
+
+                if reverse {
+                    found.reverse();
+                }
+
+                found
+            })
+        }
+        By::Lex => {
+            let (min, max) = (lex_bound(min, false)?, lex_bound(max, true)?);
+
+            match (typed!(ctx, key, ZSet), min, max) {
+                (Some(z), Some(min), Some(max)) => {
+                    let within = |m: &Bytes| {
+                        std::ops::RangeBounds::<[u8]>::contains(&(min, max), m.as_slice())
+                    };
+                    let mut found: Vec<_> = z.iter().filter(|(m, _)| within(m)).collect();
+
+                    if reverse {
+                        found.reverse();
+                    }
+
+                    found
+                }
+                _ => Vec::new(),
+            }
+        }
+    };
+
+    if let Ok(offset) = usize::try_from(offset) {
+        for (member, score) in found.into_iter().skip(offset).take(count) {
+            member_reply(&mut items, member, score, with_scores);
+        }
+    }
+
+    Ok(Reply::Array(items))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Combine {
+    Union,
+    Inter,
+    Diff,
+}
+
+/// The options shared by `ZUNION` and its relatives.
+struct CombineArgs<'a> {
+    keys: &'a [Bytes],
+    weights: Vec<f64>,
+    aggregate: fn(f64, f64) -> f64,
+    with_scores: bool,
+}
+
+/// Infinities that cancel count as 0, as in Valkey.
+fn number_or_zero(n: f64) -> f64 {
+    if n.is_nan() { 0.0 } else { n }
+}
+
+/// `numkeys key... [WEIGHTS w...] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]`
+fn combine_args(
+    operation: Combine,
+    rest: &[Bytes],
+    storing: bool,
+) -> std::result::Result<CombineArgs<'_>, Error> {
+    let (numkeys, rest) = rest.split_first().ok_or(Error::Arity)?;
+    let numkeys = usize::try_from(parse_int(numkeys)?)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or(Error::Other("ERR at least 1 input key is needed"))?;
+
+    if numkeys > rest.len() {
+        return Err(Error::Syntax);
+    }
+
+    let (keys, mut options) = rest.split_at(numkeys);
+    let mut parsed = CombineArgs {
+        keys,
+        weights: vec![1.0; numkeys],
+        aggregate: |a, b| number_or_zero(a + b),
+        with_scores: false,
+    };
+
+    while let [option, rest @ ..] = options {
+        options = rest;
+
+        match option.to_ascii_uppercase().as_slice() {
+            b"WEIGHTS" if operation != Combine::Diff && options.len() >= numkeys => {
+                for (weight, arg) in parsed.weights.iter_mut().zip(options) {
+                    *weight = parse_float(arg)
+                        .map_err(|_| Error::Other("ERR weight value is not a float"))?;
+                }
+
+                options = &options[numkeys..];
+            }
+            b"AGGREGATE" if operation != Combine::Diff => {
+                let (kind, rest) = options.split_first().ok_or(Error::Syntax)?;
+                parsed.aggregate = match kind.to_ascii_uppercase().as_slice() {
+                    b"SUM" => |a, b| number_or_zero(a + b),
+                    b"MIN" => f64::min,
+                    b"MAX" => f64::max,
+                    _ => return Err(Error::Syntax),
+                };
+                options = rest;
+            }
+            b"WITHSCORES" if !storing => parsed.with_scores = true,
+            _ => return Err(Error::Syntax),
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// The members of one input. A set counts as scoring 1 everywhere.
+fn scores_of(ctx: &mut Context, key: &[u8]) -> std::result::Result<HashMap<Bytes, f64>, Error> {
+    Ok(match ctx.value(key) {
+        None => HashMap::new(),
+        Some(Value::ZSet(z)) => z.iter().map(|(m, s)| (m.clone(), s)).collect(),
+        Some(Value::Set(s)) => s.iter().map(|m| (m.clone(), 1.0)).collect(),
+        Some(_) => return Err(Error::WrongType),
+    })
+}
+
+/// The result of combining the inputs, lowest score first.
+fn combine(
+    ctx: &mut Context,
+    operation: Combine,
+    wanted: &CombineArgs,
+) -> std::result::Result<SortedSet, Error> {
+    let mut inputs = Vec::new();
+
+    // Every input is read first, so that a wrong type is always reported.
+    for (key, &weight) in wanted.keys.iter().zip(&wanted.weights) {
+        let mut scores = scores_of(ctx, key)?;
+
+        for score in scores.values_mut() {
+            *score = number_or_zero(*score * weight);
+        }
+
+        inputs.push(scores);
+    }
+
+    let mut inputs = inputs.into_iter();
+    let mut result = inputs.next().unwrap_or_default();
+
+    for input in inputs {
+        match operation {
+            Combine::Union => {
+                for (member, score) in input {
+                    result
+                        .entry(member)
+                        .and_modify(|old| *old = (wanted.aggregate)(*old, score))
+                        .or_insert(score);
+                }
+            }
+            Combine::Inter => result.retain(|member, old| {
+                input
+                    .get(member)
+                    .inspect(|&&score| *old = (wanted.aggregate)(*old, score))
+                    .is_some()
+            }),
+            Combine::Diff => result.retain(|member, _| !input.contains_key(member)),
+        }
+    }
+
+    let mut sorted = SortedSet::default();
+
+    for (member, score) in result {
+        sorted.insert(member, score);
+    }
+
+    Ok(sorted)
+}
+
+fn combined(ctx: &mut Context, operation: Combine, rest: &[Bytes]) -> Result {
+    let wanted = combine_args(operation, rest, false)?;
+    let result = combine(ctx, operation, &wanted)?;
+    let mut items = Vec::new();
+
+    for (member, score) in result.iter() {
+        member_reply(&mut items, member, score, wanted.with_scores);
+    }
+
+    Ok(Reply::Array(items))
+}
+
+fn store(
+    ctx: &mut Context,
+    args: &[Bytes],
+    operation: Combine,
+    to: &Bytes,
+    rest: &[Bytes],
+) -> Result {
+    let wanted = combine_args(operation, rest, true)?;
+    let result = combine(ctx, operation, &wanted)?;
+    let size = result.len();
+    ctx.db.remove(to);
+
+    if size > 0 {
+        ctx.db.set(to.clone(), Value::ZSet(result), ctx.now);
+    }
+
+    ctx.record(args);
+    Ok(Reply::Int(size as i64))
 }
 
 /// `ZPOPMIN key [count]`, logged as the removal it amounts to.
@@ -167,21 +578,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
     use ZSetCmd as C;
 
     match (command, args) {
-        (C::Zadd, [_, key, pairs @ ..]) if pairs.len() % 2 == 0 => {
-            // Check every score before changing anything.
-            let scores = pairs
-                .chunks(2)
-                .map(|p| parse_float(&p[0]))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let set = typed_or_insert!(ctx, key, ZSet);
-            let added = pairs
-                .chunks(2)
-                .zip(scores)
-                .filter(|(p, score)| set.insert(p[1].clone(), *score))
-                .count();
-            ctx.record(args);
-            Ok(Reply::Int(added as i64))
-        }
+        (C::Zadd, [_, key, rest @ ..]) => add(ctx, args, key, rest),
         (C::Zrem, [_, key, members @ ..]) => {
             let removed = match typed!(ctx, key, ZSet) {
                 Some(z) => members.iter().filter(|m| z.remove(m)).count(),
@@ -205,31 +602,18 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zrank, [_, key, member]) => Ok(typed!(ctx, key, ZSet)
             .and_then(|z| z.iter().position(|(m, _)| m == member))
             .map_or(Reply::Null, |i| Reply::Int(i as i64))),
-        (C::Zrange, [_, key, start, stop, option @ ..]) if option.len() <= 1 => {
-            let with_scores = match option.first() {
-                Some(o) if o.eq_ignore_ascii_case(b"WITHSCORES") => true,
-                Some(_) => return Err(Error::Syntax),
-                None => false,
-            };
-
-            let (start, stop) = (parse_int(start)?, parse_int(stop)?);
-            Ok(
-                typed!(ctx, key, ZSet).map_or(Reply::Array(Vec::new()), |z| {
-                    let (skip, take) = range(start, stop, z.len());
-                    let mut items = Vec::new();
-
-                    for (member, score) in z.iter().skip(skip).take(take) {
-                        items.push(Reply::Bulk(member.clone()));
-
-                        if with_scores {
-                            items.push(score_reply(score));
-                        }
-                    }
-
-                    Reply::Array(items)
-                }),
-            )
+        (C::Zrange, [_, key, start, stop, options @ ..]) => ranged(ctx, key, start, stop, options),
+        (C::Zrevrangebyscore, [_, key, max, min, options @ ..]) => {
+            let mut all = vec![b"BYSCORE".to_vec(), b"REV".to_vec()];
+            all.extend_from_slice(options);
+            ranged(ctx, key, max, min, &all)
         }
+        (C::Zunion, [_, rest @ ..]) => combined(ctx, Combine::Union, rest),
+        (C::Zinter, [_, rest @ ..]) => combined(ctx, Combine::Inter, rest),
+        (C::Zdiff, [_, rest @ ..]) => combined(ctx, Combine::Diff, rest),
+        (C::Zunionstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Union, to, rest),
+        (C::Zinterstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Inter, to, rest),
+        (C::Zdiffstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Diff, to, rest),
         (C::Zrevrange, [_, key, start, stop, option @ ..]) if option.len() <= 1 => {
             let with_scores = match option.first() {
                 Some(o) if o.eq_ignore_ascii_case(b"WITHSCORES") => true,

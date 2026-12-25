@@ -79,6 +79,12 @@ impl Default for Rng {
 }
 
 impl Rng {
+    /// A generator started from `seed`.
+    pub fn seeded(seed: u64) -> Self {
+        // Xorshift never leaves 0.
+        Self(seed | 1)
+    }
+
     /// The next pseudo-random number.
     pub fn draw(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
