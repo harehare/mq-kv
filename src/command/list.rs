@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 
 use super::table::ListCmd;
 use super::{
-    Context, Error, Result, block_timeout, bulks, parse_int, range, typed, typed_or_insert,
+    Context, Error, MultiPop, Result, block_timeout, bulks, parse_int, range, typed,
+    typed_or_insert,
 };
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -84,6 +85,34 @@ fn pop_first(ctx: &mut Context, keys: &[Bytes], side: Side) -> Result {
         ctx.remove_if_empty(key);
         ctx.log.pop(side, key);
         return Ok(bulks([key, &item]));
+    }
+
+    Ok(Reply::NullArray)
+}
+
+/// Pops up to `count` elements from the first key that has any.
+fn pop_many(ctx: &mut Context, wanted: MultiPop) -> Result {
+    let side = if wanted.first {
+        Side::Left
+    } else {
+        Side::Right
+    };
+
+    for key in wanted.keys {
+        let Some(list) = typed!(ctx, key, List) else {
+            continue;
+        };
+        let popped: Vec<Bytes> = std::iter::from_fn(|| side.pop(list))
+            .take(wanted.count)
+            .collect();
+
+        if popped.is_empty() {
+            continue;
+        }
+
+        ctx.remove_if_empty(key);
+        ctx.log.pop_count(side, key, popped.len());
+        return Ok(Reply::Array(vec![Reply::Bulk(key.clone()), bulks(&popped)]));
     }
 
     Ok(Reply::NullArray)
@@ -245,6 +274,11 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
         (C::Brpoplpush, [_, from, to, _]) => {
             block_timeout(args)?;
             move_item(ctx, from, to, Side::Right, Side::Left)
+        }
+        (C::Lmpop, [_, rest @ ..]) => pop_many(ctx, MultiPop::parse(rest, ["LEFT", "RIGHT"])?),
+        (C::Blmpop, [_, _, rest @ ..]) => {
+            block_timeout(args)?;
+            pop_many(ctx, MultiPop::parse(rest, ["LEFT", "RIGHT"])?)
         }
         (C::Lpos, [_, key, item, options @ ..]) => position(ctx, key, item, options),
         (C::Llen, [_, key]) => Ok(Reply::Int(

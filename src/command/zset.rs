@@ -1,7 +1,7 @@
 use super::table::ZSetCmd;
 use super::{
-    Context, Error, Result, ScanArgs, block_timeout, parse_float, parse_int, range, scan_page,
-    typed, typed_or_insert,
+    Context, Error, MultiPop, Result, ScanArgs, block_timeout, parse_float, parse_int, range,
+    sample, scan_page, typed, typed_or_insert,
 };
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -252,6 +252,24 @@ enum By {
 /// `ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]`.
 /// With `REV`, `BYSCORE` and `BYLEX` take the upper limit first.
 fn ranged(ctx: &mut Context, key: &[u8], start: &[u8], stop: &[u8], options: &[Bytes]) -> Result {
+    let (found, with_scores) = select(ctx, key, start, stop, options)?;
+    let mut items = Vec::new();
+
+    for (member, score) in found {
+        member_reply(&mut items, &member, score, with_scores);
+    }
+
+    Ok(Reply::Array(items))
+}
+
+/// The members a `ZRANGE` means, and whether it asked for their scores.
+fn select(
+    ctx: &mut Context,
+    key: &[u8],
+    start: &[u8],
+    stop: &[u8],
+    options: &[Bytes],
+) -> std::result::Result<(Vec<(Bytes, f64)>, bool), Error> {
     let (mut by, mut reverse, mut with_scores, mut limit) = (By::Rank, false, false, None);
     let mut options = options.iter();
 
@@ -289,7 +307,6 @@ fn ranged(ctx: &mut Context, key: &[u8], start: &[u8], stop: &[u8], options: &[B
     };
     let (offset, count) = limit.unwrap_or((0, -1));
     let count = usize::try_from(count).unwrap_or(usize::MAX);
-    let mut items = Vec::new();
 
     let found: Vec<(&Bytes, f64)> = match by {
         By::Rank => {
@@ -337,13 +354,167 @@ fn ranged(ctx: &mut Context, key: &[u8], start: &[u8], stop: &[u8], options: &[B
         }
     };
 
-    if let Ok(offset) = usize::try_from(offset) {
-        for (member, score) in found.into_iter().skip(offset).take(count) {
-            member_reply(&mut items, member, score, with_scores);
+    let selected = match usize::try_from(offset) {
+        Ok(offset) => found
+            .into_iter()
+            .skip(offset)
+            .take(count)
+            .map(|(member, score)| (member.clone(), score))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+
+    Ok((selected, with_scores))
+}
+
+/// `ZRANGEBYLEX key min max [LIMIT offset count]` and its reverse.
+fn by_lex(
+    ctx: &mut Context,
+    key: &[u8],
+    start: &[u8],
+    stop: &[u8],
+    limit: &[Bytes],
+    reverse: bool,
+) -> Result {
+    let mut options = vec![b"BYLEX".to_vec()];
+
+    if reverse {
+        options.push(b"REV".to_vec());
+    }
+
+    match limit {
+        [] => {}
+        [word, _, _] if word.eq_ignore_ascii_case(b"LIMIT") => options.extend_from_slice(limit),
+        _ => return Err(Error::Syntax),
+    }
+
+    ranged(ctx, key, start, stop, &options)
+}
+
+/// `ZRANGESTORE dst src start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count]`
+fn store_range(ctx: &mut Context, args: &[Bytes]) -> Result {
+    let [_, to, from, start, stop, options @ ..] = args else {
+        return Err(Error::Arity);
+    };
+
+    if options
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(b"WITHSCORES"))
+    {
+        return Err(Error::Syntax);
+    }
+
+    let (found, _) = select(ctx, from, start, stop, options)?;
+    let size = found.len();
+    let existed = ctx.db.remove(to).is_some();
+
+    if size > 0 {
+        let mut set = SortedSet::default();
+
+        for (member, score) in found {
+            set.insert(member, score);
         }
+
+        ctx.db.set(to.clone(), Value::ZSet(set), ctx.now);
+    }
+
+    if existed || size > 0 {
+        ctx.record(args);
+    }
+
+    Ok(Reply::Int(size as i64))
+}
+
+/// Pops up to `count` members from the first key that has any.
+fn pop_many(ctx: &mut Context, wanted: MultiPop) -> Result {
+    let end = if wanted.first {
+        End::Lowest
+    } else {
+        End::Highest
+    };
+
+    for key in wanted.keys {
+        let popped =
+            typed!(ctx, key, ZSet).map_or(Vec::new(), |z: &mut SortedSet| z.pop(wanted.count, end));
+
+        if popped.is_empty() {
+            continue;
+        }
+
+        let pairs = popped
+            .iter()
+            .map(|(m, s)| Reply::Array(vec![Reply::Bulk(m.clone()), score_reply(*s)]))
+            .collect();
+        ctx.log
+            .zrem(key, popped.into_iter().map(|(member, _)| member));
+        ctx.remove_if_empty(key);
+        return Ok(Reply::Array(vec![
+            Reply::Bulk(key.clone()),
+            Reply::Array(pairs),
+        ]));
+    }
+
+    Ok(Reply::NullArray)
+}
+
+/// `ZRANDMEMBER key [count [WITHSCORES]]`
+fn random_member(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
+    let (count, with_scores) = match options {
+        [] => (None, false),
+        [n] => (Some(parse_int(n)?), false),
+        [n, word] if word.eq_ignore_ascii_case(b"WITHSCORES") => (Some(parse_int(n)?), true),
+        _ => return Err(Error::Syntax),
+    };
+    let seed = ctx.db.rng.draw();
+    let set = typed!(ctx, key, ZSet);
+    let members: Vec<(&Bytes, f64)> = set.iter().flat_map(|z| z.iter()).collect();
+    let picked = sample(members.len(), count.unwrap_or(1), seed)?;
+
+    if count.is_none() {
+        return Ok(picked
+            .first()
+            .map_or(Reply::Null, |&i| Reply::Bulk(members[i].0.clone())));
+    }
+
+    let mut items = Vec::new();
+
+    for i in picked {
+        member_reply(&mut items, members[i].0, members[i].1, with_scores);
     }
 
     Ok(Reply::Array(items))
+}
+
+/// `ZINTERCARD numkeys key... [LIMIT n]`
+fn intersection_size(ctx: &mut Context, rest: &[Bytes]) -> Result {
+    let (numkeys, rest) = rest.split_first().ok_or(Error::Arity)?;
+    let numkeys = usize::try_from(parse_int(numkeys)?)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or(Error::Other("ERR numkeys should be greater than 0"))?;
+
+    if numkeys > rest.len() {
+        return Err(Error::Other(
+            "ERR Number of keys can't be greater than number of args",
+        ));
+    }
+
+    let (keys, options) = rest.split_at(numkeys);
+    let limit = match options {
+        [] => 0,
+        [word, n] if word.eq_ignore_ascii_case(b"LIMIT") => usize::try_from(parse_int(n)?)
+            .map_err(|_| Error::Other("ERR LIMIT can't be negative"))?,
+        _ => return Err(Error::Syntax),
+    };
+    let wanted = CombineArgs {
+        keys,
+        weights: vec![1.0; numkeys],
+        aggregate: |a, _| a,
+        with_scores: false,
+    };
+    let size = combine(ctx, Combine::Inter, &wanted)?.len();
+    let size = if limit == 0 { size } else { size.min(limit) };
+    Ok(Reply::Int(size as i64))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -656,6 +827,29 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
             });
             remove_members(ctx, key, gone, args)
         }
+        (C::Zmpop, [_, rest @ ..]) => pop_many(ctx, MultiPop::parse(rest, ["MIN", "MAX"])?),
+        (C::Bzmpop, [_, _, rest @ ..]) => {
+            block_timeout(args)?;
+            pop_many(ctx, MultiPop::parse(rest, ["MIN", "MAX"])?)
+        }
+        (C::Zrandmember, [_, key, options @ ..]) => random_member(ctx, key, options),
+        (C::Zrangestore, _) => store_range(ctx, args),
+        (C::Zrangebylex, [_, key, min, max, limit @ ..]) => {
+            by_lex(ctx, key, min, max, limit, false)
+        }
+        (C::Zrevrangebylex, [_, key, max, min, limit @ ..]) => {
+            by_lex(ctx, key, max, min, limit, true)
+        }
+        (C::Zlexcount, [_, key, min, max]) => {
+            let (found, _) = select(ctx, key, min, max, &[b"BYLEX".to_vec()])?;
+            Ok(Reply::Int(found.len() as i64))
+        }
+        (C::Zremrangebylex, [_, key, min, max]) => {
+            let (found, _) = select(ctx, key, min, max, &[b"BYLEX".to_vec()])?;
+            let gone = found.into_iter().map(|(m, _)| m).collect();
+            remove_members(ctx, key, gone, args)
+        }
+        (C::Zintercard, [_, rest @ ..]) => intersection_size(ctx, rest),
         (C::Bzpopmin, [_, keys @ .., _]) => {
             block_timeout(args)?;
             pop_first(ctx, keys, End::Lowest)

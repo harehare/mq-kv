@@ -141,6 +141,19 @@ fn events<'a>(
             St::Getex if logged(changes, "DEL") => keep(EXPIRED, "expired"),
             St::Getex => keep(GENERIC, "expire"),
             St::Setrange => keep(STRING, "setrange"),
+            // Logged as the `SET` of each key.
+            St::Msetex => (
+                changes
+                    .iter()
+                    .flat_map(|c| {
+                        let set = event(STRING, "set", &c[1]);
+                        let expires = c.len() > 3;
+                        [Some(set), expires.then(|| event(GENERIC, "expire", &c[1]))]
+                    })
+                    .flatten()
+                    .collect(),
+                None,
+            ),
             St::Mset | St::Msetnx => (
                 args[1..]
                     .iter()
@@ -153,7 +166,7 @@ fn events<'a>(
             St::Incr | St::Incrby | St::Decr | St::Decrby => keep(STRING, "incrby"),
             St::Incrbyfloat => keep(STRING, "incrbyfloat"),
             St::Append => keep(STRING, "append"),
-            St::Get | St::Mget | St::Getrange | St::Strlen => (Vec::new(), None),
+            St::Get | St::Mget | St::Getrange | St::Substr | St::Strlen => (Vec::new(), None),
         },
         Command::Keys(c) => match c {
             // Only the keys that were there are logged.
@@ -186,7 +199,8 @@ fn events<'a>(
             _ => (Vec::new(), None),
         },
         Command::Hash(c) => match c {
-            H::Hset | H::Hsetnx => keep(HASH, "hset"),
+            H::Hset | H::Hsetnx | H::Hmset => keep(HASH, "hset"),
+            H::Hgetdel => shrink(HASH, "hdel"),
             H::Hincrby => keep(HASH, "hincrby"),
             H::Hincrbyfloat => keep(HASH, "hincrbyfloat"),
             H::Hdel => shrink(HASH, "hdel"),
@@ -221,10 +235,12 @@ fn events<'a>(
             L::Lpop => shrink(LIST, "lpop"),
             L::Rpop => shrink(LIST, "rpop"),
             // Logged as the pop it amounts to.
-            L::Blpop | L::Brpop => changes.first().map_or((Vec::new(), None), |pop| {
-                let name = if pop[0] == b"LPOP" { "lpop" } else { "rpop" };
-                (vec![event(LIST, name, &pop[1])], Some(&pop[1]))
-            }),
+            L::Blpop | L::Brpop | L::Lmpop | L::Blmpop => {
+                changes.first().map_or((Vec::new(), None), |pop| {
+                    let name = if pop[0] == b"LPOP" { "lpop" } else { "rpop" };
+                    (vec![event(LIST, name, &pop[1])], Some(&pop[1]))
+                })
+            }
             L::Lmove | L::Blmove | L::Rpoplpush | L::Brpoplpush => {
                 changes.first().map_or((Vec::new(), None), |moved| {
                     let [_, from, to, take, put] = &moved[..] else {
@@ -275,6 +291,21 @@ fn events<'a>(
             Z::Zremrangebyrank => shrink(ZSET, "zremrangebyrank"),
             Z::Zremrangebyscore => shrink(ZSET, "zremrangebyscore"),
             Z::Zunionstore => stored(ZSET, "zunionstore"),
+            Z::Zrangestore => stored(ZSET, "zrangestore"),
+            Z::Zremrangebylex => shrink(ZSET, "zremrangebylex"),
+            Z::Zmpop | Z::Bzmpop => changes.first().map_or((Vec::new(), None), |pop| {
+                // The direction comes last, or before `COUNT n`.
+                let at = match args.len().checked_sub(2) {
+                    Some(at) if args[at].eq_ignore_ascii_case(b"COUNT") => at - 1,
+                    _ => args.len() - 1,
+                };
+                let name = if args[at].eq_ignore_ascii_case(b"MIN") {
+                    "zpopmin"
+                } else {
+                    "zpopmax"
+                };
+                (vec![event(ZSET, name, &pop[1])], Some(&pop[1]))
+            }),
             Z::Zinterstore => stored(ZSET, "zinterstore"),
             Z::Zdiffstore => stored(ZSET, "zdiffstore"),
             _ => (Vec::new(), None),

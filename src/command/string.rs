@@ -39,7 +39,8 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
                 ctx.log.del(key);
             }
         }),
-        (C::Getrange, [_, key, start, end]) => {
+        (C::Msetex, [_, numkeys, rest @ ..]) => set_many(ctx, numkeys, rest),
+        (C::Getrange | C::Substr, [_, key, start, end]) => {
             let (start, end) = (parse_int(start)?, parse_int(end)?);
             let value = typed!(ctx, key, Str).map_or(&[][..], |v| v.as_slice());
 
@@ -318,6 +319,47 @@ fn expire_time(
         .and_then(|t| t.checked_mul(unit.millis()))
         .and_then(|t| t.checked_add(base.millis(now)))
         .ok_or(Error::Other("ERR invalid expire time in 'set' command"))
+}
+
+/// `MSETEX numkeys key value... [NX|XX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`.
+/// All are set, or with a condition that fails, none.
+fn set_many(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Result {
+    let count = usize::try_from(parse_int(numkeys)?)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or(Error::Other("ERR invalid numkeys value"))?;
+    let length = count
+        .checked_mul(2)
+        .filter(|&n| n <= rest.len())
+        .ok_or(Error::Other("ERR wrong number of key-value pairs"))?;
+    let (pairs, options) = rest.split_at(length);
+    let options = SetOptions::parse(options, ctx.now)?;
+
+    if options.return_old || matches!(options.condition, Condition::IfEqual(_)) {
+        return Err(Error::Syntax);
+    }
+
+    for pair in pairs.chunks(2) {
+        let exists = ctx.value(&pair[0]).is_some();
+
+        if (options.condition == Condition::IfMissing && exists)
+            || (options.condition == Condition::IfPresent && !exists)
+        {
+            return Ok(Reply::Int(0));
+        }
+    }
+
+    for pair in pairs.chunks(2) {
+        // Each is logged as the `SET` it amounts to.
+        let each = SetOptions {
+            condition: Condition::Always,
+            expiry: options.expiry,
+            return_old: false,
+        };
+        write(ctx, &pair[0], &pair[1], each)?;
+    }
+
+    Ok(Reply::Int(1))
 }
 
 fn set(ctx: &mut Context, key: &Bytes, value: &Bytes, options: &[Bytes]) -> Result {

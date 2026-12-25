@@ -114,3 +114,18 @@ fn pops_made_for_waiters_are_logged() {
 
     assert_eq!(list.iter().collect::<Vec<_>>(), [b"b"]);
 }
+
+#[test]
+fn multi_pops_wait_with_the_timeout_first() {
+    let addr = start(Config::default);
+    let (mut waiter, mut pusher) = (Client::new(addr), Client::new(addr));
+    waiter.send("BLMPOP 0 2 none list LEFT COUNT 5");
+    pusher.run("RPUSH list a b");
+    assert_eq!(waiter.read(), "[list [a b]]");
+
+    waiter.send("BZMPOP 0 1 set MAX");
+    pusher.run("ZADD set 1 a 2 b");
+    assert_eq!(waiter.read(), "[set [[b 2]]]");
+
+    assert_eq!(waiter.run("BLMPOP 0.01 1 none LEFT"), "*-1");
+}

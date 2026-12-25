@@ -350,10 +350,58 @@ impl TimeBase {
     }
 }
 
-/// The timeout of a blocking command, its last argument; `None` waits for ever.
+/// `numkeys key... first|second [COUNT n]`, as the `*MPOP` commands take.
+pub(crate) struct MultiPop<'a> {
+    pub keys: &'a [Bytes],
+    /// Whether the first of the two words was given.
+    pub first: bool,
+    pub count: usize,
+}
+
+impl<'a> MultiPop<'a> {
+    pub(crate) fn parse(args: &'a [Bytes], words: [&str; 2]) -> std::result::Result<Self, Error> {
+        let (numkeys, rest) = args.split_first().ok_or(Error::Syntax)?;
+        let numkeys = parse_int(numkeys)
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or(Error::Other("ERR numkeys should be greater than 0"))?;
+
+        if numkeys >= rest.len() {
+            return Err(Error::Syntax);
+        }
+
+        let (keys, rest) = rest.split_at(numkeys);
+        let (word, rest) = rest.split_first().ok_or(Error::Syntax)?;
+        let first = word.eq_ignore_ascii_case(words[0].as_bytes());
+
+        if !first && !word.eq_ignore_ascii_case(words[1].as_bytes()) {
+            return Err(Error::Syntax);
+        }
+
+        let count = match rest {
+            [] => 1,
+            [name, n] if name.eq_ignore_ascii_case(b"COUNT") => parse_int(n)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or(Error::Other("ERR count should be greater than 0"))?,
+            _ => return Err(Error::Syntax),
+        };
+
+        Ok(Self { keys, first, count })
+    }
+}
+
+/// The timeout of a blocking command, its last argument except for `BLMPOP` and
+/// `BZMPOP`, which give it first. `None` waits for ever.
 pub fn block_timeout(args: &[Bytes]) -> std::result::Result<Option<Duration>, Error> {
     const INVALID: Error = Error::Other("ERR timeout is not a float or out of range");
-    let last = args.last().ok_or(Error::Arity)?;
+    let leading = args.first().is_some_and(|name| {
+        name.eq_ignore_ascii_case(b"BLMPOP") || name.eq_ignore_ascii_case(b"BZMPOP")
+    });
+    let last = if leading { args.get(1) } else { args.last() };
+    let last = last.ok_or(Error::Arity)?;
     let seconds = parse_float(last).map_err(|_| INVALID)?;
 
     if seconds < 0.0 {

@@ -174,6 +174,15 @@ impl Log {
         });
     }
 
+    /// `LPOP key count` or `RPOP key count`
+    pub fn pop_count(&mut self, side: Side, key: &[u8], count: usize) {
+        let name: &[u8] = match side {
+            Side::Left => b"LPOP",
+            Side::Right => b"RPOP",
+        };
+        self.push(|| args([name, key, &number(count as u64)]));
+    }
+
     /// `LPOP key` or `RPOP key`
     pub fn pop(&mut self, side: Side, key: &[u8]) {
         let name: &[u8] = match side {

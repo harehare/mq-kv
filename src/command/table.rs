@@ -36,6 +36,8 @@ pub enum Keys {
     Pairs,
     /// As many as the argument at this position says, after it.
     Counted(usize),
+    /// As many key and value pairs as the first argument says, after it.
+    CountedPairs,
     /// The first argument, then as many as the second says.
     Stored,
 }
@@ -107,6 +109,10 @@ impl Spec {
             Keys::Pairs => {
                 step = 2;
                 usize::MAX
+            }
+            Keys::CountedPairs => {
+                (skip, step) = (2, 2);
+                counted(1)
             }
             Keys::Counted(at) => {
                 skip = at + 1;
@@ -337,6 +343,8 @@ commands! {
         Append = "APPEND": write(3).grows(),
         Strlen = "STRLEN": read(2),
         Msetnx = "MSETNX": write(-3).keys(Keys::Pairs).grows(),
+        Msetex = "MSETEX": write(-4).keys(Keys::CountedPairs).grows(),
+        Substr = "SUBSTR": read(4),
         Getex = "GETEX": write(-2),
         Delifeq = "DELIFEQ": write(3),
         Incrbyfloat = "INCRBYFLOAT": write(3).grows(),
@@ -344,6 +352,8 @@ commands! {
     Hash(HashCmd) {
         Hset = "HSET": write(-4).grows(),
         Hsetnx = "HSETNX": write(4).grows(),
+        Hmset = "HMSET": write(-4).grows(),
+        Hgetdel = "HGETDEL": write(-5),
         Hget = "HGET": read(3),
         Hmget = "HMGET": read(-3),
         Hdel = "HDEL": write(-3),
@@ -390,6 +400,8 @@ commands! {
         Brpop = "BRPOP": write(-3).keys(Keys::AllButLast).blocks(),
         Blmove = "BLMOVE": write(6).keys(Keys::Two).grows().blocks(),
         Brpoplpush = "BRPOPLPUSH": write(4).keys(Keys::Two).grows().blocks(),
+        Lmpop = "LMPOP": write(-4).keys(Keys::Counted(1)),
+        Blmpop = "BLMPOP": write(-5).keys(Keys::Counted(2)).blocks(),
     }
     Set(SetCmd) {
         Sadd = "SADD": write(-3).grows(),
@@ -437,6 +449,15 @@ commands! {
         Zremrangebyscore = "ZREMRANGEBYSCORE": write(4),
         Bzpopmin = "BZPOPMIN": write(-3).keys(Keys::AllButLast).blocks(),
         Bzpopmax = "BZPOPMAX": write(-3).keys(Keys::AllButLast).blocks(),
+        Zmpop = "ZMPOP": write(-4).keys(Keys::Counted(1)),
+        Bzmpop = "BZMPOP": write(-5).keys(Keys::Counted(2)).blocks(),
+        Zrandmember = "ZRANDMEMBER": read(-2),
+        Zrangestore = "ZRANGESTORE": write(-5).keys(Keys::Two).grows(),
+        Zlexcount = "ZLEXCOUNT": read(4),
+        Zrangebylex = "ZRANGEBYLEX": read(-4),
+        Zrevrangebylex = "ZREVRANGEBYLEX": read(-4),
+        Zremrangebylex = "ZREMRANGEBYLEX": write(4),
+        Zintercard = "ZINTERCARD": read(-3).keys(Keys::Counted(1)),
     }
     Markdown(MarkdownCmd) {
         Set = "MD.SET": write(3).grows(),

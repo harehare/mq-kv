@@ -435,6 +435,42 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         (C::Hsetex, [_, key, rest @ ..]) => set_with_expiry(ctx, key, rest),
         (C::Hgetex, [_, key, rest @ ..]) => get_with_expiry(ctx, key, rest),
         (C::Hrandfield, [_, key, options @ ..]) => random_field(ctx, key, options),
+        (C::Hmset, [_, key, pairs @ ..]) if pairs.len() % 2 == 0 => {
+            let hash = typed_or_insert!(ctx, key, Hash);
+
+            for pair in pairs.chunks(2) {
+                hash.insert(pair[0].clone(), pair[1].clone());
+            }
+
+            ctx.record(args);
+            Ok(Reply::ok())
+        }
+        (C::Hgetdel, [_, key, rest @ ..]) => {
+            let fields = field_list(rest)?;
+            let mut hash = typed!(ctx, key, Hash);
+            let mut gone = Vec::new();
+            let reply = fields
+                .iter()
+                .map(|field| {
+                    let Some(hash) = hash.as_deref_mut() else {
+                        return Reply::Null;
+                    };
+                    let Some(value) = hash.get(field).cloned() else {
+                        return Reply::Null;
+                    };
+                    hash.remove(field);
+                    gone.push(field.clone());
+                    Reply::Bulk(value)
+                })
+                .collect();
+
+            if !gone.is_empty() {
+                ctx.remove_if_empty(key);
+                ctx.log.hdel(key, gone);
+            }
+
+            Ok(Reply::Array(reply))
+        }
         (C::Hsetnx, [_, key, field, value]) => {
             let hash = typed_or_insert!(ctx, key, Hash);
             let absent = !hash.contains_key(field);

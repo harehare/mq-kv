@@ -50,6 +50,27 @@ pub(super) fn shape(command: Command, args: &[Bytes], reply: Reply) -> Reply {
         }
         (Command::Set(S::Spop), Reply::Array(items)) => Reply::Set(items),
         (Command::ZSet(Z::Zscore | Z::Zincrby | Z::Zadd), reply) => double(reply),
+        // `[key, [[member, score]...]]`
+        (Command::ZSet(Z::Zmpop | Z::Bzmpop), Reply::Array(mut items)) => {
+            if let Some(Reply::Array(pairs)) = items.pop() {
+                let pairs = pairs.into_iter().map(|pair| match pair {
+                    Reply::Array(mut pair) => {
+                        if let Some(score) = pair.pop() {
+                            pair.push(double(score));
+                        }
+
+                        Reply::Array(pair)
+                    }
+                    other => other,
+                });
+                items.push(Reply::Array(pairs.collect()));
+            }
+
+            Reply::Array(items)
+        }
+        (Command::ZSet(Z::Zrandmember), Reply::Array(items)) if has(args, "WITHSCORES") => {
+            Reply::Array(pairs(items, double))
+        }
         (Command::ZSet(Z::Zmscore), Reply::Array(items)) => {
             Reply::Array(items.into_iter().map(double).collect())
         }
