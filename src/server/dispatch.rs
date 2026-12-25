@@ -159,6 +159,12 @@ impl Store {
                 .map_err(Reply::Error)?;
         }
 
+        if spec.category == Category::Write && self.is_replaced() {
+            return Err(error(
+                "READONLY This primary has been replaced by a newer one.",
+            ));
+        }
+
         if spec.category == Category::Write && self.lacks_replicas() {
             return Err(error("NOREPLICAS Not enough good replicas to write."));
         }

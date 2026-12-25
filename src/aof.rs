@@ -292,6 +292,23 @@ impl Aof {
         }
     }
 
+    /// The terms saved by `save_terms`: the data's, and a newer one heard of.
+    pub fn saved_terms(&self) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(sibling(&self.path, ".term")).ok()?;
+        let (data, replaced_by) = text.trim().split_once(' ')?;
+        Some((data.parse().ok()?, replaced_by.parse().ok()?))
+    }
+
+    /// Keeps the terms, synced whatever the policy, as they are rarely written.
+    pub fn save_terms(&mut self, data: u64, replaced_by: u64) -> io::Result<()> {
+        let temp = sibling(&self.path, ".term.new");
+        let mut file = File::create(&temp)?;
+        file.write_all(format!("{data} {replaced_by}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, sibling(&self.path, ".term"))?;
+        sync_dir(&self.path)
+    }
+
     /// The fsync policy in use.
     pub fn policy(&self) -> Fsync {
         self.policy

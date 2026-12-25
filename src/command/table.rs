@@ -279,7 +279,7 @@ commands! {
         Lastsave = "LASTSAVE": admin(1),
         Bgrewriteaof = "BGREWRITEAOF": admin(1),
         Replicaof = "REPLICAOF": admin(3),
-        Sync = "SYNC": admin(1),
+        Sync = "SYNC": admin(-1),
         Wait = "WAIT": connection(3),
         Waitaof = "WAITAOF": connection(4),
     }

@@ -62,7 +62,7 @@ impl Store {
             ServerCmd::Lastsave => Reply::Int((self.backups.last_saved() / 1000) as i64),
             ServerCmd::Bgrewriteaof => self.rewrite()?,
             ServerCmd::Replicaof => self.replicaof(args),
-            ServerCmd::Sync => return Ok(self.sync(id)),
+            ServerCmd::Sync => return Ok(self.sync(id, args)),
             ServerCmd::Wait | ServerCmd::Waitaof => {
                 return Ok(self.wait_command(id, command, args));
             }

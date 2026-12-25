@@ -68,6 +68,10 @@ impl Node {
         self.info("slave_repl_offset:").unwrap().parse().unwrap()
     }
 
+    fn term(&self) -> u64 {
+        self.info("master_repl_term:").unwrap().parse().unwrap()
+    }
+
     fn up(&self) {
         wait_until(|| self.info("master_link_status:").is_some_and(|s| s == "up"));
     }
@@ -121,7 +125,9 @@ fn assert_has(node: &Node, prefix: &str, count: usize) {
 
 /// The index of the replica that has applied most, as an operator would pick.
 fn most_advanced(nodes: &[&Node]) -> usize {
-    (0..nodes.len()).max_by_key(|&i| nodes[i].offset()).unwrap()
+    (0..nodes.len())
+        .max_by_key(|&i| (nodes[i].term(), nodes[i].offset()))
+        .unwrap()
 }
 
 #[test]
@@ -189,5 +195,49 @@ fn a_replica_restarted_without_its_primary_still_reports_how_far_it_got() {
     r.promote();
     let new: u64 = r.info("master_repl_offset:").unwrap().parse().unwrap();
     assert!(new > had);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_replaced_primary_takes_no_more_writes() {
+    let dir = temp("replaced");
+    let (mut p, mut a, mut b) = (
+        Node::new(&dir, "p"),
+        Node::new(&dir, "a"),
+        Node::new(&dir, "b"),
+    );
+    p.start(None);
+    a.start(Some(p.addr));
+    b.start(Some(p.addr));
+    a.up();
+    b.up();
+    write(&p, "old", 3);
+
+    // `p` is alive and has not been told.
+    a.promote();
+    assert_eq!(a.term(), 1);
+    b.follow(&a);
+    b.up();
+    assert_eq!(b.term(), 1);
+    write(&a, "new", 3);
+
+    // A node with data of the new term finds the old primary.
+    b.follow(&p);
+    wait_until(|| p.info("master_replaced:").is_some_and(|v| v == "1"));
+    assert!(p.client().run("SET k v").starts_with("-READONLY"));
+    // It is not followed, and nothing was lost by trying.
+    assert_eq!(p.term(), 0);
+    assert_eq!(b.term(), 1);
+    assert_eq!(b.client().run("DBSIZE"), ":6");
+
+    p.kill();
+    p.start(None);
+    assert!(p.client().run("SET k v").starts_with("-READONLY"));
+
+    // Taking over again is a term of its own.
+    p.promote();
+    assert_eq!(p.term(), 2);
+    b.up();
+    write(&p, "after", 1);
     std::fs::remove_dir_all(dir).unwrap();
 }

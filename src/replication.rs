@@ -91,6 +91,7 @@ fn follow(
     host: &str,
     port: u16,
     credentials: &Credentials,
+    term: u64,
     send: &SyncSender<Event>,
     acks: &Receiver<Option<Ack>>,
     waker: &Waker,
@@ -105,7 +106,8 @@ fn follow(
         resp::encode_command(&auth, &mut hello);
     }
 
-    resp::encode_command(&[b"SYNC".to_vec()], &mut hello);
+    let sync = [b"SYNC".to_vec(), term.to_string().into_bytes()];
+    resp::encode_command(&sync, &mut hello);
     stream.write_all(&hello)?;
     stream.flush()?;
 
@@ -196,12 +198,26 @@ fn follow(
 
 impl Link {
     /// Follows `host:port`, reconnecting until the `Link` is dropped.
-    pub fn start(host: String, port: u16, credentials: Credentials, waker: Arc<Waker>) -> Self {
+    pub fn start(
+        host: String,
+        port: u16,
+        credentials: Credentials,
+        term: u64,
+        waker: Arc<Waker>,
+    ) -> Self {
         let (send, events) = sync_channel(QUEUE);
         let (acks, ack_receiver) = channel();
         let target = host.clone();
         std::thread::spawn(move || {
-            while let Err(e) = follow(&target, port, &credentials, &send, &ack_receiver, &waker) {
+            while let Err(e) = follow(
+                &target,
+                port,
+                &credentials,
+                term,
+                &send,
+                &ack_receiver,
+                &waker,
+            ) {
                 if send.send(Event::Disconnected(e.to_string())).is_err() || waker.wake().is_err() {
                     return;
                 }

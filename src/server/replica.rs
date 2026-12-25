@@ -72,7 +72,13 @@ impl Store {
                 self.held = saved.unwrap_or(0);
             }
 
-            let link = Link::start(host, port, self.config.primary.clone(), Arc::clone(waker));
+            let link = Link::start(
+                host,
+                port,
+                self.config.primary.clone(),
+                self.terms.data,
+                Arc::clone(waker),
+            );
             self.upstream = Some(Upstream {
                 link,
                 loading: None,
@@ -102,6 +108,10 @@ impl Store {
         if host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE") {
             // Keeps the data and starts taking writes, numbered on from what it
             // had, whatever the clocks say.
+            if self.primary.is_some() || self.is_replaced() {
+                self.start_term();
+            }
+
             if let Some(upstream) = &self.upstream {
                 let had = upstream.base + upstream.offset;
                 self.offset = had.max(first_offset());
@@ -131,9 +141,29 @@ impl Store {
     }
 
     /// Turns the client into a replica: the data now, then every change.
-    pub(super) fn sync(&mut self, id: ClientId) -> Option<Reply> {
+    pub(super) fn sync(&mut self, id: ClientId, args: &[Bytes]) -> Option<Reply> {
         if self.is_replica() {
             return Some(Reply::Error("ERR a replica cannot have replicas".into()));
+        }
+
+        // `SYNC [term]`: the term of the data the replica holds.
+        let theirs = match args {
+            [_] => 0,
+            [_, term] => match std::str::from_utf8(term).ok().and_then(|t| t.parse().ok()) {
+                Some(term) => term,
+                None => return Some(Reply::Error("ERR invalid term".into())),
+            },
+            _ => return Some(Reply::Error("ERR syntax error".into())),
+        };
+
+        if let Err(refused) = self.check_term(theirs) {
+            return Some(refused);
+        }
+
+        if self.is_replaced() {
+            return Some(Reply::Error(
+                "STALETERM this primary has been replaced".into(),
+            ));
         }
 
         let mut stream = Vec::new();
@@ -144,6 +174,9 @@ impl Store {
         let start = self.offset().to_string().into_bytes();
         let numbering = vec![b"REPLCONF".to_vec(), b"OFFSET".to_vec(), start];
         resp::encode_command(&numbering, &mut stream);
+        let term = self.terms.data.to_string().into_bytes();
+        let term = vec![b"REPLCONF".to_vec(), b"TERM".to_vec(), term];
+        resp::encode_command(&term, &mut stream);
         let copy = Some(stream.len());
         let replica = Replica {
             stream,
@@ -162,18 +195,22 @@ impl Store {
         match (&self.primary, &self.upstream) {
             (Some((host, port)), upstream) => format!(
                 "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
-                 master_link_status:{}\r\nslave_repl_offset:{}\r\n",
+                 master_link_status:{}\r\nslave_repl_offset:{}\r\nmaster_repl_term:{}\r\n",
                 if upstream.as_ref().is_some_and(|u| u.up) {
                     "up"
                 } else {
                     "down"
                 },
-                upstream.as_ref().map_or(0, |u| u.base + u.offset)
+                upstream.as_ref().map_or(0, |u| u.base + u.offset),
+                self.terms.data
             ),
             _ => format!(
-                "role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n",
+                "role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n\
+                 master_repl_term:{}\r\nmaster_replaced:{}\r\n",
                 self.replicas.len(),
-                self.offset()
+                self.offset(),
+                self.terms.data,
+                u8::from(self.is_replaced())
             ),
         }
     }
@@ -201,6 +238,19 @@ impl Store {
                                     .ok()
                                     .and_then(|n| n.parse().ok())
                                     .unwrap_or(0);
+                            }
+
+                            continue;
+                        }
+
+                        if let [name, what, term] = args.as_slice()
+                            && name == b"REPLCONF"
+                            && what == b"TERM"
+                        {
+                            if let Some(term) =
+                                std::str::from_utf8(term).ok().and_then(|t| t.parse().ok())
+                            {
+                                self.adopt_term(term);
                             }
 
                             continue;

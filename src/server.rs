@@ -15,6 +15,7 @@ mod replica;
 mod resp3;
 mod session;
 mod sync;
+mod term;
 mod transaction;
 mod wait;
 
@@ -155,6 +156,7 @@ pub struct Store {
     ask_acks: bool,
     /// How far the data got in a primary's stream, before the current link.
     held: u64,
+    terms: term::Terms,
     unsynced: sync::Unsynced,
     /// The offset the reply being made must wait for.
     hold: Option<u64>,
@@ -202,6 +204,7 @@ impl Store {
             offset: wait::first_offset(),
             ask_acks: false,
             held: 0,
+            terms: Default::default(),
             unsynced: Default::default(),
             hold: None,
             abandoned: false,
@@ -214,6 +217,15 @@ impl Store {
             pinged: 0,
             clock: Clock::new(),
         }
+    }
+
+    /// Logs to `aof` from now on, taking up what an earlier run kept beside it.
+    pub fn set_aof(&mut self, aof: Aof) {
+        if let Some((data, replaced_by)) = aof.saved_terms() {
+            self.terms = term::Terms { data, replaced_by };
+        }
+
+        self.aof = Some(aof);
     }
 
     /// With `sync-replicas`, holds back reads of data loaded from disk until

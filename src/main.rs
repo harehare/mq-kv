@@ -162,7 +162,7 @@ fn run() -> io::Result<()> {
     if let Some(path) = path {
         let mut aof = Aof::open(&path, policy, &mut store.db)?;
         aof.auto = auto;
-        store.aof = Some(aof);
+        store.set_aof(aof);
     }
 
     if !store.db.dict.is_empty() {

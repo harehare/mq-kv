@@ -146,9 +146,10 @@ def up(replica):
 
 
 def promote(candidates):
-    """The one that has applied most of the stream."""
+    """The one of the latest term that has applied most of its stream."""
     offsets = {node: int(node.info("slave_repl_offset")) for node in candidates}
-    best = max(candidates, key=offsets.get)
+    terms = {node: int(node.info("master_repl_term")) for node in candidates}
+    best = max(candidates, key=lambda node: (terms[node], offsets[node]))
     assert best.run("REPLICAOF NO ONE") == ("+", "OK")
     return best, {node.port: offset for node, offset in offsets.items()}
 

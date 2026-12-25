@@ -49,8 +49,9 @@ keep running meanwhile and replies keep their order. These are `mq-kv`'s own opt
 - A reply held for `--sync-timeout` milliseconds closes the connection. The write was made
   and may or may not survive.
 - With fewer replicas than asked for, writes are refused with `NOREPLICAS`.
-- To fail over, promote the replica with the highest `slave_repl_offset` in
-  `INFO replication`. It has every write that was answered, provided that:
+- To fail over, promote the replica with the highest `master_repl_term` in
+  `INFO replication`, and among those the highest `slave_repl_offset`. It has every write
+  that was answered, provided that:
   - you compare enough replicas to include one that has them: with R replicas and
     `--sync-replicas N`, at least R - N + 1;
   - a replica restarted since the primary was lost is counted only if it has an AOF. It
@@ -62,3 +63,15 @@ keep running meanwhile and replies keep their order. These are `mq-kv`'s own opt
 - A replica has a write once it is in its memory. Run replicas with
   `--appendfsync always` if it must be on their disks too.
 - A primary that others have replaced still answers reads with its old data.
+
+## Terms
+
+Each promotion starts a new term (`master_repl_term`), which replicas take on with their
+copy. A primary asked to `SYNC` by a node with data of a later term has been replaced: it
+lets its replicas go and refuses writes (`master_replaced:1`) until `REPLICAOF` says what
+it should be.
+
+This is not automatic failover, and it does not by itself stop two primaries: the old one
+only learns of the new term when such a node reaches it. Two replicas promoted without
+knowing of each other get the same term. Terms are kept in `<aof>.term`, so a server
+without an AOF forgets its term when it restarts.
