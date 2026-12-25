@@ -10,7 +10,6 @@ mod slowlog;
 use std::io;
 
 use super::{ClientId, Store};
-use crate::backup::SaveMode;
 use crate::command::table::ServerCmd;
 use crate::db::{Bytes, now_ms};
 use crate::resp::Reply;
@@ -57,10 +56,10 @@ impl Store {
                 ])
             }
             ServerCmd::Slowlog => self.slowlog(args),
-            ServerCmd::Save => self.save(SaveMode::Blocking),
-            ServerCmd::Bgsave => self.save(SaveMode::Background),
+            ServerCmd::Save => self.save(),
+            ServerCmd::Bgsave => self.background_save(),
             ServerCmd::Lastsave => Reply::Int((self.backups.last_saved() / 1000) as i64),
-            ServerCmd::Bgrewriteaof => self.rewrite()?,
+            ServerCmd::Bgrewriteaof => self.rewrite(),
             ServerCmd::Replicaof => self.replicaof(args),
             ServerCmd::Sync => return Ok(self.sync(id, args)),
             ServerCmd::Vote => self.vote(args),

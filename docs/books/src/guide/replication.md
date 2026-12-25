@@ -104,8 +104,8 @@ All that is said of `--group-size` above holds too; the size is that of the list
 - Clients must find the primary: `role:master` with `master_quorum:1` in
   `INFO replication`. Others answer writes with `READONLY`.
 - The list cannot change while servers run, and `REPLICAOF` is refused.
-- Rewriting the AOF and making a backup still stall the primary for as long as it takes to
-  write out all data in memory. Beyond a second, the others may replace it.
+- `SAVE` stalls the primary for as long as it takes to write out all data. Beyond a second,
+  the others may replace it; use `BGSAVE`.
 
 ## Catching up
 

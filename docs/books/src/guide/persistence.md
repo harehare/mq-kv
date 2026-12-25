@@ -10,5 +10,7 @@ dropped on load, as is an unfinished transaction.
 
 ## Backups
 
-Set `--backup-dir`, then run `BGSAVE` or use `--backup-every`. A backup is a
+Set `--backup-dir`, then run `BGSAVE` or use `--backup-every`. Clients are
+served meanwhile, though more slowly, and the backup holds the data as of when the last key
+was taken. `SAVE` makes everyone wait. A backup is a
 point-in-time AOF. To restore, start with `--aof` pointing at a copy of it.

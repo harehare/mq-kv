@@ -637,3 +637,126 @@ fn a_replica_of_another_primary_is_not_taken_for_ones_own() {
     assert_same(&b, &c, &["GET of".into()]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Keys that change together, so that a copy of a moment that never was shows.
+const PAIRS: usize = 100;
+
+fn fill(client: &mut Client) {
+    let large = "x".repeat(20_000);
+
+    for i in 0..2000 {
+        client.run(&format!("SET large:{i} {large}"));
+    }
+
+    for i in 0..PAIRS {
+        client.run(&format!("MSET x:{i} 0 y:{i} 0"));
+        client.run(&format!("RPUSH l:{i} a b c d"));
+    }
+}
+
+/// Changes pairs while `field` of `INFO` on `watched` says that a file is being
+/// written, and for a while after. Returns the changes made during it.
+fn change_during(client: &mut Client, watched: &Node, field: &str) -> usize {
+    let mut admin = watched.client();
+    let (mut during, mut after) = (0, 0);
+
+    for i in 0.. {
+        let (i, next) = (i % PAIRS, (i + 7) % PAIRS);
+        client.run("MULTI");
+        client.run(&format!("INCR x:{i}"));
+        client.run(&format!("INCR y:{i}"));
+        client.run(&format!("LMOVE l:{i} l:{next} LEFT RIGHT"));
+        client.run("EXEC");
+        // Both in one, so that neither key may be there without the other.
+        client.run(&format!("RENAME x:{i} t:{i}"));
+        client.run(&format!("RENAME t:{i} x:{i}"));
+
+        if admin.run("INFO persistence").contains(field) {
+            during += 1;
+        } else {
+            after += 1;
+        }
+
+        if after == PAIRS {
+            break;
+        }
+    }
+
+    during
+}
+
+fn pair_reads() -> Vec<String> {
+    let all = (0..PAIRS).flat_map(|i| {
+        [
+            format!("MGET x:{i} y:{i} t:{i}"),
+            format!("LRANGE l:{i} 0 -1"),
+        ]
+    });
+    all.chain(["DBSIZE".into()]).collect()
+}
+
+#[test]
+fn a_rewrite_takes_in_what_changes_meanwhile() {
+    let dir = temp("rewriting");
+    let [mut a, mut b] = pair(&dir);
+    a.start(None);
+    b.start(Some(a.addr));
+    b.up();
+    let mut client = a.client();
+    fill(&mut client);
+
+    // On the primary, then on the replica, which gets its changes another way.
+    for node in [&a, &b] {
+        assert!(node.client().run("BGREWRITEAOF").starts_with("+Back"));
+        let during = change_during(&mut client, node, "aof_rewrite_in_progress:1");
+        assert!(during > 10, "{during}");
+    }
+
+    let reads = pair_reads();
+    assert_same(&a, &b, &reads);
+    a.signal("-STOP");
+    b.kill();
+    b.start(None);
+    a.signal("-CONT");
+    assert_same(&a, &b, &reads);
+
+    // As the first is only now found to have been written right.
+    a.kill();
+    a.start(None);
+    assert_same(&b, &a, &reads);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_backup_is_of_one_moment() {
+    let dir = temp("one-moment");
+    let backups = dir.join("backups");
+    let [mut a, _] = pair(&dir);
+    a.options = vec!["--backup-dir".into(), backups.to_str().unwrap().into()];
+    a.start(None);
+    let mut client = a.client();
+    fill(&mut client);
+    assert_eq!(client.run("BGSAVE"), "+Background saving started");
+    let during = change_during(&mut client, &a, "rdb_bgsave_in_progress:1");
+    assert!(during > 10, "{during}");
+
+    let mut files = std::fs::read_dir(&backups).unwrap();
+    let mut restored = Node::new(&dir, "restored");
+    restored.options = Vec::new();
+    std::fs::copy(files.next().unwrap().unwrap().path(), &restored.aof).unwrap();
+    restored.start(None);
+    let mut client = restored.client();
+    let mut moved = 0;
+
+    for i in 0..PAIRS {
+        let x = client.run(&format!("GET x:{i}"));
+        assert_eq!(x, client.run(&format!("GET y:{i}")));
+        moved += x.parse::<usize>().unwrap();
+    }
+
+    let lengths = (0..PAIRS).map(|i| client.run(&format!("LLEN l:{i}")));
+    let total: usize = lengths.map(|n| n[1..].parse::<usize>().unwrap()).sum();
+    assert_eq!(total, 4 * PAIRS);
+    assert!(moved > 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}

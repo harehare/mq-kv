@@ -1,35 +1,35 @@
 //! Point-in-time copies of the data, in the AOF's format. To restore one, start
 //! with `--aof` pointing at a copy of it.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crate::aof::snapshot;
 use crate::db::Db;
+use crate::writer::FileWriter;
 
-/// Writes a file only its owner can read, replacing `path` in one step.
-pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+fn temp_of(path: &Path) -> PathBuf {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
+    temp.into()
+}
+
+fn create_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp)?;
+    options.open(path)
+}
+
+/// Writes a file only its owner can read, replacing `path` in one step.
+pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let temp = temp_of(path);
+    let mut file = create_private(&temp)?;
     file.write_all(data)?;
     file.sync_all()?;
     std::fs::rename(temp, path)
-}
-
-/// Whether the caller waits for a backup to reach the disk.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SaveMode {
-    /// `SAVE`
-    Blocking,
-    /// `BGSAVE`
-    Background,
 }
 
 /// Point-in-time copies of the data set.
@@ -41,7 +41,7 @@ pub struct Backups {
     pub every: u64,
     /// Older backups are deleted; 0 keeps all.
     pub keep: usize,
-    running: Option<Receiver<io::Result<()>>>,
+    running: Option<FileWriter<()>>,
     started: u64,
     saved: u64,
     failed: bool,
@@ -56,6 +56,10 @@ fn taken_at(name: &str) -> Option<u64> {
 }
 
 fn prune(dir: &Path, keep: usize) -> io::Result<()> {
+    if keep == 0 {
+        return Ok(());
+    }
+
     let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|entry| {
             let entry = entry.ok()?;
@@ -87,8 +91,8 @@ impl Backups {
         self.running.is_some()
     }
 
-    /// Copies `db` as it is now. With `wait`, returns once it is on disk.
-    pub fn start(&mut self, db: &Db, now: u64, mode: SaveMode) -> io::Result<()> {
+    /// Where a backup taken at `now` goes.
+    fn target(&self, now: u64) -> io::Result<(PathBuf, PathBuf)> {
         let Some(dir) = self.dir.clone() else {
             return Err(io::Error::other("no --backup-dir is configured"));
         };
@@ -97,32 +101,56 @@ impl Backups {
             return Err(io::Error::other("Background save already in progress"));
         }
 
-        let data = snapshot(db, now);
-        let keep = self.keep;
-        let (send, done) = std::sync::mpsc::channel();
-        let write = move || {
-            std::fs::create_dir_all(&dir)?;
-            write_private(&dir.join(format!("backup-{now}.aof")), &data)?;
+        let path = dir.join(format!("backup-{now}.aof"));
+        Ok((dir, path))
+    }
 
-            if keep > 0 {
-                prune(&dir, keep)?;
-            }
+    /// Copies `db` as it is now, returning once it is on disk.
+    pub fn save(&mut self, db: &Db, now: u64) -> io::Result<()> {
+        let (dir, path) = self.target(now)?;
+        self.started = now;
+        let outcome = std::fs::create_dir_all(&dir)
+            .and_then(|()| write_private(&path, &snapshot(db, now)))
+            .and_then(|()| prune(&dir, self.keep));
+        self.finish(outcome.as_ref().err());
+        outcome
+    }
 
-            Ok(())
+    /// Starts a backup, to be given data by `write`.
+    pub fn begin(&mut self, now: u64) -> io::Result<()> {
+        let (dir, path) = self.target(now)?;
+        let (keep, temp) = (self.keep, temp_of(&path));
+        let (parent, made) = (dir.clone(), temp.clone());
+        let open = move || {
+            std::fs::create_dir_all(&parent)?;
+            create_private(&made)
+        };
+        let finish = move |_| {
+            std::fs::rename(temp, path)?;
+            prune(&dir, keep)
         };
         self.started = now;
-
-        if mode == SaveMode::Blocking {
-            let outcome: io::Result<()> = write();
-            self.finish(outcome.as_ref().err());
-            return outcome;
-        }
-
-        std::thread::spawn(move || {
-            let _ = send.send(write());
-        });
-        self.running = Some(done);
+        self.running = Some(FileWriter::start(open, finish));
         Ok(())
+    }
+
+    /// Adds encoded commands to the backup.
+    pub fn write(&self, commands: Vec<u8>) {
+        if let Some(file) = &self.running {
+            file.write(commands);
+        }
+    }
+
+    /// Says that the backup has everything.
+    pub fn end(&self) {
+        if let Some(file) = &self.running {
+            file.end();
+        }
+    }
+
+    /// Bytes given to `write` that are not written yet.
+    pub fn waiting(&self) -> usize {
+        self.running.as_ref().map_or(0, FileWriter::waiting)
     }
 
     fn finish(&mut self, error: Option<&io::Error>) {
@@ -134,24 +162,17 @@ impl Backups {
         }
     }
 
-    /// Collects a finished backup and starts one when due.
-    pub fn tick(&mut self, db: &Db, now: u64) {
+    /// Collects a finished backup. Whether another is due.
+    pub fn tick(&mut self, now: u64) -> bool {
         if let Some(running) = &self.running {
-            let outcome = match running.try_recv() {
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Err(io::Error::other("backup thread died")),
-                Ok(outcome) => outcome,
+            let Some(outcome) = running.poll() else {
+                return false;
             };
 
             self.running = None;
             self.finish(outcome.err().as_ref());
         }
 
-        let due = self.every > 0 && now.saturating_sub(self.started) >= self.every * 1000;
-
-        if due && let Err(e) = self.start(db, now, SaveMode::Background) {
-            self.started = now;
-            eprintln!("mq-kv: backup failed: {e}");
-        }
+        self.every > 0 && now.saturating_sub(self.started) >= self.every * 1000
     }
 }

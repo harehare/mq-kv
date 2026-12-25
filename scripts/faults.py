@@ -40,6 +40,8 @@ class Node:
         if ELECT:
             mode = ["--group", self.members]
         args = [BINARY, "--aof", self.aof, *mode, "--sync-timeout", "1000"]
+        # Nearly always being rewritten, so that servers die in the middle of it.
+        args += ["--aof-rewrite-min-size", "100000", "--aof-rewrite-percentage", "10"]
         if primary and not ELECT:
             args += ["--replicaof", "127.0.0.1", str(primary.port)]
         args.append(f"127.0.0.1:{self.port}")

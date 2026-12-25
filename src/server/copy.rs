@@ -1,17 +1,19 @@
-//! The initial copy for a replica, made a little at a time so that clients, and
-//! the pings a group depends on, never wait for all of it.
+//! Copies of all data, for a replica, a rewritten AOF or a backup. They are made a
+//! little at a time so that clients, and the pings a group depends on, never wait
+//! for all of it.
 //!
 //! Keys go out in the order of their hash slots while commands keep running. A
 //! change to a key that has been sent is sent too; one to a key still to come is
 //! not, as the key goes out later as it is by then.
 
 use std::collections::HashSet;
+use std::io;
 
 use super::backlog::mark;
 use super::{ClientId, Store};
-use crate::aof::write_entry;
+use crate::aof::{Aof, write_entry};
 use crate::command::table::{self, Category, Command};
-use crate::db::{Bytes, Db, now_ms};
+use crate::db::{Bytes, Db};
 use crate::replication::SNAPSHOT_END;
 use crate::resp::{self, Args};
 use crate::slot::key_slot;
@@ -20,6 +22,24 @@ use crate::slot::key_slot;
 const CHUNK: usize = 256 * 1024;
 /// Bytes of a copy that may wait to be sent before more are made.
 pub(super) const COPY_AHEAD: usize = 1024 * 1024;
+
+/// The same for one that is written to a file, which nothing tells of progress.
+const FILE_AHEAD: usize = 16 * 1024 * 1024;
+/// For `write_entry`: only a `DEL` removes a key, as a replica's clock may differ.
+const KEEP_EXPIRED: u64 = 0;
+
+/// The copies being written to files.
+#[derive(Default)]
+pub(super) struct FileCopies {
+    rewrite: Option<Copying>,
+    backup: Option<Copying>,
+}
+
+impl FileCopies {
+    pub fn is_empty(&self) -> bool {
+        self.rewrite.is_none() && self.backup.is_none()
+    }
+}
 
 /// How far a copy has got.
 #[derive(Default)]
@@ -37,7 +57,6 @@ impl Copying {
 
     /// Passes on what `commands`, just run, changed.
     fn follow(&mut self, db: &Db, commands: &[Args], out: &mut Vec<u8>) {
-        let now = now_ms();
         let mut whole = Vec::new();
         let mut mixed = false;
 
@@ -90,7 +109,7 @@ impl Copying {
                     resp::encode_command(&[b"DEL".to_vec(), key.to_vec()], out);
 
                     if let Some(object) = db.dict.peek(key) {
-                        write_entry(out, db, key, object, now);
+                        write_entry(out, db, key, object, KEEP_EXPIRED);
                     }
                 }
             }
@@ -103,7 +122,6 @@ impl Copying {
 
     /// Adds the next keys to `out`. `false` once there are no more.
     fn advance(&mut self, db: &Db, out: &mut Vec<u8>) -> bool {
-        let now = now_ms();
         let target = out.len() + CHUNK;
 
         while out.len() < target {
@@ -113,7 +131,7 @@ impl Copying {
 
             for (key, object) in db.dict.slot(slot) {
                 if !self.early.contains(key) {
-                    write_entry(out, db, key, object, now);
+                    write_entry(out, db, key, object, KEEP_EXPIRED);
                 }
             }
 
@@ -140,8 +158,10 @@ impl Store {
         })
     }
 
-    /// Sends what `commands`, just run, changed to replicas being copied to.
+    /// Passes what `commands`, just run, changed to all copies being made.
     pub(super) fn follow_copies(&mut self, commands: &[Args]) {
+        self.follow_file_copies(commands);
+
         for replica in self.replicas.values_mut() {
             if let Some(copying) = &mut replica.copying {
                 copying.follow(&self.db, commands, &mut replica.stream);
@@ -168,6 +188,103 @@ impl Store {
             replica.stream.extend_from_slice(SNAPSHOT_END);
             replica.start = offset;
             replica.copying = None;
+        }
+    }
+
+    /// `follow_copies` for files alone. A replica has no others.
+    pub(super) fn follow_file_copies(&mut self, commands: &[Args]) {
+        if let Some(copying) = &mut self.file_copies.rewrite
+            && let Some(aof) = &mut self.aof
+        {
+            let mut out = Vec::new();
+            copying.follow(&self.db, commands, &mut out);
+            aof.write_rewrite(out);
+        }
+
+        if let Some(copying) = &mut self.file_copies.backup {
+            let mut out = Vec::new();
+            copying.follow(&self.db, commands, &mut out);
+            self.backups.write(out);
+        }
+    }
+
+    /// Starts rewriting the AOF. There must be one, not being rewritten.
+    pub(super) fn begin_rewrite(&mut self) {
+        // What is logged already must not be taken for a change made meanwhile.
+        self.drain_log();
+
+        if let Some(aof) = &mut self.aof {
+            aof.begin_rewrite();
+            self.file_copies.rewrite = Some(Copying::default());
+        }
+    }
+
+    pub(super) fn begin_backup(&mut self, now: u64) -> io::Result<()> {
+        self.drain_log();
+        self.backups.begin(now)?;
+        self.file_copies.backup = Some(Copying::default());
+        Ok(())
+    }
+
+    /// Forgets copies whose file has failed.
+    pub(super) fn drop_failed_copies(&mut self) {
+        if !self.aof.as_ref().is_some_and(Aof::is_rewriting) {
+            self.file_copies.rewrite = None;
+        }
+
+        if !self.backups.is_running() {
+            self.file_copies.backup = None;
+        }
+    }
+
+    /// Whether the files being written are ready for more: the AOF, the backup.
+    fn files_due(&self) -> (bool, bool) {
+        let waiting = self.aof.as_ref().map_or(0, Aof::rewrite_waiting);
+        (
+            self.file_copies.rewrite.is_some() && waiting < FILE_AHEAD,
+            self.file_copies.backup.is_some() && self.backups.waiting() < FILE_AHEAD,
+        )
+    }
+
+    pub(super) fn has_file_copies_due(&self) -> bool {
+        let (rewrite, backup) = self.files_due();
+        rewrite || backup
+    }
+
+    /// Makes some more of the copies that go to files.
+    pub(super) fn copy_more_to_files(&mut self) {
+        let (rewrite, backup) = self.files_due();
+
+        if !rewrite && !backup {
+            return;
+        }
+
+        // The keys as they are now include everything logged.
+        self.drain_log();
+
+        if rewrite
+            && let Some(copying) = &mut self.file_copies.rewrite
+            && let Some(aof) = &mut self.aof
+        {
+            let mut out = Vec::new();
+            let more = copying.advance(&self.db, &mut out);
+            aof.write_rewrite(out);
+
+            if !more {
+                aof.end_rewrite();
+                self.file_copies.rewrite = None;
+            }
+        }
+
+        if backup && let Some(copying) = &mut self.file_copies.backup {
+            let mut out = Vec::new();
+            let more = copying.advance(&self.db, &mut out);
+            self.backups.write(out);
+
+            if !more {
+                self.backups.end();
+                self.file_copies.backup = None;
+            }
         }
     }
 }

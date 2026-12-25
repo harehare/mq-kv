@@ -22,6 +22,7 @@ pub mod server;
 pub mod slot;
 pub mod stats;
 pub mod transport;
+pub mod writer;
 
 #[global_allocator]
 static ALLOCATOR: memory::Counting = memory::Counting;

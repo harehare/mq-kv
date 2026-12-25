@@ -523,6 +523,8 @@ impl Store {
         let limit = self.config.backlog_size;
         self.backlog = Some(Backlog::new(history, term, offset, limit));
         self.adopt_term(term);
+        // Nothing of the old data may be left in a file being written.
+        self.follow_file_copies(&[args_of(b"FLUSHALL")]);
 
         // Taking all this in may have been long.
         if let Some(group) = &mut self.group {
@@ -554,6 +556,7 @@ impl Store {
             Reply::Error(e) => eprintln!("mq-kv: the primary sent a failing command: {e}"),
             _ if !loading => {
                 self.append(&args);
+                self.follow_file_copies(std::slice::from_ref(&args));
                 self.mark_watched(&args);
             }
             _ => {}

@@ -465,7 +465,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
     let mut last_cron = Instant::now();
 
     loop {
-        let copying = !server.copies_due().is_empty();
+        let copying = !server.copies_due().is_empty() || server.store.has_file_copies_due();
         let wait = server.store.next_deadline().map_or(CRON_PERIOD, |at| {
             at.saturating_duration_since(Instant::now())
                 .min(CRON_PERIOD)
@@ -509,6 +509,8 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         for id in server.copies_due() {
             server.store.copy_more(id);
         }
+
+        server.store.copy_more_to_files();
 
         server.deliver();
         server.close_requested();

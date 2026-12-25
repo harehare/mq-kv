@@ -241,7 +241,7 @@ fn rewrite_keeps_the_data_and_what_came_after() {
 
     // Not yet committed: it must not be applied twice.
     run(&mut db, &mut aof, "INCR n");
-    aof.start_rewrite(&db, 1000).unwrap();
+    aof.start_rewrite(&db, 1000);
     run(&mut db, &mut aof, "INCR n");
     run(&mut db, &mut aof, "RPUSH l tail");
     finish(&mut aof);
@@ -266,7 +266,7 @@ fn a_failed_rewrite_keeps_the_old_file() {
     // A directory in the way of the temporary file.
     let blocker = path.canonicalize().unwrap().with_extension("aof.rewrite");
     std::fs::create_dir(&blocker).unwrap();
-    aof.start_rewrite(&db, 1000).unwrap();
+    aof.start_rewrite(&db, 1000);
     finish(&mut aof);
     run(&mut db, &mut aof, "SET j w");
     aof.commit().unwrap();

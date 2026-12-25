@@ -6,7 +6,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,7 @@ use crate::command::table::{self, Command, TransactionCmd};
 use crate::command::{self, Context, Log};
 use crate::db::Db;
 use crate::resp::{self, Args, Reply};
+use crate::writer::FileWriter;
 
 /// When appended commands reach the disk.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -88,10 +88,10 @@ pub struct Position {
 }
 
 struct Rewriting {
-    done: Receiver<io::Result<File>>,
-    snapshot_len: usize,
-    /// Commands logged since the snapshot was taken.
-    since: Vec<u8>,
+    file: FileWriter<File>,
+    /// Commands logged since the data written there was whole. `None` until then:
+    /// what changes meanwhile is written with it.
+    since: Option<Vec<u8>>,
 }
 
 /// The append-only file.
@@ -384,8 +384,8 @@ impl Aof {
         let start = self.pending.len();
         resp::encode_command(command, &mut self.pending);
 
-        if let Some(rewriting) = &mut self.rewriting {
-            rewriting.since.extend_from_slice(&self.pending[start..]);
+        if let Some(since) = self.rewriting.as_mut().and_then(|r| r.since.as_mut()) {
+            since.extend_from_slice(&self.pending[start..]);
         }
     }
 
@@ -393,8 +393,8 @@ impl Aof {
     pub fn append_raw(&mut self, commands: &[u8]) {
         self.pending.extend_from_slice(commands);
 
-        if let Some(rewriting) = &mut self.rewriting {
-            rewriting.since.extend_from_slice(commands);
+        if let Some(since) = self.rewriting.as_mut().and_then(|r| r.since.as_mut()) {
+            since.extend_from_slice(commands);
         }
     }
 
@@ -430,10 +430,9 @@ impl Aof {
     /// Bytes buffered for the log, which `maxmemory` leaves out.
     pub fn buffered(&self) -> usize {
         self.pending.capacity()
-            + self
-                .rewriting
-                .as_ref()
-                .map_or(0, |r| r.snapshot_len + r.since.capacity())
+            + self.rewriting.as_ref().map_or(0, |r| {
+                r.file.waiting() + r.since.as_ref().map_or(0, Vec::capacity)
+            })
     }
 
     /// Where the next command will end up, counted from opening.
@@ -475,47 +474,55 @@ impl Aof {
             && self.failed_at.is_none_or(|t| t.elapsed() >= RETRY_AFTER)
     }
 
-    /// Serializes `db` now and writes it out on another thread.
+    /// Rewrites the file from `db` as it is now, all at once.
     /// The caller has checked that no rewrite is running.
-    pub fn start_rewrite(&mut self, db: &Db, now: u64) -> io::Result<()> {
-        // What is pending is already part of the snapshot.
-        self.commit()?;
-        let data = snapshot(db, now);
-        let snapshot_len = data.len();
+    pub fn start_rewrite(&mut self, db: &Db, now: u64) {
+        self.begin_rewrite();
+        self.write_rewrite(snapshot(db, now));
+        self.end_rewrite();
+    }
+
+    /// Starts a new file, to be given data by `write_rewrite`.
+    /// The caller has checked that no rewrite is running.
+    pub fn begin_rewrite(&mut self) {
         let temp = sibling(&self.path, ".rewrite");
-        let (send, done) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let written = options().truncate(true).open(temp).and_then(|mut file| {
-                file.write_all(&data)?;
-                file.sync_all()?;
-                Ok(file)
-            });
-            let _ = send.send(written);
-        });
         self.rewriting = Some(Rewriting {
-            done,
-            snapshot_len,
-            since: Vec::new(),
+            file: FileWriter::start(move || options().truncate(true).open(temp), Ok),
+            since: None,
         });
-        Ok(())
+    }
+
+    /// Adds encoded commands to the new file.
+    pub fn write_rewrite(&mut self, commands: Vec<u8>) {
+        if let Some(rewriting) = &self.rewriting {
+            rewriting.file.write(commands);
+        }
+    }
+
+    /// Says that the new file has all data there is now, with what was appended.
+    pub fn end_rewrite(&mut self) {
+        if let Some(rewriting) = &mut self.rewriting {
+            rewriting.file.end();
+            rewriting.since = Some(Vec::new());
+        }
+    }
+
+    /// Bytes given to `write_rewrite` that are not written yet.
+    pub fn rewrite_waiting(&self) -> usize {
+        self.rewriting.as_ref().map_or(0, |r| r.file.waiting())
     }
 
     /// Switches to the new file once it is written. A failure before the
     /// switch keeps the old file; an error here means durability is lost.
     pub fn finish_rewrite(&mut self) -> io::Result<()> {
-        let Some(rewriting) = &self.rewriting else {
+        let Some(written) = self.rewriting.as_ref().and_then(|r| r.file.poll()) else {
             return Ok(());
-        };
-
-        let written = match rewriting.done.try_recv() {
-            Err(TryRecvError::Empty) => return Ok(()),
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("rewrite thread died")),
-            Ok(written) => written,
         };
 
         // `since` is the tail of what the old file holds once this is done.
         self.commit()?;
-        let since = self.rewriting.take().map(|r| r.since).unwrap_or_default();
+        let since = self.rewriting.take().and_then(|r| r.since);
+        let since = since.unwrap_or_default();
         let temp = sibling(&self.path, ".rewrite");
         let switched = written.and_then(|mut file| {
             file.write_all(&since)?;

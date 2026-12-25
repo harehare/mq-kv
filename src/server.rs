@@ -176,6 +176,7 @@ pub struct Store {
     /// The end of the stream. There is one exactly when it is known how far the
     /// data goes, and it goes as far.
     backlog: Option<backlog::Backlog>,
+    file_copies: copy::FileCopies,
     group: Option<election::Group>,
     pings: quorum::Pings,
     unsynced: sync::Unsynced,
@@ -228,6 +229,7 @@ impl Store {
             terms: Default::default(),
             saved: Position::default(),
             backlog: None,
+            file_copies: Default::default(),
             group: None,
             pings: Default::default(),
             unsynced: Default::default(),
@@ -325,6 +327,7 @@ impl Store {
             || !self.replicas.is_empty()
             // What is not counted now would be missed by those that come back.
             || self.backlog.is_some()
+            || !self.file_copies.is_empty()
             || !self.watchers.is_empty()
             || !self.blocking.is_idle()
             || self.config.notify != 0
@@ -422,13 +425,18 @@ impl Store {
 
         if let Some(aof) = &mut self.aof {
             aof.finish_rewrite()?;
-
-            if aof.wants_rewrite() {
-                aof.start_rewrite(&self.db, now)?;
-            }
         }
 
-        self.backups.tick(&self.db, now);
+        let backup_due = self.backups.tick(now);
+        self.drop_failed_copies();
+
+        if self.aof.as_ref().is_some_and(Aof::wants_rewrite) {
+            self.begin_rewrite();
+        }
+
+        if backup_due && let Err(e) = self.begin_backup(now) {
+            eprintln!("mq-kv: backup failed: {e}");
+        }
 
         let interval = match self.config.group_size {
             0 => REPLICA_PING_MS,
