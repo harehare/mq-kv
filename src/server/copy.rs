@@ -12,10 +12,11 @@ use std::io;
 use super::backlog::mark;
 use super::{ClientId, Store};
 use crate::aof::{Aof, write_entry};
-use crate::command::table::{self, Category, Command};
-use crate::db::{Bytes, Db};
+use crate::command::table::{self, Category, Command, KeyCmd};
+use crate::command::{Logged, encode_in};
+use crate::db::{Bytes, Databases, DbIndex};
 use crate::replication::SNAPSHOT_END;
-use crate::resp::{self, Args};
+use crate::resp::Args;
 use crate::slot::Slot;
 
 /// Bytes made at a time. A slot is never split, so a large one makes for more.
@@ -50,16 +51,17 @@ struct FilesDue {
 
 /// How far a copy has got.
 pub(super) struct Copying {
-    /// All slots before this one have been sent, `None` once all have.
-    next: Option<Slot>,
+    /// All databases and slots before this have been sent, `None` once all
+    /// have.
+    next: Option<(DbIndex, Slot)>,
     /// Keys of later slots already sent, because a command tied them to others.
-    early: HashSet<Bytes>,
+    early: HashSet<(DbIndex, Bytes)>,
 }
 
 impl Default for Copying {
     fn default() -> Self {
         Self {
-            next: Some(Slot::FIRST),
+            next: Some((DbIndex::FIRST, Slot::FIRST)),
             early: HashSet::new(),
         }
     }
@@ -67,21 +69,25 @@ impl Default for Copying {
 
 impl Copying {
     /// Whether the slot of `key` has been sent.
-    fn has_passed(&self, key: &[u8]) -> bool {
-        self.next.is_none_or(|next| Slot::of(key) < next)
+    fn has_passed(&self, db: DbIndex, key: &[u8]) -> bool {
+        self.next.is_none_or(|next| (db, Slot::of(key)) < next)
     }
 
-    fn has(&self, key: &[u8]) -> bool {
-        self.has_passed(key) || self.early.contains(key)
+    fn was_early(&self, db: DbIndex, key: &[u8]) -> bool {
+        !self.early.is_empty() && self.early.contains(&(db, key.to_vec()))
+    }
+
+    fn has(&self, db: DbIndex, key: &[u8]) -> bool {
+        self.has_passed(db, key) || self.was_early(db, key)
     }
 
     /// Passes on what `commands`, just run, changed.
-    fn follow(&mut self, db: &Db, commands: &[Args], out: &mut Vec<u8>) {
+    fn follow(&mut self, dbs: &Databases, commands: &[Logged], out: &mut Vec<u8>) {
         let mut whole = Vec::new();
         let mut mixed = false;
 
         for command in commands {
-            let Some(spec) = table::lookup(&command[0]) else {
+            let Some(spec) = table::lookup(&command.args[0]) else {
                 continue;
             };
 
@@ -89,23 +95,30 @@ impl Copying {
                 continue;
             }
 
-            let sent = spec.keys(command).filter(|key| self.has(key)).count();
+            // It moves or empties whole databases: there is no telling what has
+            // been sent after that, so the copy starts again.
+            if matches!(
+                spec.command,
+                Command::Keys(KeyCmd::Flushdb | KeyCmd::Flushall | KeyCmd::Swapdb)
+            ) {
+                Logged::first(vec![b"FLUSHALL".to_vec()]).encode(out);
+                *self = Self::default();
+                return;
+            }
 
-            match spec.keys(command).count() {
-                // `FLUSHALL`: there is little left, so it starts again.
-                0 => {
-                    resp::encode_command(command, out);
-                    *self = Self::default();
-                    return;
-                }
-                all if sent == all => whole.push(command),
-                _ => mixed |= sent > 0,
+            let keys = command.keys(spec);
+            let sent = keys.iter().filter(|&&(db, key)| self.has(db, key)).count();
+
+            if sent == keys.len() {
+                whole.push(command);
+            } else {
+                mixed |= sent > 0;
             }
         }
 
         if !mixed {
             for command in whole {
-                resp::encode_command(command, out);
+                command.encode(out);
             }
 
             return;
@@ -116,50 +129,57 @@ impl Copying {
         let mut done = HashSet::new();
 
         for command in commands {
-            let Some(spec) = table::lookup(&command[0]) else {
+            let Some(spec) = table::lookup(&command.args[0]) else {
                 continue;
             };
+            let keys = command.keys(spec);
 
-            if spec.category != Category::Write || !spec.keys(command).any(|key| self.has(key)) {
+            if spec.category != Category::Write || !keys.iter().any(|&(db, key)| self.has(db, key))
+            {
                 continue;
             }
 
-            for key in spec.keys(command) {
-                if done.insert(key) {
-                    resp::encode_command(&[b"DEL".to_vec(), key.to_vec()], out);
+            for &(index, key) in &keys {
+                if done.insert((index, key)) {
+                    encode_in(index, &[b"DEL".to_vec(), key.to_vec()], out);
 
-                    if let Some(object) = db.dict.peek(key) {
-                        write_entry(out, db, key, object, KEEP_EXPIRED);
+                    if let Some(object) = dbs[index].dict.peek(key) {
+                        write_entry(out, index, &dbs[index], key, object, KEEP_EXPIRED);
                     }
                 }
             }
 
             // Later commands of these find them sent.
-            let next = self.next;
-            let later = spec
-                .keys(command)
-                .filter(|key| next.is_some_and(|next| Slot::of(key) >= next));
-            self.early.extend(later.map(<[u8]>::to_vec));
+            for (db, key) in keys {
+                if !self.has_passed(db, key) {
+                    self.early.insert((db, key.to_vec()));
+                }
+            }
         }
     }
 
     /// Adds the next keys to `out`. `false` once there are no more.
-    fn advance(&mut self, db: &Db, out: &mut Vec<u8>) -> bool {
+    fn advance(&mut self, dbs: &Databases, out: &mut Vec<u8>) -> bool {
         let target = out.len() + CHUNK;
 
         while out.len() < target {
-            let Some(slot) = self.next.and_then(|next| db.dict.next_used(next)) else {
+            let Some((index, from)) = self.next else {
                 return false;
+            };
+            let next_database = || index.next().map(|db| (db, Slot::FIRST));
+            let db = &dbs[index];
+            let Some(slot) = db.dict.next_used(from) else {
+                self.next = next_database();
+                continue;
             };
 
             for (key, object) in db.dict.slot(slot) {
-                if !self.early.contains(key) {
-                    write_entry(out, db, key, object, KEEP_EXPIRED);
+                if !self.was_early(index, key) {
+                    write_entry(out, index, db, key, object, KEEP_EXPIRED);
                 }
             }
 
-            // There are fewer slots than a `u16` can count.
-            self.next = slot.next();
+            self.next = slot.next().map(|slot| (index, slot)).or_else(next_database);
         }
 
         true
@@ -182,12 +202,12 @@ impl Store {
     }
 
     /// Passes what `commands`, just run, changed to all copies being made.
-    pub(super) fn follow_copies(&mut self, commands: &[Args]) {
+    pub(super) fn follow_copies(&mut self, commands: &[Logged]) {
         self.follow_file_copies(commands);
 
         for replica in self.replicas.values_mut() {
             if let Some(copying) = &mut replica.copying {
-                copying.follow(&self.db, commands, &mut replica.stream);
+                copying.follow(&self.dbs, commands, &mut replica.stream);
             }
         }
     }
@@ -203,7 +223,7 @@ impl Store {
         };
 
         if let Some(copying) = &mut replica.copying
-            && !copying.advance(&self.db, &mut replica.stream)
+            && !copying.advance(&self.dbs, &mut replica.stream)
         {
             // Before the end, so that the copy and what it is called are taken on
             // together.
@@ -215,18 +235,18 @@ impl Store {
     }
 
     /// `follow_copies` for files alone. A replica has no others.
-    pub(super) fn follow_file_copies(&mut self, commands: &[Args]) {
+    pub(super) fn follow_file_copies(&mut self, commands: &[Logged]) {
         if let Some(copying) = &mut self.file_copies.rewrite
             && let Some(aof) = &mut self.aof
         {
             let mut out = Vec::new();
-            copying.follow(&self.db, commands, &mut out);
+            copying.follow(&self.dbs, commands, &mut out);
             aof.write_rewrite(out);
         }
 
         if let Some(copying) = &mut self.file_copies.backup {
             let mut out = Vec::new();
-            copying.follow(&self.db, commands, &mut out);
+            copying.follow(&self.dbs, commands, &mut out);
             self.backups.write(out);
         }
     }
@@ -290,7 +310,7 @@ impl Store {
             && let Some(aof) = &mut self.aof
         {
             let mut out = Vec::new();
-            let more = copying.advance(&self.db, &mut out);
+            let more = copying.advance(&self.dbs, &mut out);
             aof.write_rewrite(out);
 
             if !more {
@@ -301,7 +321,7 @@ impl Store {
 
         if backup && let Some(copying) = &mut self.file_copies.backup {
             let mut out = Vec::new();
-            let more = copying.advance(&self.db, &mut out);
+            let more = copying.advance(&self.dbs, &mut out);
             self.backups.write(out);
 
             if !more {

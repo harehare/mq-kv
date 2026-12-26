@@ -40,8 +40,8 @@ use crate::acl::Acl;
 use crate::aof::{Aof, Position};
 use crate::backup::Backups;
 use crate::command::table::{self, Command, PubSubCmd};
-use crate::command::{Context, Log};
-use crate::db::{Db, now_ms};
+use crate::command::{Context, Log, Logged};
+use crate::db::{Bytes, Databases, DbIndex, now_ms};
 use crate::eviction::{self, Policy};
 use crate::hash::Trusted;
 use crate::memory;
@@ -177,8 +177,8 @@ struct Replica {
 
 /// The data, its log and everything shared between connections.
 pub struct Store {
-    /// The data set.
-    pub db: Db,
+    /// The data sets.
+    pub dbs: Databases,
     /// The append-only file, if persistence is on.
     pub aof: Option<Aof>,
     /// Current settings.
@@ -245,7 +245,7 @@ impl Store {
         }
 
         Self {
-            db: Db::default(),
+            dbs: Databases::default(),
             aof: None,
             config,
             acl,
@@ -341,13 +341,13 @@ impl Store {
         while self.used_memory() > limit.get() {
             let now = now_ms();
 
-            let Some(key) = eviction::victim(&mut self.db, self.config.policy, now) else {
+            let Some((db, key)) = self.victim(now) else {
                 return false;
             };
 
-            self.db.remove(&key);
+            self.dbs[db].remove(&key);
             self.stats.evicted += 1;
-            self.record_deletion(&key);
+            self.record_deletion(db, &key);
             self.log
                 .removed(crate::command::EVICTED_EVENT, "evicted", &key);
             self.drain_log();
@@ -356,9 +356,27 @@ impl Store {
         true
     }
 
-    fn context(&mut self, now: u64) -> Context<'_> {
+    /// The key to evict next, taken from the largest database that has one.
+    fn victim(&mut self, now: u64) -> Option<(DbIndex, Bytes)> {
+        let mut by_size: Vec<_> = self.dbs.iter().map(|(i, db)| (db.dict.len(), i)).collect();
+        by_size.sort_unstable_by(|a, b| b.cmp(a));
+        let policy = self.config.policy;
+
+        by_size
+            .into_iter()
+            .take_while(|&(len, _)| len > 0)
+            .find_map(|(_, i)| Some((i, eviction::victim(&mut self.dbs[i], policy, now)?)))
+    }
+
+    /// The database a client is in.
+    fn db_of(&self, id: ClientId) -> DbIndex {
+        self.sessions.get(&id).map_or_default(|s| s.db)
+    }
+
+    fn context(&mut self, db: DbIndex, now: u64) -> Context<'_> {
         self.log.set_enabled(self.logging());
-        Context::new(&mut self.db, now, &mut self.log)
+        self.log.set_db(db);
+        Context::new(&mut self.dbs[db], now, &mut self.log)
     }
 
     fn logging(&self) -> bool {
@@ -372,8 +390,9 @@ impl Store {
             || self.config.notify != 0
     }
 
-    fn record_deletion(&mut self, key: &[u8]) {
+    fn record_deletion(&mut self, db: DbIndex, key: &[u8]) {
         self.log.set_enabled(self.logging());
+        self.log.set_db(db);
         self.log.del(key);
     }
 
@@ -401,7 +420,7 @@ impl Store {
 
             // Messages reach replicas' subscribers but are not kept.
             let kept = !matches!(
-                table::lookup(&command[0]).map(|s| s.command),
+                table::lookup(&command.args[0]).map(|s| s.command),
                 Some(Command::PubSub(PubSubCmd::Publish | PubSubCmd::Spublish))
             );
 
@@ -436,32 +455,42 @@ impl Store {
         self.replicas.remove(&id);
     }
 
+    /// Removes some of what has expired in one database.
+    fn expire_some(&mut self, db: DbIndex, now: u64) {
+        for key in self.dbs[db].expire_cycle(now, CRON_EXPIRE_BUDGET) {
+            self.record_deletion(db, &key);
+            self.log
+                .removed(crate::command::EXPIRED_EVENT, "expired", &key);
+        }
+
+        for (key, fields) in self.dbs[db].field_expire_cycle(now, CRON_EXPIRE_BUDGET) {
+            self.log.set_enabled(self.logging());
+            self.log.set_db(db);
+            self.log.hdel(&key, fields);
+            self.log
+                .removed(crate::command::EXPIRED_EVENT, "hexpired", &key);
+
+            if self.dbs[db].value(&key).is_none() {
+                self.log.removed(crate::command::GENERIC_EVENT, "del", &key);
+            }
+        }
+    }
+
     /// Periodic work, about every 100 ms.
     fn cron(&mut self) -> io::Result<()> {
         let now = now_ms();
 
         if !self.is_replica() {
-            for key in self.db.expire_cycle(now, CRON_EXPIRE_BUDGET) {
-                self.record_deletion(&key);
-                self.log
-                    .removed(crate::command::EXPIRED_EVENT, "expired", &key);
-            }
-
-            for (key, fields) in self.db.field_expire_cycle(now, CRON_EXPIRE_BUDGET) {
-                self.log.set_enabled(self.logging());
-                self.log.hdel(&key, fields);
-                self.log
-                    .removed(crate::command::EXPIRED_EVENT, "hexpired", &key);
-
-                if self.db.value(&key).is_none() {
-                    self.log.removed(crate::command::GENERIC_EVENT, "del", &key);
-                }
+            for db in DbIndex::all() {
+                self.expire_some(db, now);
             }
 
             self.drain_log();
         }
 
-        self.db.rehash_for(CRON_REHASH_BUDGET);
+        for db in DbIndex::all() {
+            self.dbs[db].rehash_for(CRON_REHASH_BUDGET);
+        }
         self.commit()?;
 
         if let Some(aof) = &mut self.aof {
@@ -487,7 +516,7 @@ impl Store {
         if now.saturating_sub(self.pinged) >= interval {
             self.pinged = now;
 
-            self.propagate(&vec![b"PING".to_vec()]);
+            self.propagate(&Logged::first(vec![b"PING".to_vec()]));
             self.pings.sent(self.offset());
         }
 

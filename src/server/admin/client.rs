@@ -8,11 +8,12 @@ use crate::server::Session;
 impl Store {
     fn describe(&self, id: ClientId, session: &Session, now: u64) -> String {
         format!(
-            "id={} addr={} name={} user={} age={} idle={} sub={} psub={} cmd={}{}\n",
+            "id={} addr={} name={} user={} db={} age={} idle={} sub={} psub={} cmd={}{}\n",
             id.number(),
             session.addr,
             session.name,
             session.user.as_deref().unwrap_or("(none)"),
+            session.db,
             now.saturating_sub(session.created) / 1000,
             now.saturating_sub(session.active) / 1000,
             session.subscriptions.channels.len(),

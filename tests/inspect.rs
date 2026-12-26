@@ -40,6 +40,8 @@ fn usage_is_near_what_was_allocated_and_asking_is_not_a_use() {
         let count = if name == "small list" { 50 } else { 5000 };
         let lines: Vec<String> = (0..count).map(add).collect();
         let mut db = Db::new();
+        // The table of slots is made with the first key, for all of them.
+        run(&mut db, 1000, "SET other x");
         let before = memory::used();
 
         for line in &lines {

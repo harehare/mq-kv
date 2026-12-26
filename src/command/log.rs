@@ -2,24 +2,124 @@
 //! writes to the AOF or sends to a replica is built here.
 
 use super::Side;
-use super::table::GroupVerb;
-use crate::db::Bytes;
+use super::keys::CopyArgs;
+use super::table::{Command, GroupVerb, KeyCmd, Spec};
+use crate::db::{Bytes, DbIndex};
 use crate::recall::NoteId;
 use crate::resp::Args;
 use crate::stream::StreamId;
 use crate::time::UnixMillis;
 
+/// Marks a command that was not run in database 0, when written out. Each says
+/// for itself where it goes, so a log cut anywhere, or taken up in the middle by
+/// a replica, needs nothing from what came before.
+const IN_DB: &[u8] = b"INDB";
+
+/// A change, as the command that makes it and the database it was made in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Logged {
+    /// Where it was run.
+    pub db: DbIndex,
+    /// The command, its name first.
+    pub args: Args,
+}
+
+impl Logged {
+    /// A command of database 0, or one that is of no database.
+    pub fn first(args: Args) -> Self {
+        Self {
+            db: DbIndex::FIRST,
+            args,
+        }
+    }
+
+    /// Writes it as it is kept and sent: `INDB n command...` outside database 0.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        encode_in(self.db, &self.args, out);
+    }
+
+    /// Reads what `encode` wrote, once parsed.
+    pub fn parse(mut args: Args) -> std::result::Result<Self, &'static str> {
+        if args.first().is_none_or(|name| name != IN_DB) {
+            return Ok(Self::first(args));
+        }
+
+        let db = args.get(1).and_then(|n| DbIndex::parse(n));
+        let db = db.ok_or("bad database number")?;
+        args.drain(..2);
+
+        if args.is_empty() {
+            return Err("empty command");
+        }
+
+        Ok(Self { db, args })
+    }
+}
+
+impl Logged {
+    /// The keys it changes, each with its database. `spec` is its command's.
+    pub(crate) fn keys<'a>(&'a self, spec: &Spec) -> Vec<(DbIndex, &'a [u8])> {
+        let mut keys: Vec<_> = spec.keys(&self.args).map(|k| (self.db, k)).collect();
+
+        // These two also reach into the database they name.
+        match spec.command {
+            Command::Keys(KeyCmd::Move) => {
+                if let [_, key, to] = self.args.as_slice()
+                    && let Some(to) = DbIndex::parse(to)
+                {
+                    keys.push((to, key));
+                }
+            }
+            Command::Keys(KeyCmd::Copy) => {
+                if let Ok(CopyArgs { db: Some(to), .. }) = CopyArgs::parse(&self.args)
+                    && let [_, destination] = keys.as_mut_slice()
+                {
+                    destination.0 = to;
+                }
+            }
+            _ => {}
+        }
+
+        keys
+    }
+}
+
+/// Encodes a command of the database `db`.
+pub(crate) fn encode_in(db: DbIndex, args: &[Bytes], out: &mut Vec<u8>) {
+    if db == DbIndex::FIRST {
+        return crate::resp::encode_command(args, out);
+    }
+
+    let mut marked = Vec::with_capacity(args.len() + 2);
+    marked.push(IN_DB.to_vec());
+    marked.push(db.to_string().into_bytes());
+    marked.extend_from_slice(args);
+    crate::resp::encode_command(&marked, out);
+}
+
 /// Changes waiting to be written out.
 #[derive(Default)]
 pub struct Log {
-    commands: Vec<Args>,
+    /// The database that what is recorded now is made in.
+    db: DbIndex,
+    commands: Vec<Logged>,
     enabled: bool,
     /// Keys and fields that expired or were evicted, to be announced.
     removals: Vec<Removal>,
 }
 
 /// The class of event, its name and the key.
-pub type Removal = (u16, &'static str, Bytes);
+#[derive(Debug)]
+pub struct Removal {
+    /// Where the key was.
+    pub db: DbIndex,
+    /// The class of event.
+    pub class: u16,
+    /// Its name.
+    pub name: &'static str,
+    /// The key.
+    pub key: Bytes,
+}
 
 fn args<const N: usize>(parts: [&[u8]; N]) -> Args {
     parts.iter().map(|p| p.to_vec()).collect()
@@ -63,10 +163,14 @@ impl Log {
     /// A log that keeps what it is given.
     pub fn recording() -> Self {
         Self {
-            commands: Vec::new(),
             enabled: true,
-            removals: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    /// What is recorded from now on is made in `db`.
+    pub fn set_db(&mut self, db: DbIndex) {
+        self.db = db;
     }
 
     /// Turns recording on or off; off saves copying when nothing reads the log.
@@ -75,7 +179,7 @@ impl Log {
     }
 
     /// The recorded commands, oldest first.
-    pub fn commands(&self) -> &[Args] {
+    pub fn commands(&self) -> &[Logged] {
         &self.commands
     }
 
@@ -85,26 +189,32 @@ impl Log {
     }
 
     /// Removes and returns everything recorded.
-    pub fn take(&mut self) -> Vec<Args> {
+    pub fn take(&mut self) -> Vec<Logged> {
         std::mem::take(&mut self.commands)
     }
 
     /// Hands back the emptied buffer from `take`, keeping its allocation.
-    pub fn reuse(&mut self, mut buffer: Vec<Args>) {
+    pub fn reuse(&mut self, mut buffer: Vec<Logged>) {
         buffer.clear();
         self.commands = buffer;
     }
 
     fn push(&mut self, command: impl FnOnce() -> Args) {
         if self.enabled {
-            self.commands.push(command());
+            let args = command();
+            self.commands.push(Logged { db: self.db, args });
         }
     }
 
     /// Notes a removal the server did on its own, to be announced.
     pub fn removed(&mut self, class: u16, name: &'static str, key: &[u8]) {
         if self.enabled {
-            self.removals.push((class, name, key.to_vec()));
+            self.removals.push(Removal {
+                db: self.db,
+                class,
+                name,
+                key: key.to_vec(),
+            });
         }
     }
 
@@ -376,8 +486,8 @@ impl Log {
     /// as a whole.
     pub fn wrap_in_transaction(&mut self) {
         if self.commands.len() > 1 {
-            self.commands.insert(0, args([b"MULTI"]));
-            self.commands.push(args([b"EXEC"]));
+            self.commands.insert(0, Logged::first(args([b"MULTI"])));
+            self.commands.push(Logged::first(args([b"EXEC"])));
         }
     }
 }

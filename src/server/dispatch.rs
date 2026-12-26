@@ -9,7 +9,7 @@ use super::{ClientId, Store, resp3};
 use crate::command;
 use crate::command::script::{self, Gate};
 use crate::command::table::{self, Category, Command, ConnectionCmd, Spec, TransactionCmd};
-use crate::db::Bytes;
+use crate::db::{Bytes, DbIndex};
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Entry, LogKind};
 
@@ -25,8 +25,8 @@ fn error(message: impl Into<String>) -> Reply {
 impl Store {
     /// How many commands to look at together. Only worth more than one if the
     /// keys do not fit the CPU's cache anyway.
-    pub(super) fn batch(&self) -> usize {
-        if self.db.dict.len() < self.config.prefetch_from {
+    pub(super) fn batch(&self, id: ClientId) -> usize {
+        if self.dbs[self.db_of(id)].dict.len() < self.config.prefetch_from {
             1
         } else {
             BATCH
@@ -35,7 +35,7 @@ impl Store {
 
     /// Loads what commands about to run will read. One alone gains nothing, as
     /// there is nothing to do while waiting.
-    pub(super) fn prefetch(&self, commands: &VecDeque<(Args, usize)>) {
+    pub(super) fn prefetch(&self, id: ClientId, commands: &VecDeque<(Args, usize)>) {
         if commands.len() < 2 {
             return;
         }
@@ -48,7 +48,7 @@ impl Store {
             }
         }
 
-        self.db.prefetch(&keys);
+        self.dbs[self.db_of(id)].prefetch(&keys);
     }
 
     /// Runs one non-empty command for a client. An error is fatal: the log could
@@ -286,7 +286,7 @@ impl Store {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let line = stats::monitor_line(now.as_micros(), addr, spec, args);
+        let line = stats::monitor_line(now.as_micros(), self.db_of(id), addr, spec, args);
         self.pubsub.show(&line);
     }
 
@@ -323,6 +323,7 @@ impl Store {
                 Reply::ok()
             }
             Command::Connection(ConnectionCmd::Reset) => self.reset(id),
+            Command::Connection(ConnectionCmd::Select) => self.select(id, args),
             Command::Connection(ConnectionCmd::Ping)
                 if self.is_subscribed(id) && self.protocol(id) == Protocol::Resp2 =>
             {
@@ -331,7 +332,7 @@ impl Store {
             }
             Command::Script(_) => self.run_script(id, args),
             Command::Connection(ConnectionCmd::Hello) => self.hello(id, args),
-            data => self.run_on_data(data, args),
+            data => self.run_on_data(self.db_of(id), data, args),
         };
 
         Ok(Some(self.shaped(id, spec.command, args, reply)))
@@ -354,13 +355,14 @@ impl Store {
         };
         let now = self.clock.now_ms();
         let mut calls = Vec::new();
-        let mut ctx = self.context(now);
+        let db = self.db_of(id);
+        let mut ctx = self.context(db, now);
         let reply = script::eval(&mut ctx, args, gate, &mut calls)
             .unwrap_or_else(|e| Reply::Error(e.message().into()));
 
         // What it ran is told of as if the client had run it.
         for call in calls {
-            self.notify_logged(call.spec.command, &call.args, &call.reply, call.logged);
+            self.notify_logged(db, call.spec.command, &call.args, &call.reply, call.logged);
             self.stats.count(&call.spec, 0);
             self.show_to_monitors(id, &call.spec, &call.args);
         }
@@ -374,14 +376,27 @@ impl Store {
         reply
     }
 
-    pub(super) fn run_on_data(&mut self, command: Command, args: &[Bytes]) -> Reply {
+    pub(super) fn run_on_data(&mut self, db: DbIndex, command: Command, args: &[Bytes]) -> Reply {
         let now = self.clock.now_ms();
-        let mut ctx = self.context(now);
-        let from = ctx.log.commands().len();
-        let reply = command::run(&mut ctx, command, args);
-        self.notify(command, args, &reply, from);
+        self.log.set_enabled(self.logging());
+        let from = self.log.commands().len();
+        let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, command, args);
+        self.notify(db, command, args, &reply, from);
         self.drain_log();
         reply
+    }
+
+    /// `SELECT index`
+    fn select(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
+        let Some(db) = args.get(1).and_then(|n| DbIndex::parse(n)) else {
+            return error("ERR DB index is out of range");
+        };
+
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.db = db;
+        }
+
+        Reply::ok()
     }
 
     /// The protocol a client speaks.
@@ -413,7 +428,8 @@ impl Store {
     /// `HELLO [2|3]`
     fn hello(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
         let replica = self.is_replica() || self.primary.is_some();
-        let mut reply = self.run_on_data(Command::Connection(ConnectionCmd::Hello), args);
+        let hello = Command::Connection(ConnectionCmd::Hello);
+        let mut reply = self.run_on_data(self.db_of(id), hello, args);
 
         // Not an error, so the version asked for is one we speak.
         if matches!(reply, Reply::Map(_)) {
@@ -452,6 +468,7 @@ impl Store {
             session.transaction = None;
             session.name.clear();
             session.user = user;
+            session.db = DbIndex::FIRST;
         }
 
         Reply::Simple("RESET")

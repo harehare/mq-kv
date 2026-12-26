@@ -28,7 +28,7 @@ impl Pair {
             // Replaying has no clock.
             let reply = command::execute(
                 &mut Context::new(&mut self.replayed, 0, &mut none),
-                &command,
+                &command.args,
             );
             assert!(!matches!(reply, Reply::Error(_)), "{command:?}: {reply:?}");
         }

@@ -10,7 +10,7 @@ use mq_kv::server::{Config, Store};
 /// A store that logs to `path`, following `primary` if given.
 fn store(path: &Path, policy: Fsync, primary: Option<u16>) -> Store {
     let mut store = Store::new(Config::default());
-    store.aof = Some(Aof::open(path, policy, &mut store.db).unwrap());
+    store.aof = Some(Aof::open(path, policy, &mut store.dbs).unwrap());
 
     if let Some(port) = primary {
         store.follow("127.0.0.1".into(), port);

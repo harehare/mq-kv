@@ -168,13 +168,13 @@ impl Connection {
         // Parsed but not run yet. What is left of it when this stops early is
         // still in the input.
         let mut ahead = VecDeque::new();
-        let batch = store.batch();
+        let batch = store.batch(self.id);
 
         while !self.closing && !store.is_blocked(self.id) {
             if batch > 1 && ahead.is_empty() {
                 ahead.reserve(batch);
                 parse_ahead(&self.input[self.used..], batch, &mut ahead);
-                store.prefetch(&ahead);
+                store.prefetch(self.id, &ahead);
             }
 
             let next = ahead.pop_front().map_or_else(

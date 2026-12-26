@@ -67,7 +67,7 @@ fn what_store_logs_makes_the_same_list_without_the_other_keys() {
     assert_eq!(reply, Reply::Int(6000));
 
     for command in log.take() {
-        let reply = run(&mut replayed, &command, &mut Log::default());
+        let reply = run(&mut replayed, &command.args, &mut Log::default());
         assert!(!matches!(reply, Reply::Error(_)), "{reply:?}");
     }
 

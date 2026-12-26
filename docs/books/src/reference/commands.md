@@ -6,7 +6,7 @@
 | Persistence | `BGREWRITEAOF` `SAVE` `BGSAVE` `LASTSAVE` `REPLICAOF` `ROLE` `WAIT` `WAITAOF` |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB` |
 | Transaction | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
-| Keys | `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `KEYS` `SCAN` `DBSIZE` `RENAME` `RENAMENX` `RANDOMKEY` `COPY` `DUMP` `RESTORE` `FLUSHDB` `FLUSHALL` |
+| Keys | `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `KEYS` `SCAN` `DBSIZE` `MOVE` `SWAPDB` `RENAME` `RENAMENX` `RANDOMKEY` `COPY` `DUMP` `RESTORE` `FLUSHDB` `FLUSHALL` |
 | Expiry | `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` |
 | String | `GET` `SET` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETRANGE` `SETRANGE` `MGET` `MSET` `INCR` `DECR` `INCRBY` `DECRBY` `APPEND` `STRLEN` `MSETNX` `GETEX` `DELIFEQ` `INCRBYFLOAT` `MSETEX` `SUBSTR` |
 | Hash | `HSET` `HSETNX` `HGET` `HMGET` `HDEL` `HGETALL` `HKEYS` `HVALS` `HLEN` `HSTRLEN` `HEXISTS` `HINCRBY` `HINCRBYFLOAT` `HSCAN` `HRANDFIELD` `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME` `HPERSIST` `HSETEX` `HGETEX` `HMSET` `HGETDEL` |
@@ -73,6 +73,18 @@ Valkey's RDB encoding, so keys cannot be moved between the two this way.
 `COMMAND`, `COMMAND COUNT`, `INFO`, `LIST` and `GETKEYS` describe the commands.
 `COMMAND DOCS` answers that there is none.
 
+## Databases
+
+There are 16 numbered databases, as Valkey has by default. A connection starts in 0 and
+`SELECT` changes it; `MOVE`, `COPY ... DB` and `SWAPDB` work across them, and `FLUSHDB`
+empties only the selected one. `WATCH`, blocking commands and notifications are per
+database. An ACL does not restrict which database a user selects.
+
+The append-only file and the replication stream mark a change outside database 0 as
+`INDB n command...`, so each command says for itself where it goes. A file with such
+marks cannot be loaded by an earlier version. During a full sync or an AOF rewrite,
+`SWAPDB` or `FLUSHDB` makes the copy start again.
+
 ## Keyspace notifications
 
 Changes to keys can be published, as in Redis. They are off until
@@ -83,7 +95,7 @@ CONFIG SET notify-keyspace-events KEA
 PSUBSCRIBE __key*
 ```
 
-`K` publishes on `__keyspace@0__:<key>` and `E` on `__keyevent@0__:<event>`. The events are
+`K` publishes on `__keyspace@<db>__:<key>` and `E` on `__keyevent@<db>__:<event>`. The events are
 chosen by class: `g` generic, `$` string, `l` list, `s` set, `h` hash, `z` sorted set, `x`
 expired, `e` evicted and `d` the `MD.*` and `MEM.*` commands. `A` stands for all of them.
 Replicas do not publish events.

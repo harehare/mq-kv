@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use common::{Client, serve, start, temp};
 use mq_kv::aof::{Aof, Fsync};
-use mq_kv::db::Db;
+use mq_kv::db::{Databases, DbIndex};
 use mq_kv::server::{Config, Store};
 
 /// Waits until `count` commands of this name have run.
@@ -93,7 +93,7 @@ fn pops_made_for_waiters_are_logged() {
     let file = path.clone();
     let addr = serve(move || {
         let mut store = Store::new(Config::default());
-        store.aof = Some(Aof::open(&file, Fsync::Always, &mut store.db).unwrap());
+        store.aof = Some(Aof::open(&file, Fsync::Always, &mut store.dbs).unwrap());
         store
     });
     let (mut waiter, mut pusher) = (Client::new(addr), Client::new(addr));
@@ -105,8 +105,9 @@ fn pops_made_for_waiters_are_logged() {
     // The server still holds the lock, so replay a copy.
     let copy = dir.join("copy.aof");
     std::fs::copy(&path, &copy).unwrap();
-    let mut db = Db::new();
-    Aof::open(&copy, Fsync::No, &mut db).unwrap();
+    let mut dbs = Databases::default();
+    Aof::open(&copy, Fsync::No, &mut dbs).unwrap();
+    let db = &dbs[DbIndex::FIRST];
 
     let Some(mq_kv::db::Value::List(list)) = db.value(b"q") else {
         panic!("no list");

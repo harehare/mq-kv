@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use mq_kv::aof::{Aof, Fsync};
 use mq_kv::command::{self, Context, Log};
-use mq_kv::db::{Db, Value};
+use mq_kv::db::{Databases, Db, DbIndex, Value};
 use mq_kv::resp::Reply;
 use mq_kv::stream::{Stream, StreamId};
 
@@ -19,9 +19,9 @@ fn temp(name: &str) -> std::path::PathBuf {
 }
 
 fn load(path: &Path) -> std::io::Result<Db> {
-    let mut db = Db::new();
-    Aof::open(path, Fsync::No, &mut db)?;
-    Ok(db)
+    let mut dbs = Databases::default();
+    Aof::open(path, Fsync::No, &mut dbs)?;
+    Ok(std::mem::take(&mut dbs[DbIndex::FIRST]))
 }
 
 fn string(db: &mut Db, key: &str) -> Option<String> {
@@ -137,14 +137,14 @@ fn acknowledged_writes_survive_a_kill() {
     std::fs::remove_file(path).unwrap();
 }
 
-fn aof_of(db: &mut Db, path: &Path) -> Aof {
+fn aof_of(db: &mut Databases, path: &Path) -> Aof {
     Aof::open(path, Fsync::No, db).unwrap()
 }
 
-fn run(db: &mut Db, aof: &mut Aof, line: &str) {
+fn run(db: &mut Databases, aof: &mut Aof, line: &str) {
     let args: Vec<Vec<u8>> = line.split(' ').map(|a| a.as_bytes().to_vec()).collect();
     let mut log = Log::recording();
-    let mut ctx = Context::new(db, 1000, &mut log);
+    let mut ctx = Context::new(&mut db[DbIndex::FIRST], 1000, &mut log);
     let reply = command::execute(&mut ctx, &args);
     assert!(!matches!(reply, Reply::Error(_)), "{line}: {reply:?}");
 
@@ -231,7 +231,7 @@ fn dump(db: &Db) -> Vec<String> {
 #[test]
 fn rewrite_keeps_the_data_and_what_came_after() {
     let path = temp("rewrite");
-    let mut db = Db::new();
+    let mut db = Databases::default();
     let mut aof = aof_of(&mut db, &path);
 
     for i in 0..200 {
@@ -301,16 +301,16 @@ fn rewrite_keeps_the_data_and_what_came_after() {
     assert_eq!(aof.size(), std::fs::metadata(&path).unwrap().len());
     drop(aof);
 
-    db.remove(b"gone");
+    db[DbIndex::FIRST].remove(b"gone");
     let loaded = load(&path).unwrap();
-    assert_eq!(dump(&loaded), dump(&db));
+    assert_eq!(dump(&loaded), dump(&db[DbIndex::FIRST]));
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn a_failed_rewrite_keeps_the_old_file() {
     let path = temp("failed");
-    let mut db = Db::new();
+    let mut db = Databases::default();
     let mut aof = aof_of(&mut db, &path);
     run(&mut db, &mut aof, "SET k v");
     // A directory in the way of the temporary file.
@@ -322,7 +322,7 @@ fn a_failed_rewrite_keeps_the_old_file() {
     aof.commit().unwrap();
     drop(aof);
     std::fs::remove_dir(blocker).unwrap();
-    assert_eq!(dump(&load(&path).unwrap()), dump(&db));
+    assert_eq!(dump(&load(&path).unwrap()), dump(&db[DbIndex::FIRST]));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -368,7 +368,7 @@ fn replay_accepts_what_clients_no_longer_may() {
 #[test]
 fn a_rewrite_loads_when_the_last_id_was_lowered_below_a_trimmed_pending_entry() {
     let path = temp("lowered");
-    let mut db = Db::new();
+    let mut db = Databases::default();
     let mut aof = aof_of(&mut db, &path);
 
     for line in [
@@ -387,7 +387,7 @@ fn a_rewrite_loads_when_the_last_id_was_lowered_below_a_trimmed_pending_entry() 
     finish(&mut aof);
     drop(aof);
 
-    assert_eq!(dump(&load(&path).unwrap()), dump(&db));
+    assert_eq!(dump(&load(&path).unwrap()), dump(&db[DbIndex::FIRST]));
     std::fs::remove_file(path).unwrap();
 }
 

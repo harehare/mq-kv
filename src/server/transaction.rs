@@ -6,11 +6,12 @@ use std::io;
 
 use super::session::Transaction;
 use super::{ClientId, Store};
+use crate::command::Logged;
 use crate::command::ReplySize;
 use crate::command::table::{
     self, Command, ConnectionCmd, KeyCmd, MemoryCmd, PubSubCmd, ServerCmd, Spec, TransactionCmd,
 };
-use crate::db::{Bytes, now_ms};
+use crate::db::{Bytes, DbIndex, now_ms};
 use crate::resp::{self, Args, Reply};
 
 /// The most bytes of commands a transaction holds.
@@ -176,7 +177,11 @@ impl Store {
             .sessions
             .get(&id)
             .map_or_else(Vec::new, |s| s.watch.keys.clone());
-        self.expire_now(&watched);
+
+        for (db, key) in watched {
+            self.expire_now(db, std::slice::from_ref(&key));
+        }
+
         let changed = self.sessions.get(&id).is_some_and(|s| s.watch.changed);
         self.unwatch(id);
 
@@ -211,8 +216,8 @@ impl Store {
         Ok(Reply::Array(replies))
     }
 
-    fn expire_now(&mut self, keys: &[Bytes]) {
-        let mut ctx = self.context(now_ms());
+    fn expire_now(&mut self, db: DbIndex, keys: &[Bytes]) {
+        let mut ctx = self.context(db, now_ms());
 
         for key in keys {
             ctx.expire_if_due(key);
@@ -222,17 +227,23 @@ impl Store {
     }
 
     fn watch(&mut self, id: ClientId, keys: &[Bytes]) {
+        let db = self.db_of(id);
         // So that a key already expired is not a change later.
-        self.expire_now(keys);
+        self.expire_now(db, keys);
 
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
 
         for key in keys {
-            if !session.watch.keys.contains(key) {
-                session.watch.keys.push(key.clone());
-                self.watchers.entry(key.clone()).or_default().push(id);
+            if !session.watches(db, key) {
+                session.watch.keys.push((db, key.clone()));
+                let ids = self.watchers.entry(key.clone()).or_default();
+
+                // Once, though it may watch the name in several databases.
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
         }
     }
@@ -245,7 +256,7 @@ impl Store {
 
         session.watch.changed = false;
 
-        for key in session.watch.keys.drain(..) {
+        for (_, key) in session.watch.keys.drain(..) {
             if let Some(ids) = self.watchers.get_mut(&key) {
                 ids.retain(|&other| other != id);
 
@@ -257,28 +268,49 @@ impl Store {
     }
 
     /// Flags whoever watches a key that `command`, a logged change, touches.
-    pub(super) fn mark_watched(&mut self, command: &[Bytes]) {
+    pub(super) fn mark_watched(&mut self, command: &Logged) {
         if self.watchers.is_empty() {
             return;
         }
 
-        let Some(spec) = command.first().and_then(|name| table::lookup(name)) else {
+        let Some(spec) = command.args.first().and_then(|name| table::lookup(name)) else {
             return;
         };
 
         match spec.command {
-            Command::Keys(KeyCmd::Flushdb | KeyCmd::Flushall) => self.mark_all_watched(),
+            Command::Keys(KeyCmd::Flushall) => self.mark_all_watched(),
+            Command::Keys(KeyCmd::Flushdb) => self.mark_databases_watched(&[command.db]),
+            Command::Keys(KeyCmd::Swapdb) => {
+                let named: Vec<_> = command.args[1..]
+                    .iter()
+                    .filter_map(|n| DbIndex::parse(n))
+                    .collect();
+                self.mark_databases_watched(&named);
+            }
             // Recording that a note was read changes nothing a client can see.
             Command::Memory(MemoryCmd::Touch) => {}
             _ => {
-                for key in spec.keys(command) {
+                for (db, key) in command.keys(spec) {
                     for id in self.watchers.get(key).into_iter().flatten() {
-                        if let Some(session) = self.sessions.get_mut(id) {
+                        if let Some(session) = self.sessions.get_mut(id)
+                            && session.watches(db, key)
+                        {
                             session.watch.changed = true;
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Counts every key watched in `databases` as changed.
+    fn mark_databases_watched(&mut self, databases: &[DbIndex]) {
+        for session in self.sessions.values_mut() {
+            session.watch.changed |= session
+                .watch
+                .keys
+                .iter()
+                .any(|(db, _)| databases.contains(db));
         }
     }
 

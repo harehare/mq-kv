@@ -8,7 +8,7 @@ use common::{Client, serve, start, temp};
 use mq_kv::acl::Acl;
 use mq_kv::aof::{Aof, Fsync};
 use mq_kv::command::table;
-use mq_kv::db::Db;
+use mq_kv::db::{Databases, DbIndex};
 use mq_kv::server::{Config, Store};
 
 #[test]
@@ -192,8 +192,9 @@ fn backups_restore_and_are_pruned() {
     files.sort();
     assert_eq!(files.len(), 3, "{files:?}");
 
-    let mut db = Db::new();
-    Aof::open(&files[0], Fsync::No, &mut db).unwrap();
+    let mut dbs = Databases::default();
+    Aof::open(&files[0], Fsync::No, &mut dbs).unwrap();
+    let db = &dbs[DbIndex::FIRST];
     assert!(matches!(db.value(b"k"), Some(mq_kv::db::Value::Str(v)) if **v == *b"2"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -216,7 +217,7 @@ fn a_replica_copies_follows_and_takes_over() {
         let mut config = Config::default();
         config.primary.password = Some("pw".into());
         let mut store = Store::new(config);
-        store.aof = Some(Aof::open(&aof, Fsync::Always, &mut store.db).unwrap());
+        store.aof = Some(Aof::open(&aof, Fsync::Always, &mut store.dbs).unwrap());
         store.follow("127.0.0.1".into(), primary.port());
         store
     });
@@ -239,10 +240,11 @@ fn a_replica_copies_follows_and_takes_over() {
     p.until("INFO replication", |v| v.contains("connected_slaves:0"));
 
     // The replica's own log holds what it copied.
-    let mut db = Db::new();
+    let mut dbs = Databases::default();
     let copy = dir.join("copy.aof");
     std::fs::copy(&path, &copy).unwrap();
-    Aof::open(&copy, Fsync::No, &mut db).unwrap();
+    Aof::open(&copy, Fsync::No, &mut dbs).unwrap();
+    let db = &dbs[DbIndex::FIRST];
 
     for key in ["after", "list", "mem", "x"] {
         assert!(db.value(key.as_bytes()).is_some(), "{key}");
@@ -277,7 +279,7 @@ fn shutdown_closes_the_connection_after_the_log_is_on_disk() {
     let log = path.clone();
     let addr = common::serve(move || {
         let mut store = Store::new(Config::default());
-        store.aof = Some(Aof::open(&log, Fsync::EverySec, &mut store.db).unwrap());
+        store.aof = Some(Aof::open(&log, Fsync::EverySec, &mut store.dbs).unwrap());
         store
     });
     let mut client = Client::new(addr);

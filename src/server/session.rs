@@ -7,7 +7,7 @@ use mio::Token;
 
 use super::wait::{Wait, Written};
 use crate::command::table::Spec;
-use crate::db::{Bytes, now_ms};
+use crate::db::{Bytes, DbIndex, now_ms};
 use crate::resp::{Args, Protocol, Reply};
 
 /// Identifies a connection; never reused.
@@ -74,7 +74,7 @@ pub(super) struct Blocked {
 /// Keys that abort the next `EXEC` if they change.
 #[derive(Default)]
 pub(super) struct Watch {
-    pub keys: Vec<Bytes>,
+    pub keys: Vec<(DbIndex, Bytes)>,
     pub changed: bool,
 }
 
@@ -96,6 +96,8 @@ impl Subscriptions {
 /// State of one connection.
 pub(super) struct Session {
     pub addr: String,
+    /// The database it has selected.
+    pub db: DbIndex,
     pub name: String,
     /// `None` until authenticated.
     pub user: Option<String>,
@@ -114,10 +116,16 @@ pub(super) struct Session {
 }
 
 impl Session {
+    /// Whether it watches `key` of `db`.
+    pub fn watches(&self, db: DbIndex, key: &[u8]) -> bool {
+        self.watch.keys.iter().any(|(d, k)| *d == db && k == key)
+    }
+
     pub fn new(addr: String, user: Option<String>) -> Self {
         let now = now_ms();
         Self {
             addr,
+            db: DbIndex::FIRST,
             name: String::new(),
             user,
             created: now,

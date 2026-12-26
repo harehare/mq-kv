@@ -28,7 +28,7 @@ impl Session {
         self.log
             .commands()
             .iter()
-            .map(|c| String::from_utf8_lossy(&c.join(&b' ')).into_owned())
+            .map(|c| String::from_utf8_lossy(&c.args.join(&b' ')).into_owned())
             .collect()
     }
 }
@@ -312,7 +312,7 @@ fn copy_is_independent_of_its_source() {
     s.run("RPUSH a y");
     assert_eq!(s.run("LRANGE b 0 -1"), array(&["x"]));
     assert_eq!(s.run("COPY a b"), Reply::Int(0));
-    assert_eq!(s.run("COPY a b DB 0 REPLACE"), Reply::Int(1));
+    assert_eq!(s.run("COPY a b REPLACE"), Reply::Int(1));
     assert_eq!(s.run("LLEN b"), Reply::Int(2));
     assert_eq!(s.run("COPY none c"), Reply::Int(0));
     assert!(is_error(s.run("COPY a a"), "ERR"));

@@ -7,8 +7,8 @@ use aws_lc_rs::digest;
 use super::table::{self, Command, GroupVerb, HashCmd, ListCmd, MarkdownCmd, MemoryCmd};
 use super::table::{SetCmd, StreamCmd, StringCmd, ZSetCmd};
 use super::{Context, Error, GENERIC_EVENT, Log, Result, UnixMillis, parse_int};
-use crate::aof::write_value;
-use crate::db::{Bytes, Db, Value};
+use crate::aof::{Sink, write_value};
+use crate::db::{Bytes, Db, DbIndex, Value};
 use crate::resp::{self, Reply};
 
 const MAGIC: &[u8] = b"MQKV\x01";
@@ -31,7 +31,13 @@ pub(super) fn dump(ctx: &mut Context, args: &[Bytes]) -> Result {
     };
     let mut out = MAGIC.to_vec();
     // The key is left empty, as `RESTORE` names it.
-    write_value(&mut out, b"", value, None, now);
+    write_value(
+        &mut Sink::new(&mut out, DbIndex::FIRST),
+        b"",
+        value,
+        None,
+        now,
+    );
 
     if out.len() == MAGIC.len() {
         return Ok(Reply::Null);

@@ -198,7 +198,7 @@ fn run() -> io::Result<()> {
     store.backups.keep = backup_keep;
 
     if let Some(path) = path {
-        let mut aof = Aof::open(&path, policy, &mut store.db)?;
+        let mut aof = Aof::open(&path, policy, &mut store.dbs)?;
         aof.auto = auto;
         store.set_aof(aof);
     }
@@ -212,7 +212,7 @@ fn run() -> io::Result<()> {
         store.join_group(members, me).map_err(io::Error::other)?;
     }
 
-    if !store.db.dict.is_empty() {
+    if !store.dbs.is_empty() {
         store.confirm_loaded_data();
     }
 

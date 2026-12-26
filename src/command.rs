@@ -3,6 +3,7 @@
 
 mod bits;
 mod connection;
+mod databases;
 mod dump;
 mod hash;
 mod inspect;
@@ -31,12 +32,14 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use crate::collections::Cell;
-use crate::db::{Bytes, Db, Value};
+use crate::db::{Bytes, Databases, Db, Value};
 use crate::resp::Reply;
 pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
+pub use databases::run_in;
+pub(crate) use keys::CopyArgs;
 pub use list::Side;
-pub use log::Log;
-pub(crate) use log::{claim_command, entries_read};
+pub use log::{Log, Logged, Removal};
+pub(crate) use log::{claim_command, encode_in, entries_read};
 use table::{Blocks, Command, Spec};
 
 /// What a command produces.
@@ -572,6 +575,17 @@ pub fn execute(ctx: &mut Context, args: &[Bytes]) -> Reply {
         None => unknown(&args[0]),
         Some(spec) if !spec.accepts(args.len()) => wrong_arity(spec),
         Some(spec) => run(ctx, spec.command, args),
+    }
+}
+
+/// Runs a logged command again, which records nothing and expires nothing.
+pub fn replay(dbs: &mut Databases, log: &mut Log, logged: &Logged) -> Reply {
+    let args = &logged.args;
+
+    match table::lookup(&args[0]) {
+        None => unknown(&args[0]),
+        Some(spec) if !spec.accepts(args.len()) => wrong_arity(spec),
+        Some(spec) => run_in(dbs, logged.db, REPLAY_TIME, log, spec.command, args),
     }
 }
 

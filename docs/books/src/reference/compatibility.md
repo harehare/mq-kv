@@ -1,6 +1,6 @@
 # Valkey Compatibility
 
-`mq-kv` answers 236 of Valkey's 274 command names. `scripts/compat.py` sends the same
+`mq-kv` answers 238 of Valkey's 274 command names. `scripts/compat.py` sends the same
 requests to both servers and compares the replies:
 
 ```sh

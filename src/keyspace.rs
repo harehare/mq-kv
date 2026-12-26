@@ -19,7 +19,8 @@ pub struct Keyspace<V> {
 impl<V> Default for Keyspace<V> {
     fn default() -> Self {
         Self {
-            slots: std::iter::repeat_with(|| None).take(SLOTS).collect(),
+            // Made at the first insert: an empty database takes next to nothing.
+            slots: Vec::new(),
             used: BTreeSet::new(),
             rehashing: BTreeSet::new(),
             len: 0,
@@ -70,7 +71,7 @@ impl<V> Keyspace<V> {
 
     /// The entries of one slot.
     pub fn slot(&self, slot: Slot) -> impl Iterator<Item = (&[u8], &V)> {
-        let dict = self.slots[slot.index()].as_ref();
+        let dict = self.slots.get(slot.index()).and_then(Option::as_ref);
         dict.into_iter().flat_map(|dict| dict.iter())
     }
 
@@ -121,7 +122,7 @@ impl<V> Keyspace<V> {
             return None;
         }
 
-        self.slots[Slot::of(key).index()].as_ref()?.peek(key)
+        self.slots.get(Slot::of(key).index())?.as_ref()?.peek(key)
     }
 
     /// The value of `key`, to change it.
@@ -131,12 +132,16 @@ impl<V> Keyspace<V> {
         }
 
         let slot = Slot::of(key);
-        self.slots[slot.index()].as_mut()?.get_mut(key)
+        self.slots.get_mut(slot.index())?.as_mut()?.get_mut(key)
     }
 
     /// Stores a value, returning the previous one.
     pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
         let slot = Slot::of(key);
+        if self.slots.is_empty() {
+            self.slots.resize_with(SLOTS, || None);
+        }
+
         let dict = self.slots[slot.index()].get_or_insert_default();
 
         if dict.is_empty() {

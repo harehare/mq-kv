@@ -484,6 +484,8 @@ commands! {
         Type = "TYPE": read(2),
         Dbsize = "DBSIZE": read(1).keys(Keys::None),
         Flushdb = "FLUSHDB": write(-1).keys(Keys::None).dangerous(),
+        Move = "MOVE": write(3),
+        Swapdb = "SWAPDB": write(3).keys(Keys::None).dangerous(),
         Flushall = "FLUSHALL": write(-1).keys(Keys::None).dangerous(),
         Keys = "KEYS": read(2).keys(Keys::None).dangerous(),
         Scan = "SCAN": read(-2).keys(Keys::None),

@@ -2,7 +2,7 @@ mod common;
 
 use common::{Client, serve, start, temp};
 use mq_kv::aof::{Aof, Fsync};
-use mq_kv::db::Db;
+use mq_kv::db::{Databases, DbIndex};
 use mq_kv::server::{Config, Store};
 
 #[test]
@@ -93,7 +93,7 @@ fn the_log_keeps_a_transaction_whole() {
     let target = path.clone();
     let addr = serve(move || {
         let mut store = Store::default();
-        store.aof = Some(Aof::open(&target, Fsync::Always, &mut store.db).unwrap());
+        store.aof = Some(Aof::open(&target, Fsync::Always, &mut store.dbs).unwrap());
         store
     });
     let mut c = Client::new(addr);
@@ -107,8 +107,9 @@ fn the_log_keeps_a_transaction_whole() {
     let load = |bytes: &[u8]| {
         let copy = dir.join("copy.aof");
         std::fs::write(&copy, bytes).unwrap();
-        let mut db = Db::new();
-        Aof::open(&copy, Fsync::No, &mut db).unwrap();
+        let mut dbs = Databases::default();
+        Aof::open(&copy, Fsync::No, &mut dbs).unwrap();
+        let db = &dbs[DbIndex::FIRST];
         ["before", "a", "b"].map(|k| db.value(k.as_bytes()).is_some())
     };
     assert!(String::from_utf8_lossy(&data).contains("MULTI"));

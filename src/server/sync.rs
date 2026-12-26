@@ -12,6 +12,7 @@ use crate::position::Offset;
 use std::collections::{HashMap, VecDeque};
 
 use super::{Store, millis};
+use crate::command::Logged;
 use crate::command::table::{self, Category, Command, KeyCmd, Spec, TransactionCmd};
 use crate::db::{Bytes, now_ms};
 
@@ -51,11 +52,12 @@ impl Unsynced {
 
 impl Store {
     /// Notes what a command just sent to the replicas has written.
-    pub(super) fn note_unsynced(&mut self, command: &[Bytes]) {
+    pub(super) fn note_unsynced(&mut self, logged: &Logged) {
         if self.sync_needed() == 0 {
             return;
         }
 
+        let command = &logged.args;
         let Some(spec) = command.first().and_then(|name| table::lookup(name)) else {
             return;
         };

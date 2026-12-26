@@ -8,7 +8,7 @@ use crate::resp::Reply;
 impl Store {
     /// `SAVE`: the only one that keeps clients waiting.
     pub(super) fn save(&mut self) -> Reply {
-        match self.backups.save(&self.db, now_ms()) {
+        match self.backups.save(&self.dbs, now_ms()) {
             Ok(()) => Reply::ok(),
             Err(e) => error(format!("ERR {e}")),
         }
@@ -40,7 +40,7 @@ impl Store {
         }
 
         if save {
-            let saved = self.backups.save(&self.db, now_ms());
+            let saved = self.backups.save(&self.dbs, now_ms());
 
             if let Err(e) = saved
                 && !force

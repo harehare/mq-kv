@@ -1,6 +1,7 @@
 //! `CONFIG`. Changes last until restart, and paths cannot be changed from the
 //! network.
 
+use crate::db::DbIndex;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -87,6 +88,7 @@ impl Store {
             ),
             ("notify-keyspace-events", notify::describe(c.notify)),
             ("save", String::new()),
+            ("databases", DbIndex::COUNT.to_string()),
             ("min-replicas-to-write", c.min_replicas.to_string()),
             ("min-replicas-max-lag", seconds(c.min_replicas_max_lag)),
             ("sync-replicas", c.sync_replicas.to_string()),

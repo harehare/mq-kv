@@ -1,6 +1,6 @@
 use super::table::KeyCmd;
 use super::{Context, Error, Result, TimeBase, TimeReply, TimeUnit, UnixMillis, parse_int};
-use crate::db::{Bytes, Type, Value};
+use crate::db::{Bytes, Db, DbIndex, Type, Value};
 use crate::glob;
 use crate::resp::Reply;
 
@@ -42,6 +42,8 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         KeyCmd::Pexpiretime => expire_time(ctx, args, TimeUnit::Millis),
         KeyCmd::Randomkey => Ok(random_key(ctx)),
         KeyCmd::Copy => copy(ctx, args),
+        // These take another database: see `databases`.
+        KeyCmd::Move | KeyCmd::Swapdb => Err(Error::Other("ERR command is not allowed here")),
         KeyCmd::Dump => super::dump::dump(ctx, args),
         KeyCmd::Restore => super::dump::restore(ctx, args),
         KeyCmd::Persist => match args {
@@ -215,25 +217,63 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
 }
 
 /// `COPY source destination [DB 0] [REPLACE]`
-fn copy(ctx: &mut Context, args: &[Bytes]) -> Result {
-    let [_, from, to, options @ ..] = args else {
-        return Err(Error::Arity);
-    };
-    let mut replace = false;
-    let mut options = options.iter();
+/// What `COPY` was asked for.
+pub(crate) struct CopyArgs<'a> {
+    pub from: &'a Bytes,
+    pub to: &'a Bytes,
+    pub replace: bool,
+    /// The database of the copy, if one was named.
+    pub db: Option<DbIndex>,
+}
 
-    while let Some(option) = options.next() {
-        if option.eq_ignore_ascii_case(b"REPLACE") {
-            replace = true;
-        } else if option.eq_ignore_ascii_case(b"DB") {
-            // There is only one database.
-            if parse_int(options.next().ok_or(Error::Syntax)?)? != 0 {
-                return Err(Error::Other("ERR DB index is out of range"));
+impl<'a> CopyArgs<'a> {
+    pub(crate) fn parse(args: &'a [Bytes]) -> std::result::Result<Self, Error> {
+        let [_, from, to, options @ ..] = args else {
+            return Err(Error::Arity);
+        };
+        let mut wanted = Self {
+            from,
+            to,
+            replace: false,
+            db: None,
+        };
+        let mut options = options.iter();
+
+        while let Some(option) = options.next() {
+            if option.eq_ignore_ascii_case(b"REPLACE") {
+                wanted.replace = true;
+            } else if option.eq_ignore_ascii_case(b"DB") {
+                let n = parse_int(options.next().ok_or(Error::Syntax)?)?;
+                let db = DbIndex::new(n).ok_or(Error::Other("ERR DB index is out of range"))?;
+                wanted.db = Some(db);
+            } else {
+                return Err(Error::Syntax);
             }
-        } else {
-            return Err(Error::Syntax);
         }
+
+        Ok(wanted)
     }
+}
+
+/// Stores a copy of a value with the expiry of what it was copied from.
+pub(crate) fn put(db: &mut Db, key: &[u8], value: Value, expiry: Option<UnixMillis>, now: u64) {
+    db.set(key, value, now);
+
+    if let Some(expiry) = expiry {
+        db.expires.insert(key, expiry);
+    }
+}
+
+/// `COPY` within the database of the context.
+fn copy(ctx: &mut Context, args: &[Bytes]) -> Result {
+    let wanted = CopyArgs::parse(args)?;
+
+    // Which database this is, only the caller knows.
+    if wanted.db.is_some() {
+        return Err(Error::Other("ERR COPY with DB is not allowed here"));
+    }
+
+    let (from, to) = (wanted.from, wanted.to);
 
     if from == to {
         return Err(Error::Other(
@@ -244,20 +284,15 @@ fn copy(ctx: &mut Context, args: &[Bytes]) -> Result {
     ctx.expire_if_due(from);
     ctx.expire_if_due(to);
 
-    if !replace && ctx.db.value(to).is_some() {
+    if !wanted.replace && ctx.db.value(to).is_some() {
         return Ok(Reply::Int(0));
     }
 
     let Some(value) = ctx.db.value(from).cloned() else {
         return Ok(Reply::Int(0));
     };
-    let at = ctx.db.expires.peek(from.as_slice()).copied();
-    ctx.db.set(to, value, ctx.now);
-
-    if let Some(at) = at {
-        ctx.db.expires.insert(to, at);
-    }
-
+    let expiry = ctx.db.expires.peek(from.as_slice()).copied();
+    put(ctx.db, to, value, expiry, ctx.now);
     ctx.record(args);
     Ok(Reply::Int(1))
 }

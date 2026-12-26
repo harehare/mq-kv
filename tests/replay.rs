@@ -1,7 +1,7 @@
 //! Random commands against the data: none may panic, and replaying what they
 //! logged must give the same data. `SEED` picks another run.
-use mq_kv::command::{self, Context, Log, table};
-use mq_kv::db::Db;
+use mq_kv::command::{self, Context, Log, Logged, table};
+use mq_kv::db::{Databases, Db, DbIndex};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -10,6 +10,15 @@ fn next(s: &mut u64) -> u64 {
     *s ^= *s >> 7;
     *s ^= *s << 17;
     *s
+}
+
+/// Runs a command as a client in the database `at` would.
+fn run(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[Vec<u8>]) {
+    if let Some(spec) = table::lookup(&args[0])
+        && spec.accepts(args.len())
+    {
+        command::run_in(dbs, at, now, log, spec.command, args);
+    }
 }
 
 fn text(c: &[Vec<u8>]) -> String {
@@ -307,13 +316,15 @@ fn the_log_replays_to_the_same_data() {
     let mut rng = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     for round in 0..400 {
-        let mut db = Db::new();
+        let mut dbs = Databases::default();
         let mut log = Log::recording();
-        let mut logged: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut logged: Vec<Logged> = Vec::new();
+        // A few databases, so that commands meet one another's keys.
+        let mut at = DbIndex::FIRST;
         let mut last = 1_000_000;
         for c in setup {
             let args: Vec<Vec<u8>> = c.split(' ').map(|a| a.into()).collect();
-            command::execute(&mut Context::new(&mut db, 1_000_000, &mut log), &args);
+            run(&mut dbs, at, 1_000_000, &mut log, &args);
         }
         logged.extend(log.take());
         for step in 0..300 {
@@ -329,8 +340,12 @@ fn the_log_replays_to_the_same_data() {
                 args.push(pool[(next(&mut rng) as usize) % pool.len()].into());
             }
             let now = 1_000_000 + round * 1000 + step;
+            if next(&mut rng).is_multiple_of(10) {
+                at = DbIndex::new((next(&mut rng) % 3) as i64).unwrap();
+            }
+
             let ran = catch_unwind(AssertUnwindSafe(|| {
-                command::execute(&mut Context::new(&mut db, now, &mut log), &args)
+                run(&mut dbs, at, now, &mut log, &args);
             }));
             if ran.is_err() {
                 failures
@@ -342,20 +357,23 @@ fn the_log_replays_to_the_same_data() {
             logged.extend(log.take());
         }
         {
-            let mut again = Db::new();
+            let mut again = Databases::default();
             let mut unused = Log::default();
             for c in &logged {
-                let reply = command::execute(&mut Context::replaying(&mut again, &mut unused), c);
+                let reply = command::replay(&mut again, &mut unused, c);
                 if let mq_kv::resp::Reply::Error(e) = reply {
-                    let name = String::from_utf8_lossy(&c[0]).into_owned();
+                    let name = String::from_utf8_lossy(&c.args[0]).into_owned();
                     failures
                         .entry(format!("replay-error {name}"))
-                        .or_insert(format!("{e}: {}", text(c)));
+                        .or_insert(format!("{e}: db {} {}", c.db, text(&c.args)));
                 }
             }
-            let a = state(&mut db, last);
-            let b = state(&mut again, last);
-            if a != b {
+            for index in DbIndex::all() {
+                let a = state(&mut dbs[index], last);
+                let b = state(&mut again[index], last);
+                if a == b {
+                    continue;
+                }
                 let diff = a
                     .iter()
                     .find(|(k, v)| b.get(*k) != Some(v))
@@ -369,10 +387,10 @@ fn the_log_replays_to_the_same_data() {
                     let kind = live.split(' ').next().unwrap_or("").to_string();
                     let about: Vec<String> = logged
                         .iter()
-                        .filter(|c| c.iter().skip(1).any(|a| a == key.as_bytes()))
-                        .map(|c| text(c))
+                        .filter(|c| c.args.iter().skip(1).any(|a| a == key.as_bytes()))
+                        .map(|c| format!("db {}: {}", c.db, text(&c.args)))
                         .collect();
-                    failures.entry(format!("diverged {kind}")).or_insert(format!("seed round {round} key {key}\n live {live}\n replayed {replayed:?}\n log {about:#?}"));
+                    failures.entry(format!("diverged {kind}")).or_insert(format!("seed round {round} db {index} key {key}\n live {live}\n replayed {replayed:?}\n log {about:#?}"));
                 }
             }
         }

@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use super::backlog::is_quiet;
 use super::session::Blocked;
 use super::{ClientId, Store};
-use crate::command::parse_int;
 use crate::command::table::{self, Command, ServerCmd};
+use crate::command::{Logged, parse_int};
 use crate::db::{Bytes, now_ms};
-use crate::resp::{self, Args, Reply};
+use crate::resp::Reply;
 
 /// Where the numbering of a new primary's stream begins: later than that of any
 /// primary before it, so that a replica left with an old one never looks ahead.
@@ -65,7 +65,7 @@ fn timeout(arg: &[u8]) -> Result<Option<Duration>, Reply> {
 
 impl Store {
     /// Sends a command to every replica, moving the offset on.
-    pub(super) fn propagate(&mut self, command: &Args) {
+    pub(super) fn propagate(&mut self, command: &Logged) {
         // Counted while there are no replicas too, or one that comes back would not
         // know that it missed something.
         if self.is_replica() || (self.replicas.is_empty() && self.backlog.is_none()) {
@@ -73,15 +73,15 @@ impl Store {
         }
 
         let mut encoded = Vec::new();
-        resp::encode_command(command, &mut encoded);
+        command.encode(&mut encoded);
         self.offset += encoded.len() as u64;
 
         if let Some(backlog) = &mut self.backlog {
-            backlog.append(&encoded, is_quiet(command));
+            backlog.append(&encoded, is_quiet(&command.args));
         }
 
         for replica in self.replicas.values_mut() {
-            if replica.copying.is_none() || Self::is_for_copies(command) {
+            if replica.copying.is_none() || Self::is_for_copies(&command.args) {
                 replica.stream.extend_from_slice(&encoded);
             }
         }
@@ -295,11 +295,8 @@ impl Store {
     /// Asks replicas to report now, once for all who started waiting.
     pub(super) fn request_acks(&mut self) {
         if std::mem::take(&mut self.ask_acks) {
-            self.propagate(
-                &["REPLCONF", "GETACK", "*"]
-                    .map(|a| a.as_bytes().to_vec())
-                    .into(),
-            );
+            let ask = ["REPLCONF", "GETACK", "*"].map(|a| a.as_bytes().to_vec());
+            self.propagate(&Logged::first(ask.into()));
         }
     }
 

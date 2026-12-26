@@ -11,8 +11,8 @@ use super::copy::Copying;
 use super::{ClientId, Replica, Store};
 use crate::aof::snapshot;
 use crate::command::table::{self, Command, ConnectionCmd, PubSubCmd, TransactionCmd};
-use crate::command::{self, Context, Log};
-use crate::db::{Bytes, Db};
+use crate::command::{self, Log, Logged};
+use crate::db::{Bytes, Databases, DbIndex};
 use crate::replication::{Ack, Event, Link, RETRY};
 use crate::resp::{self, Args, Reply};
 
@@ -23,7 +23,7 @@ const BATCHES_PER_TURN: usize = 16;
 pub(super) struct Upstream {
     link: Link,
     /// The initial copy while it arrives; clients still see the old data.
-    loading: Option<Db>,
+    loading: Option<Databases>,
     /// A transaction whose `EXEC` has not arrived.
     transaction: Option<Vec<Args>>,
     pub up: bool,
@@ -339,7 +339,7 @@ impl Store {
 
             match upstream.link.events.try_recv() {
                 Ok(Event::Connected) => {
-                    upstream.loading = Some(Db::new());
+                    upstream.loading = Some(Databases::default());
                     upstream.transaction = None;
                     upstream.up = false;
                 }
@@ -511,13 +511,13 @@ impl Store {
             // Applied together, so that clients never see part of it.
             Some(Command::Transaction(TransactionCmd::Exec)) => {
                 let commands = upstream.transaction.take().unwrap_or_default();
-                self.append(&args_of(b"MULTI"));
+                self.append(&Logged::first(args_of(b"MULTI")));
 
                 for command in commands {
                     self.apply_one(command);
                 }
 
-                self.append(&args);
+                self.append(&Logged::first(args));
             }
             _ => match &mut upstream.transaction {
                 Some(queued) => queued.push(args),
@@ -526,7 +526,7 @@ impl Store {
         }
     }
 
-    fn append(&mut self, command: &Args) {
+    fn append(&mut self, command: &Logged) {
         if let Some(aof) = &mut self.aof {
             aof.append(command);
         }
@@ -547,25 +547,30 @@ impl Store {
         upstream.count = 0;
         upstream.synced = 0;
         upstream.syncing = None;
-        let expired = self.db.expired;
-        self.db = db;
-        self.db.expired = expired;
+        // How many keys have expired goes on being counted.
+        let expired: Vec<_> = self.dbs.iter().map(|(_, db)| db.expired).collect();
+        self.dbs = db;
+
+        for (index, expired) in DbIndex::all().zip(expired) {
+            self.dbs[index].expired = expired;
+        }
+
         self.mark_all_watched();
 
         // As one, so that a crash halfway leaves the old data, and not a part of
         // the new under the old name.
         if let Some(aof) = &mut self.aof {
-            aof.append(&args_of(b"MULTI"));
-            aof.append(&args_of(b"FLUSHALL"));
-            aof.append_raw(&snapshot(&self.db, 0));
-            aof.append(&args_of(b"EXEC"));
+            aof.append(&Logged::first(args_of(b"MULTI")));
+            aof.append(&Logged::first(args_of(b"FLUSHALL")));
+            aof.append_raw(&snapshot(&self.dbs, 0));
+            aof.append(&Logged::first(args_of(b"EXEC")));
         }
 
         let limit = self.config.backlog_size;
         self.backlog = Some(Backlog::new(history, term, offset, limit));
         self.adopt_term(term);
         // Nothing of the old data may be left in a file being written.
-        self.follow_file_copies(&[args_of(b"FLUSHALL")]);
+        self.follow_file_copies(&[Logged::first(args_of(b"FLUSHALL"))]);
 
         // Taking all this in may have been long.
         if let Some(group) = &mut self.group {
@@ -574,7 +579,15 @@ impl Store {
     }
 
     fn apply_one(&mut self, args: Args) {
-        if let [name, channel, message] = args.as_slice() {
+        let command = match Logged::parse(args) {
+            Ok(command) => command,
+            Err(e) => {
+                eprintln!("mq-kv: the primary sent a failing command: {e}");
+                return;
+            }
+        };
+
+        if let [name, channel, message] = command.args.as_slice() {
             match table::lookup(name).map(|s| s.command) {
                 Some(Command::PubSub(PubSubCmd::Publish)) => {
                     self.pubsub.publish(channel, message);
@@ -593,17 +606,16 @@ impl Store {
         };
 
         let loading = upstream.loading.is_some();
-        let db = upstream.loading.as_mut().unwrap_or(&mut self.db);
+        let dbs = upstream.loading.as_mut().unwrap_or(&mut self.dbs);
         let mut log = Log::default();
-        // No clock: the primary decides what has expired.
-        let mut ctx = Context::replaying(db, &mut log);
 
-        match command::execute(&mut ctx, &args) {
+        // No clock: the primary decides what has expired.
+        match command::replay(dbs, &mut log, &command) {
             Reply::Error(e) => eprintln!("mq-kv: the primary sent a failing command: {e}"),
             _ if !loading => {
-                self.append(&args);
-                self.follow_file_copies(std::slice::from_ref(&args));
-                self.mark_watched(&args);
+                self.append(&command);
+                self.follow_file_copies(std::slice::from_ref(&command));
+                self.mark_watched(&command);
             }
             _ => {}
         }

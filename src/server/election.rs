@@ -10,6 +10,7 @@
 //! than the lease of `quorum.rs`, so an old primary has stopped answering before
 //! there can be a new one.
 
+use crate::command::Logged;
 use crate::position::{Offset, Term};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -291,7 +292,7 @@ impl Store {
         group.announced = None;
         // Something of this term, so that a replica that has the older data but does
         // not know yet that it is of this term does not count as having it.
-        self.propagate(&vec![b"PING".to_vec()]);
+        self.propagate(&Logged::first(vec![b"PING".to_vec()]));
         // Until a majority has all of it, some of this data may be only here.
         self.confirm_loaded_data();
         eprintln!("mq-kv: primary of term {}", self.terms.data);

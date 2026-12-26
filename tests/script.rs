@@ -34,7 +34,7 @@ impl Session {
         self.log
             .commands()
             .iter()
-            .map(|c| String::from_utf8_lossy(&c.join(&b' ')).into_owned())
+            .map(|c| String::from_utf8_lossy(&c.args.join(&b' ')).into_owned())
             .collect()
     }
 }

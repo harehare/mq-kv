@@ -8,9 +8,10 @@ use std::time::Instant;
 
 use super::session::Blocked;
 use super::{ClientId, Store};
-use crate::command::table::{self, Command, ListCmd, Spec, StreamCmd};
+use crate::command::Logged;
+use crate::command::table::{self, Command, KeyCmd, ListCmd, Spec, StreamCmd};
 use crate::command::{self, Timeout};
-use crate::db::{Bytes, Value};
+use crate::db::{Bytes, DbIndex, Value};
 use crate::resp::{Args, Reply};
 
 /// Who waits for which key, and what they are owed.
@@ -22,7 +23,7 @@ pub(super) struct Blocking {
     /// not look at every client each time round.
     pub(super) deadlines: BTreeSet<(Instant, ClientId)>,
     /// Keys written since waiters were last served.
-    ready: VecDeque<Bytes>,
+    ready: VecDeque<(DbIndex, Bytes)>,
     /// Replies not yet handed to their connections.
     pub(super) replies: Vec<(ClientId, Reply)>,
     /// For those of `replies` that must wait for replicas, the offset.
@@ -38,18 +39,28 @@ impl Blocking {
     }
 
     /// Notes the keys a logged command wrote.
-    pub fn notice(&mut self, command: &[Bytes]) {
+    pub fn notice(&mut self, command: &Logged) {
         if self.waiting.is_empty() {
             return;
         }
 
-        let Some(spec) = command.first().and_then(|name| table::lookup(name)) else {
+        let Some(spec) = command.args.first().and_then(|name| table::lookup(name)) else {
             return;
         };
 
-        for key in spec.keys(command) {
+        // Any key waited for may be there after an exchange.
+        if spec.command == Command::Keys(KeyCmd::Swapdb) {
+            for db in command.args[1..].iter().filter_map(|n| DbIndex::parse(n)) {
+                let keys = self.waiting.keys().map(|key| (db, key.clone()));
+                self.ready.extend(keys);
+            }
+
+            return;
+        }
+
+        for (db, key) in command.keys(spec) {
             if self.waiting.contains_key(key) {
-                self.ready.push_back(key.to_vec());
+                self.ready.push_back((db, key.to_vec()));
             }
         }
     }
@@ -84,7 +95,7 @@ impl Store {
         timeout: Timeout,
         empty: Reply,
     ) {
-        command::settle(&self.db, spec.command, &mut args);
+        command::settle(&self.dbs[self.db_of(id)], spec.command, &mut args);
         let keys = sources(&spec, &args);
 
         let Some(session) = self.sessions.get_mut(&id) else {
@@ -139,13 +150,15 @@ impl Store {
     /// Runs the commands of those waiting for keys that were written.
     pub(super) fn serve_blocked(&mut self) {
         // Serving a move writes another key, which is then ready in turn.
-        while let Some(key) = self.blocking.ready.pop_front() {
+        while let Some((db, key)) = self.blocking.ready.pop_front() {
             let Some(queue) = self.blocking.waiting.get(&key) else {
                 continue;
             };
 
             for id in queue.clone() {
-                self.try_serve(id, &key);
+                if self.db_of(id) == db {
+                    self.try_serve(id, &key);
+                }
             }
         }
     }
@@ -157,7 +170,8 @@ impl Store {
 
         // A key of another type is not an error for a waiter: it goes on waiting.
         let command = blocked.spec.command;
-        let wanted = match self.db.value(key) {
+        let db = self.db_of(id);
+        let wanted = match self.dbs[db].value(key) {
             Some(Value::List(_)) => matches!(command, Command::List(_)),
             Some(Value::ZSet(_)) => matches!(command, Command::ZSet(_)),
             Some(Value::Stream(_)) => matches!(command, Command::Stream(_)),
@@ -176,7 +190,7 @@ impl Store {
 
         let reply = match self.check_access(id, &spec, &args) {
             Ok(()) => {
-                let reply = self.run_on_data(spec.command, &args);
+                let reply = self.run_on_data(db, spec.command, &args);
                 self.shaped(id, spec.command, &args, reply)
             }
             Err(refused) => refused,

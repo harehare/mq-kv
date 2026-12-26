@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::command::table::{COMMANDS, Command, ConnectionCmd, ServerCmd, Spec};
+use crate::db::DbIndex;
 use crate::db::now_ms;
 
 /// Arguments and bytes per argument kept in the slow log.
@@ -111,10 +112,16 @@ fn secret_from(command: Command, args: &[Vec<u8>]) -> usize {
 }
 
 /// The line `MONITOR` shows for a command.
-pub fn monitor_line(micros: u128, addr: &str, spec: &Spec, args: &[Vec<u8>]) -> String {
+pub fn monitor_line(
+    micros: u128,
+    db: DbIndex,
+    addr: &str,
+    spec: &Spec,
+    args: &[Vec<u8>],
+) -> String {
     let secret = secret_from(spec.command, args);
     let mut line = format!(
-        "{}.{:06} [0 {addr}]",
+        "{}.{:06} [{db} {addr}]",
         micros / 1_000_000,
         micros % 1_000_000
     );

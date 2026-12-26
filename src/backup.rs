@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::aof::snapshot;
-use crate::db::Db;
+use crate::db::Databases;
 use crate::writer::FileWriter;
 
 fn temp_of(path: &Path) -> PathBuf {
@@ -105,12 +105,12 @@ impl Backups {
         Ok((dir, path))
     }
 
-    /// Copies `db` as it is now, returning once it is on disk.
-    pub fn save(&mut self, db: &Db, now: u64) -> io::Result<()> {
+    /// Copies `dbs` as they are now, returning once it is on disk.
+    pub fn save(&mut self, dbs: &Databases, now: u64) -> io::Result<()> {
         let (dir, path) = self.target(now)?;
         self.started = now;
         let outcome = std::fs::create_dir_all(&dir)
-            .and_then(|()| write_private(&path, &snapshot(db, now)))
+            .and_then(|()| write_private(&path, &snapshot(dbs, now)))
             .and_then(|()| prune(&dir, self.keep));
         self.finish(outcome.as_ref().err());
         outcome

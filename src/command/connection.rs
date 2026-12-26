@@ -21,6 +21,7 @@ pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
             _ => Err(Error::Arity),
         },
         ConnectionCmd::Hello => hello(args),
+        // The server handles SELECT itself. Without one there is only database 0.
         ConnectionCmd::Select => match args {
             [_, db] if db == b"0" => Ok(Reply::ok()),
             _ => Err(Error::Other("ERR DB index is out of range")),

@@ -18,9 +18,13 @@ impl Store {
 
     fn clients_info(&self) -> String {
         format!(
-            "connected_clients:{}\r\nmaxclients:{}\r\n",
+            "connected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{}\r\n",
             self.sessions.len() - self.replicas.len(),
-            self.config.max_clients
+            self.config.max_clients,
+            self.sessions
+                .values()
+                .filter(|s| s.blocked.is_some())
+                .count(),
         )
     }
 
@@ -68,7 +72,7 @@ impl Store {
             self.stats.connections,
             self.stats.rejected,
             self.stats.commands,
-            self.db.expired,
+            self.dbs.iter().map(|(_, db)| db.expired).sum::<u64>(),
             self.stats.evicted,
             self.stats.sync_full,
             self.stats.sync_partial
@@ -89,10 +93,14 @@ impl Store {
     }
 
     fn keyspace_info(&self) -> String {
-        match self.db.dict.len() {
-            0 => String::new(),
-            keys => format!("db0:keys={keys},expires={}\r\n", self.db.expires.len()),
-        }
+        self.dbs
+            .iter()
+            .filter(|(_, db)| !db.dict.is_empty())
+            .map(|(i, db)| {
+                let (keys, expires) = (db.dict.len(), db.expires.len());
+                format!("db{i}:keys={keys},expires={expires}\r\n")
+            })
+            .collect()
     }
 
     /// `section` limits the output; command statistics appear only on request.

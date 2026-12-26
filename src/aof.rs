@@ -2,7 +2,7 @@
 
 mod rewrite;
 
-pub(crate) use rewrite::write_value;
+pub(crate) use rewrite::{Sink, write_value};
 
 use crate::position::{HistoryId, LogPos, Offset, Term};
 use std::fs::{File, OpenOptions};
@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 pub use rewrite::{snapshot, write_entry};
 
 use crate::command::table::{self, Command, TransactionCmd};
-use crate::command::{self, Context, Log};
-use crate::db::Db;
-use crate::resp::{self, Args, Reply};
+use crate::command::{self, Log, Logged};
+use crate::db::Databases;
+use crate::resp::{self, Reply};
 use crate::writer::FileWriter;
 
 /// When appended commands reach the disk.
@@ -153,11 +153,10 @@ fn corrupt(what: &str, offset: usize) -> io::Error {
     )
 }
 
-fn apply(db: &mut Db, args: &Args, offset: usize) -> io::Result<()> {
+fn apply(dbs: &mut Databases, logged: &Logged, offset: usize) -> io::Result<()> {
     let mut log = Log::default();
-    let mut ctx = Context::replaying(db, &mut log);
 
-    match command::execute(&mut ctx, args) {
+    match command::replay(dbs, &mut log, logged) {
         Reply::Error(e) => Err(corrupt(&e, offset)),
         _ => Ok(()),
     }
@@ -166,12 +165,12 @@ fn apply(db: &mut Db, args: &Args, offset: usize) -> io::Result<()> {
 /// A transaction read so far, waiting for its `EXEC`.
 struct Open {
     start: usize,
-    commands: Vec<(usize, Args)>,
+    commands: Vec<(usize, Logged)>,
 }
 
-/// Applies `data` to `db`, returning the length of its whole commands and
+/// Applies `data` to `dbs`, returning the length of its whole commands and
 /// transactions.
-fn replay(db: &mut Db, data: &[u8]) -> io::Result<usize> {
+fn replay(dbs: &mut Databases, data: &[u8]) -> io::Result<usize> {
     let mut used = 0;
     let mut open: Option<Open> = None;
 
@@ -188,7 +187,9 @@ fn replay(db: &mut Db, data: &[u8]) -> io::Result<usize> {
             Err(resp::ProtocolError(e)) => return Err(corrupt(e, used)),
         };
 
-        match table::lookup(&args[0]).map(|spec| spec.command) {
+        let logged = Logged::parse(args).map_err(|e| corrupt(e, used))?;
+
+        match table::lookup(&logged.args[0]).map(|spec| spec.command) {
             Some(Command::Transaction(TransactionCmd::Multi)) => {
                 if open.is_some() {
                     return Err(corrupt("nested MULTI", used));
@@ -205,12 +206,12 @@ fn replay(db: &mut Db, data: &[u8]) -> io::Result<usize> {
                 };
 
                 for (offset, command) in &transaction.commands {
-                    apply(db, command, *offset)?;
+                    apply(dbs, command, *offset)?;
                 }
             }
             _ => match &mut open {
-                Some(transaction) => transaction.commands.push((used, args)),
-                None => apply(db, &args, used)?,
+                Some(transaction) => transaction.commands.push((used, logged)),
+                None => apply(dbs, &logged, used)?,
             },
         }
 
@@ -222,8 +223,8 @@ fn replay(db: &mut Db, data: &[u8]) -> io::Result<usize> {
 }
 
 impl Aof {
-    /// Loads `path` into `db`, drops a truncated tail and opens it for appending.
-    pub fn open(path: &Path, policy: Fsync, db: &mut Db) -> io::Result<Self> {
+    /// Loads `path` into `dbs`, drops a truncated tail and opens it for appending.
+    pub fn open(path: &Path, policy: Fsync, dbs: &mut Databases) -> io::Result<Self> {
         let lock = options().open(sibling(path, ".lock"))?;
         lock.try_lock()
             .map_err(|e| io::Error::other(format!("cannot lock AOF: {e}")))?;
@@ -239,7 +240,7 @@ impl Aof {
 
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
-        let good = replay(db, &data)?;
+        let good = replay(dbs, &data)?;
 
         if good < data.len() {
             eprintln!(
@@ -384,9 +385,9 @@ impl Aof {
     }
 
     /// Queues a command to be written.
-    pub fn append(&mut self, command: &Args) {
+    pub fn append(&mut self, command: &Logged) {
         let start = self.pending.len();
-        resp::encode_command(command, &mut self.pending);
+        command.encode(&mut self.pending);
 
         if let Some(since) = self.rewriting.as_mut().and_then(|r| r.since.as_mut()) {
             since.extend_from_slice(&self.pending[start..]);
@@ -484,11 +485,11 @@ impl Aof {
             && self.failed_at.is_none_or(|t| t.elapsed() >= RETRY_AFTER)
     }
 
-    /// Rewrites the file from `db` as it is now, all at once.
+    /// Rewrites the file from `dbs` as it is now, all at once.
     /// The caller has checked that no rewrite is running.
-    pub fn start_rewrite(&mut self, db: &Db, now: u64) {
+    pub fn start_rewrite(&mut self, dbs: &Databases, now: u64) {
         self.begin_rewrite();
-        self.write_rewrite(snapshot(db, now));
+        self.write_rewrite(snapshot(dbs, now));
         self.end_rewrite();
     }
 

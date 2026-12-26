@@ -3,11 +3,14 @@
 
 use super::Store;
 use crate::command::table::GeoCmd as G;
+use crate::command::table::KeyCmd;
 use crate::command::table::{
     BitCmd as B, Command, GroupVerb, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md,
     MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
 };
+use crate::command::{CopyArgs, Logged, Removal};
 use crate::db::Bytes;
+use crate::db::DbIndex;
 use crate::resp::{Args, Reply};
 
 /// Which channels to publish on.
@@ -440,7 +443,7 @@ fn events<'a>(
 }
 
 impl Store {
-    fn publish_event(&mut self, class: u16, name: &str, key: &[u8]) {
+    fn publish_event(&mut self, db: DbIndex, class: u16, name: &str, key: &[u8]) {
         let flags = self.config.notify;
 
         if flags & class == 0 {
@@ -448,32 +451,41 @@ impl Store {
         }
 
         if flags & KEYSPACE != 0 {
-            let channel = [b"__keyspace@0__:", key].concat();
+            let mut channel = format!("__keyspace@{db}__:").into_bytes();
+            channel.extend_from_slice(key);
             self.pubsub.publish(&channel, name.as_bytes());
         }
 
         if flags & KEYEVENT != 0 {
-            let channel = format!("__keyevent@0__:{name}");
+            let channel = format!("__keyevent@{db}__:{name}");
             self.pubsub.publish(channel.as_bytes(), key);
         }
     }
 
     /// Announces the keys and fields found to have expired, or evicted.
     pub(super) fn publish_removals(&mut self) {
-        for (class, name, key) in self.log.take_removals() {
-            self.publish_event(class, name, &key);
+        for removal in self.log.take_removals() {
+            self.publish_event(removal.db, removal.class, removal.name, &removal.key);
         }
     }
 
     /// Announces what `command` did, given what it added to the log.
-    pub(super) fn notify(&mut self, command: Command, args: &[Bytes], reply: &Reply, from: usize) {
+    pub(super) fn notify(
+        &mut self,
+        db: DbIndex,
+        command: Command,
+        args: &[Bytes],
+        reply: &Reply,
+        from: usize,
+    ) {
         let to = self.log.commands().len();
-        self.notify_logged(command, args, reply, from..to);
+        self.notify_logged(db, command, args, reply, from..to);
     }
 
     /// Like `notify`, for a command whose changes are `logged` in the log.
     pub(super) fn notify_logged(
         &mut self,
+        db: DbIndex,
         command: Command,
         args: &[Bytes],
         reply: &Reply,
@@ -487,12 +499,8 @@ impl Store {
         let expiries = self.log.removals();
         let changes: Vec<Args> = self.log.commands()[logged]
             .iter()
-            .filter(|c| {
-                !expiries
-                    .iter()
-                    .any(|(_, name, key)| is_removal(c, name, key))
-            })
-            .cloned()
+            .filter(|c| !expiries.iter().any(|removal| is_removal(c, removal)))
+            .map(|c| c.args.clone())
             .collect();
         self.publish_removals();
 
@@ -500,25 +508,51 @@ impl Store {
             return;
         }
 
-        let (events, emptied) = events(command, args, reply, &changes);
-        self.publish_all(events, emptied);
+        match command {
+            // These two reach into another database.
+            Command::Keys(KeyCmd::Move) => {
+                if let [_, key, to] = args
+                    && let Some(to) = DbIndex::parse(to)
+                {
+                    self.publish_event(db, GENERIC, "move_from", key);
+                    self.publish_event(to, GENERIC, "move_to", key);
+                }
+            }
+            Command::Keys(KeyCmd::Copy) => {
+                if let Ok(copy) = CopyArgs::parse(args) {
+                    let to = copy.db.unwrap_or(db);
+                    self.publish_event(to, GENERIC, "copy_to", copy.to);
+                }
+            }
+            _ => {
+                let (events, emptied) = events(command, args, reply, &changes);
+                self.publish_all(db, events, emptied);
+            }
+        }
     }
 
-    fn publish_all(&mut self, events: Vec<Event>, emptied: Option<&[u8]>) {
+    fn publish_all(&mut self, db: DbIndex, events: Vec<Event>, emptied: Option<&[u8]>) {
         for e in events {
-            self.publish_event(e.class, e.name, &e.key);
+            self.publish_event(db, e.class, e.name, &e.key);
         }
 
         if let Some(key) = emptied
-            && self.db.value(key).is_none()
+            && self.dbs[db].value(key).is_none()
         {
-            self.publish_event(GENERIC, "del", key);
+            self.publish_event(db, GENERIC, "del", key);
         }
     }
 }
 
-/// Whether `command` is the logged form of the expiry `name` of `key`.
-fn is_removal(command: &Args, name: &str, key: &[u8]) -> bool {
-    let logged_as: &[u8] = if name == "hexpired" { b"HDEL" } else { b"DEL" };
-    command.len() > 1 && command[0] == logged_as && command[1] == key
+/// Whether `command` is the logged form of the expiry `removal`.
+fn is_removal(command: &Logged, removal: &Removal) -> bool {
+    let logged_as: &[u8] = if removal.name == "hexpired" {
+        b"HDEL"
+    } else {
+        b"DEL"
+    };
+    command.db == removal.db
+        && command.args.len() > 1
+        && command.args[0] == logged_as
+        && command.args[1] == removal.key
 }

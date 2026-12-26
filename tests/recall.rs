@@ -126,5 +126,5 @@ fn a_full_memory_forgets_the_weakest_note() {
         s.run(&["MEM.LEN", "m"]),
         Reply::Int(mq_kv::recall::MAX_ENTRIES as i64)
     );
-    assert_eq!(s.log.commands()[1][0], b"MEM.DEL");
+    assert_eq!(s.log.commands()[1].args[0], b"MEM.DEL");
 }

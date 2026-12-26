@@ -4,21 +4,36 @@ use crate::time::UnixMillis;
 use std::collections::BTreeSet;
 
 use crate::command::table::GroupVerb;
-use crate::command::{claim_command, entries_read};
-use crate::db::{Bytes, Db, Object, Value};
-use crate::resp;
+use crate::command::{claim_command, encode_in, entries_read};
+use crate::db::{Bytes, Databases, Db, DbIndex, Object, Value};
 use crate::stream::{Stream, StreamId};
 
 /// Elements per command, so that no command grows without bound.
 const BATCH: usize = 64;
 
-fn command(out: &mut Vec<u8>, name: &str, key: &[u8], rest: Vec<Bytes>) {
-    let mut args = vec![name.as_bytes().to_vec(), key.to_vec()];
-    args.extend(rest);
-    resp::encode_command(&args, out);
+/// Where the commands go, and the database they are for.
+pub(crate) struct Sink<'a> {
+    out: &'a mut Vec<u8>,
+    db: DbIndex,
 }
 
-fn batched<I>(out: &mut Vec<u8>, name: &str, key: &[u8], mut items: I)
+impl<'a> Sink<'a> {
+    pub(crate) fn new(out: &'a mut Vec<u8>, db: DbIndex) -> Self {
+        Self { out, db }
+    }
+
+    fn push(&mut self, args: &[Bytes]) {
+        encode_in(self.db, args, self.out);
+    }
+}
+
+fn command(out: &mut Sink, name: &str, key: &[u8], rest: Vec<Bytes>) {
+    let mut args = vec![name.as_bytes().to_vec(), key.to_vec()];
+    args.extend(rest);
+    out.push(&args);
+}
+
+fn batched<I>(out: &mut Sink, name: &str, key: &[u8], mut items: I)
 where
     I: Iterator<Item = [Option<Bytes>; 2]>,
 {
@@ -36,19 +51,26 @@ where
 /// Adds what recreates one key. Those already expired at `now` are left out. Any
 /// later command that touches one is preceded by a `DEL` in the log, so replay
 /// agrees.
-pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now: u64) {
+pub fn write_entry(
+    out: &mut Vec<u8>,
+    index: DbIndex,
+    db: &Db,
+    key: &[u8],
+    object: &Object,
+    now: u64,
+) {
     let expiry = db.expires.peek(key).copied();
 
     if expiry.is_some_and(|at| at.is_due(now)) {
         return;
     }
 
-    write_value(out, key, &object.value, expiry, now);
+    write_value(&mut Sink::new(out, index), key, &object.value, expiry, now);
 }
 
 /// Adds what recreates `value` as `key`, expiring at `expiry`.
 pub(crate) fn write_value(
-    out: &mut Vec<u8>,
+    out: &mut Sink,
     key: &[u8],
     value: &Value,
     expiry: Option<UnixMillis>,
@@ -70,7 +92,7 @@ pub(crate) fn write_value(
         Value::Stream(stream) => write_stream(out, key, stream),
         Value::Memory(m) => {
             for args in crate::command::dump_memory(key, m, now) {
-                resp::encode_command(&args, out);
+                out.push(&args);
             }
         }
         Value::Markdown(d) => command(out, "MD.SET", key, vec![d.source().as_bytes().to_vec()]),
@@ -114,7 +136,7 @@ pub(crate) fn write_value(
 }
 
 /// Adds what recreates a stream, its groups and its counters.
-fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
+fn write_stream(out: &mut Sink, key: &[u8], stream: &Stream) {
     let log = &stream.log;
     let text = |id: StreamId| id.to_string().into_bytes();
     // Deleted entries that are still pending: they are added to be claimed, and
@@ -149,14 +171,14 @@ fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
         command(out, "XADD", key, rest.map(<[u8]>::to_vec).to_vec());
     }
 
-    let group_command = |out: &mut Vec<u8>, verb: GroupVerb, rest: &[&[u8]]| {
+    let group_command = |out: &mut Sink, verb: GroupVerb, rest: &[&[u8]]| {
         let mut args = vec![
             b"XGROUP".to_vec(),
             verb.name().as_bytes().to_vec(),
             key.to_vec(),
         ];
         args.extend(rest.iter().map(|a| a.to_vec()));
-        resp::encode_command(&args, out);
+        out.push(&args);
     };
 
     for (name, group) in &stream.groups {
@@ -171,7 +193,7 @@ fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
         for (&id, pending) in group.pending() {
             let (consumer, at) = (&pending.consumer, pending.delivered_at);
             let claim = claim_command(key, name, consumer, id, at, pending.deliveries);
-            resp::encode_command(&claim, out);
+            out.push(&claim);
         }
     }
 
@@ -192,12 +214,14 @@ fn write_stream(out: &mut Vec<u8>, key: &[u8], stream: &Stream) {
     command(out, "XSETID", key, counters);
 }
 
-/// All keys, as `write_entry` has them.
-pub fn snapshot(db: &Db, now: u64) -> Vec<u8> {
+/// All keys of every database, as `write_entry` has them.
+pub fn snapshot(dbs: &Databases, now: u64) -> Vec<u8> {
     let mut out = Vec::new();
 
-    for (key, object) in db.dict.iter() {
-        write_entry(&mut out, db, key, object, now);
+    for (index, db) in dbs.iter() {
+        for (key, object) in db.dict.iter() {
+            write_entry(&mut out, index, db, key, object, now);
+        }
     }
 
     out

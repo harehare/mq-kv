@@ -1,0 +1,127 @@
+//! The commands that reach past one database. Every other command is given the
+//! one it works on and knows of no more.
+
+use super::keys::{self, CopyArgs};
+use super::table::{Command, KeyCmd};
+use super::{Context, Error, Log, Result, run};
+use crate::db::{Bytes, Databases, DbIndex};
+use crate::resp::Reply;
+
+/// Runs a command for a client that is in the database `at`. The number of
+/// arguments has been checked.
+pub fn run_in(
+    dbs: &mut Databases,
+    at: DbIndex,
+    now: u64,
+    log: &mut Log,
+    command: Command,
+    args: &[Bytes],
+) -> Reply {
+    log.set_db(at);
+    let result = match command {
+        Command::Keys(KeyCmd::Flushall) => Ok(flush_all(dbs, log, args)),
+        Command::Keys(KeyCmd::Swapdb) => swap(dbs, log, args),
+        Command::Keys(KeyCmd::Move) => move_key(dbs, at, now, log, args),
+        Command::Keys(KeyCmd::Copy) => copy(dbs, at, now, log, args),
+        _ => return run(&mut Context::new(&mut dbs[at], now, log), command, args),
+    };
+
+    result.unwrap_or_else(|e| Reply::Error(e.message().into()))
+}
+
+fn flush_all(dbs: &mut Databases, log: &mut Log, args: &[Bytes]) -> Reply {
+    dbs.clear();
+    // Of no database in particular.
+    log.set_db(DbIndex::FIRST);
+    log.verbatim(args);
+    Reply::ok()
+}
+
+fn swap(dbs: &mut Databases, log: &mut Log, args: &[Bytes]) -> Result {
+    let [_, a, b] = args else {
+        return Err(Error::Arity);
+    };
+    let a = DbIndex::parse(a).ok_or(Error::Other("ERR invalid first DB index"))?;
+    let b = DbIndex::parse(b).ok_or(Error::Other("ERR invalid second DB index"))?;
+
+    if a != b {
+        dbs.swap(a, b);
+        log.set_db(DbIndex::FIRST);
+        log.verbatim(args);
+    }
+
+    Ok(Reply::ok())
+}
+
+/// The database numbered by `arg`.
+fn database(arg: &[u8]) -> std::result::Result<DbIndex, Error> {
+    let n = super::parse_int(arg)?;
+    DbIndex::new(n).ok_or(Error::Other("ERR DB index is out of range"))
+}
+
+/// Removes `key` of `db` if its time has passed, logging that there.
+fn expire(dbs: &mut Databases, db: DbIndex, now: u64, log: &mut Log, key: &[u8]) {
+    log.set_db(db);
+    Context::new(&mut dbs[db], now, log).expire_if_due(key);
+}
+
+/// `MOVE key db`
+fn move_key(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[Bytes]) -> Result {
+    let [_, key, to] = args else {
+        return Err(Error::Arity);
+    };
+    let to = database(to)?;
+
+    if to == at {
+        return Err(Error::Other(
+            "ERR source and destination objects are the same",
+        ));
+    }
+
+    expire(dbs, to, now, log, key);
+    expire(dbs, at, now, log, key);
+
+    if dbs[to].value(key).is_some() {
+        return Ok(Reply::Int(0));
+    }
+
+    let expiry = dbs[at].expires.peek(key.as_slice()).copied();
+    let Some(value) = dbs[at].remove(key) else {
+        return Ok(Reply::Int(0));
+    };
+    dbs[to].set(key, value, now);
+
+    if let Some(expiry) = expiry {
+        dbs[to].expires.insert(key, expiry);
+    }
+
+    log.verbatim(args);
+    Ok(Reply::Int(1))
+}
+
+/// `COPY source destination [DB db] [REPLACE]`
+fn copy(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[Bytes]) -> Result {
+    let wanted = CopyArgs::parse(args)?;
+    let to = wanted.db.unwrap_or(at);
+
+    if to == at && wanted.from == wanted.to {
+        return Err(Error::Other(
+            "ERR source and destination objects are the same",
+        ));
+    }
+
+    expire(dbs, to, now, log, wanted.to);
+    expire(dbs, at, now, log, wanted.from);
+
+    if !wanted.replace && dbs[to].value(wanted.to).is_some() {
+        return Ok(Reply::Int(0));
+    }
+
+    let Some(value) = dbs[at].value(wanted.from).cloned() else {
+        return Ok(Reply::Int(0));
+    };
+    let expiry = dbs[at].expires.peek(wanted.from.as_slice()).copied();
+    keys::put(&mut dbs[to], wanted.to, value, expiry, now);
+    log.verbatim(args);
+    Ok(Reply::Int(1))
+}
