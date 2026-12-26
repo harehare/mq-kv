@@ -434,6 +434,11 @@ fn read(ctx: &mut Context, args: &[Bytes]) -> Result {
 }
 
 fn delete(ctx: &mut Context, args: &[Bytes], key: &[u8], ids: &[Bytes]) -> Result {
+    // Without a stream, the IDs are not looked at.
+    if typed!(ctx, key, Stream).is_none() {
+        return Ok(Reply::Int(0));
+    }
+
     let ids = ids
         .iter()
         .map(|id| parse_id(id))
@@ -452,6 +457,13 @@ fn delete(ctx: &mut Context, args: &[Bytes], key: &[u8], ids: &[Bytes]) -> Resul
 
 /// `XTRIM key MAXLEN|MINID [=|~] threshold [LIMIT count]`
 fn trim(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
+    // `LIMIT` may also come first.
+    let options = match options {
+        [word, limit, trim @ ..] if word.eq_ignore_ascii_case(b"LIMIT") && !trim.is_empty() => {
+            &[trim, &[word.clone(), limit.clone()]].concat()
+        }
+        _ => options,
+    };
     let Some((trim, [])) = parse_trim(options)? else {
         return Err(Error::Syntax);
     };

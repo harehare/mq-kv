@@ -505,6 +505,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         )),
         (C::Hscan, [_, key, cursor, options @ ..]) => {
             let hash = typed!(ctx, key, Hash);
+            let options = ScanArgs::wanted(options, hash.is_some());
             Ok(
                 ScanArgs::parse_with(cursor, options, Some(b"NOVALUES"))?.run::<Field>(
                     |cursor, count, visit| hash.map_or(0, |h| h.scan(cursor, count, visit)),

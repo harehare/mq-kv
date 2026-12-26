@@ -268,18 +268,18 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
         (C::Lpos, [_, key, item, options @ ..]) => position(ctx, key, item, options),
         (C::Llen, [_, key]) => Ok(Reply::count(typed!(ctx, key, List).map_or(0, |l| l.len()))),
         (C::Lindex, [_, key, index]) => {
+            // Without a list, the index is not looked at.
+            let Some(list) = typed!(ctx, key, List) else {
+                return Ok(Reply::Null);
+            };
             let index = parse_int(index)?;
-            Ok(typed!(ctx, key, List)
-                .and_then(|l| {
-                    let i = if index < 0 {
-                        index + l.len() as i64
-                    } else {
-                        index
-                    };
-
-                    l.get(usize::try_from(i).ok()?)
-                })
-                .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec())))
+            let index = if index < 0 {
+                index + list.len() as i64
+            } else {
+                index
+            };
+            let item = usize::try_from(index).ok().and_then(|i| list.get(i));
+            Ok(item.map_or(Reply::Null, |v| Reply::Bulk(v.to_vec())))
         }
         (C::Lrange, [_, key, start, stop]) => {
             let (start, stop) = (parse_int(start)?, parse_int(stop)?);
@@ -316,6 +316,13 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
         // and 0 removes all.
         (C::Lrem, [_, key, count, item]) => {
             let count = parse_int(count)?;
+
+            // Has no positive counterpart. An older log may hold it.
+            if count == i64::MIN && !ctx.is_replaying() {
+                return Err(Error::Other(
+                    "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807",
+                ));
+            }
 
             let Some(list) = typed!(ctx, key, List) else {
                 return Ok(Reply::Int(0));

@@ -266,6 +266,7 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         }
         (C::Sscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, Set);
+            let options = ScanArgs::wanted(options, set.is_some());
             Ok(ScanArgs::parse(cursor, options)?
                 .run::<()>(|cursor, count, visit| set.map_or(0, |s| s.scan(cursor, count, visit))))
         }

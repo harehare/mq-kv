@@ -403,6 +403,12 @@ impl<'a> ScanArgs<'a> {
         Self::parse_with(cursor, options, None)
     }
 
+    /// The options as far as they matter: without a key to scan, only the cursor
+    /// is looked at.
+    pub(crate) fn wanted(options: &'a [Bytes], exists: bool) -> &'a [Bytes] {
+        if exists { options } else { &[] }
+    }
+
     /// Like `parse`, also taking the word that asks for names only.
     pub(crate) fn parse_with(
         cursor: &[u8],

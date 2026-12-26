@@ -480,6 +480,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zpopmax, [_, key, count @ ..]) => pop(ctx, key, count, End::Highest),
         (C::Zscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, ZSet);
+            let options = ScanArgs::wanted(options, set.is_some());
             let scan = ScanArgs::parse_with(cursor, options, Some(b"NOSCORES"))?;
 
             match set {

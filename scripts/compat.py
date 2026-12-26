@@ -2466,6 +2466,36 @@ XRANGE x +1 +2
 XRANGE x (+1 +
 XDEL x +1
 XLEN x
+FLUSHALL
+LINDEX none x
+HSCAN none 0 bad
+HSCAN none x
+SSCAN none 0 COUNT 0
+ZSCAN none 0 bad
+XDEL none bad
+XACK none g bad
+SET s v
+LINDEX s x
+HSCAN s 0 bad
+XDEL s bad
+XACK s g bad
+RPUSH l a b
+LINDEX l x
+LINDEX l -1
+LINDEX l -3
+XADD x 1-1 f v
+XADD x 2-1 f v
+XDEL x bad
+XACK x g bad
+XGROUP CREATE x g 0
+XACK x g bad
+XTRIM x LIMIT 1 MAXLEN ~ 10
+XTRIM x LIMIT 1 MAXLEN 1
+XTRIM x LIMIT 1
+XTRIM x LIMIT x MAXLEN ~ 1
+LREM none -9223372036854775808 a
+LREM l -9223372036854775807 a
+XLEN x
 """.strip().splitlines()
 
 

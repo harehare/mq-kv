@@ -194,6 +194,11 @@ pub(in crate::command::stream) fn acknowledge(
     name: &[u8],
     ids: &[Bytes],
 ) -> Result {
+    // Without the group, the IDs are not looked at.
+    if typed!(ctx, key, Stream).is_none_or(|s| !s.groups.contains_key(name)) {
+        return Ok(Reply::Int(0));
+    }
+
     let ids = ids
         .iter()
         .map(|id| parse_id(id))
