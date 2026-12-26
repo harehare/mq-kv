@@ -953,6 +953,7 @@ name = "mq-kv"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "memchr",
  "mio",
  "mq-lang",
  "mq-markdown",
