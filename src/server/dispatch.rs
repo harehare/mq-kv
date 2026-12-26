@@ -9,7 +9,7 @@ use super::{ClientId, Store, resp3};
 use crate::command;
 use crate::command::script::{self, Gate};
 use crate::command::table::{self, Category, Command, ConnectionCmd, Spec, TransactionCmd};
-use crate::db::{Bytes, DbIndex};
+use crate::db::{Bytes, Databases, Db, DbIndex};
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Entry, LogKind};
 
@@ -20,6 +20,19 @@ const MAX_PREFETCHED: usize = 64;
 
 fn error(message: impl Into<String>) -> Reply {
     Reply::Error(message.into())
+}
+
+/// Loads what `commands` will read in `db`.
+fn prefetch<'a>(db: &Db, commands: impl Iterator<Item = &'a Args>) {
+    let mut keys = Vec::with_capacity(BATCH);
+
+    for args in commands {
+        if let Some(spec) = args.first().and_then(|name| table::lookup(name)) {
+            keys.extend(spec.keys(args).take(MAX_PREFETCHED - keys.len()));
+        }
+    }
+
+    db.prefetch(&keys);
 }
 
 impl Store {
@@ -36,19 +49,23 @@ impl Store {
     /// Loads what commands about to run will read. One alone gains nothing, as
     /// there is nothing to do while waiting.
     pub(super) fn prefetch(&self, id: ClientId, commands: &VecDeque<(Args, usize)>) {
-        if commands.len() < 2 {
-            return;
+        if commands.len() >= 2 {
+            prefetch(&self.dbs[self.db_of(id)], commands.iter().map(|(a, _)| a));
+        }
+    }
+
+    /// Like `prefetch`, for the next of `commands` from the primary, which run in
+    /// `dbs`. Returns how many of them that covers.
+    pub(super) fn prefetch_replayed(&self, dbs: &Databases, commands: &[Args]) -> usize {
+        // Those for other databases name another command, and are passed over.
+        let db = &dbs[DbIndex::FIRST];
+        let next = &commands[..commands.len().min(BATCH)];
+
+        if next.len() >= 2 && db.dict.len() >= self.config.prefetch_from {
+            prefetch(db, next.iter());
         }
 
-        let mut keys = Vec::with_capacity(BATCH);
-
-        for (args, _) in commands {
-            if let Some(spec) = args.first().and_then(|name| table::lookup(name)) {
-                keys.extend(spec.keys(args).take(MAX_PREFETCHED - keys.len()));
-            }
-        }
-
-        self.dbs[self.db_of(id)].prefetch(&keys);
+        next.len()
     }
 
     /// Runs one non-empty command for a client. An error is fatal: the log could

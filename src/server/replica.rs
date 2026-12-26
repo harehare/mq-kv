@@ -350,32 +350,13 @@ impl Store {
                         group.heard_primary();
                     }
 
-                    for args in commands {
-                        // About the stream, not part of it.
-                        if let [name, what, value] = args.as_slice()
-                            && name == b"REPLCONF"
-                            && let Some(value) = parse(value)
-                        {
-                            self.apply_mark(what, value);
-                            continue;
-                        }
+                    let mut commands = commands.into_iter();
 
-                        let Some(upstream) = &mut self.upstream else {
-                            return;
-                        };
-                        let counts = upstream.up;
-
-                        if counts {
-                            let (bytes, quiet) = &mut upstream.unapplied;
-                            *quiet &= is_quiet(&args);
-                            resp::encode_command(&args, bytes);
-                        }
-
-                        self.apply(args);
-
-                        if counts {
-                            self.count_applied();
-                        }
+                    while !commands.as_slice().is_empty() {
+                        let loading = self.upstream.as_ref().and_then(|u| u.loading.as_ref());
+                        let dbs = loading.unwrap_or(&self.dbs);
+                        let ahead = self.prefetch_replayed(dbs, commands.as_slice());
+                        commands.by_ref().take(ahead).for_each(|c| self.receive(c));
                     }
                 }
                 Ok(Event::Disconnected(why)) => {
@@ -396,6 +377,35 @@ impl Store {
         // More may be waiting.
         if let Some(waker) = &self.waker {
             let _ = waker.wake();
+        }
+    }
+
+    /// Applies one command of the stream, and counts it.
+    fn receive(&mut self, args: Args) {
+        // About the stream, not part of it.
+        if let [name, what, value] = args.as_slice()
+            && name == b"REPLCONF"
+            && let Some(value) = parse(value)
+        {
+            self.apply_mark(what, value);
+            return;
+        }
+
+        let Some(upstream) = &mut self.upstream else {
+            return;
+        };
+        let counts = upstream.up;
+
+        if counts {
+            let (bytes, quiet) = &mut upstream.unapplied;
+            *quiet &= is_quiet(&args);
+            resp::encode_command(&args, bytes);
+        }
+
+        self.apply(args);
+
+        if counts {
+            self.count_applied();
         }
     }
 
