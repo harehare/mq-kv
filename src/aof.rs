@@ -146,14 +146,14 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn corrupt(what: &str, offset: usize) -> io::Error {
+fn corrupt(what: &str, offset: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("corrupt AOF at byte {offset}: {what}"),
     )
 }
 
-fn apply(dbs: &mut Databases, logged: &Logged, offset: usize) -> io::Result<()> {
+fn apply(dbs: &mut Databases, logged: &Logged, offset: u64) -> io::Result<()> {
     let mut log = Log::default();
 
     match command::replay(dbs, &mut log, logged) {
@@ -164,45 +164,113 @@ fn apply(dbs: &mut Databases, logged: &Logged, offset: usize) -> io::Result<()> 
 
 /// A transaction read so far, waiting for its `EXEC`.
 struct Open {
-    start: usize,
-    commands: Vec<(usize, Logged)>,
+    start: u64,
+    commands: Vec<(u64, Logged)>,
 }
 
-/// Applies `data` to `dbs`, returning the length of its whole commands and
-/// transactions.
-fn replay(dbs: &mut Databases, data: &[u8]) -> io::Result<usize> {
-    let mut used = 0;
-    let mut open: Option<Open> = None;
+/// How much of a log is read at a time.
+const CHUNK: usize = 1024 * 1024;
 
-    while used < data.len() {
-        if data[used] != b'*' {
-            return Err(corrupt("expected a command", used));
+/// Commands read from a log a part at a time, as all of it may be far larger
+/// than the data it comes to.
+struct Commands<R> {
+    file: R,
+    /// Read and not parsed yet, from `used` on.
+    buffer: Vec<u8>,
+    used: usize,
+    /// Where in the log `buffer` starts.
+    start: u64,
+}
+
+impl<R: Read> Commands<R> {
+    fn new(file: R) -> Self {
+        Self {
+            file,
+            buffer: Vec::new(),
+            used: 0,
+            start: 0,
+        }
+    }
+
+    /// Where the next command starts.
+    fn offset(&self) -> u64 {
+        self.start + self.used as u64
+    }
+
+    /// The next whole command, or `None` at the end or where one is cut short.
+    fn next(&mut self) -> io::Result<Option<Logged>> {
+        loop {
+            let rest = &self.buffer[self.used..];
+            let refuse = |what: &str| corrupt(what, self.offset());
+
+            if rest.first().is_some_and(|&first| first != b'*') {
+                return Err(refuse("expected a command"));
+            }
+
+            match resp::parse(rest) {
+                Ok(Some((args, _))) if args.is_empty() => return Err(refuse("empty command")),
+                Ok(Some((args, length))) => {
+                    let logged = Logged::parse(args).map_err(refuse)?;
+                    self.used += length;
+                    return Ok(Some(logged));
+                }
+                Err(resp::ProtocolError(e)) => return Err(refuse(e)),
+                Ok(None) => {}
+            }
+
+            if !self.fill()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Reads more, unless nothing is left.
+    fn fill(&mut self) -> io::Result<bool> {
+        self.buffer.drain(..self.used);
+        self.start += self.used as u64;
+        self.used = 0;
+
+        // What one large command needs is given back.
+        if self.buffer.len() < CHUNK {
+            self.buffer.shrink_to(2 * CHUNK);
         }
 
-        let (args, n) = match resp::parse(&data[used..]) {
-            Ok(Some((args, n))) if !args.is_empty() => (args, n),
-            Ok(Some(_)) => return Err(corrupt("empty command", used)),
-            // Cut short by a crash mid-write.
-            Ok(None) => break,
-            Err(resp::ProtocolError(e)) => return Err(corrupt(e, used)),
-        };
+        // Twice what there is: it is parsed anew each time.
+        let more = self.buffer.len().max(CHUNK) as u64;
+        let mut part = (&mut self.file).take(more);
+        Ok(part.read_to_end(&mut self.buffer)? > 0)
+    }
+}
 
-        let logged = Logged::parse(args).map_err(|e| corrupt(e, used))?;
+/// Applies `log` to `dbs`, returning the length of its whole commands and
+/// transactions.
+fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<u64> {
+    let mut commands = Commands::new(log);
+    let mut open: Option<Open> = None;
+
+    loop {
+        let offset = commands.offset();
+
+        // At the end, or cut short by a crash mid-write.
+        let Some(logged) = commands.next()? else {
+            // An unfinished transaction is dropped as a whole.
+            return Ok(open.map_or(offset, |transaction| transaction.start));
+        };
 
         match table::lookup(&logged.args[0]).map(|spec| spec.command) {
             Some(Command::Transaction(TransactionCmd::Multi)) => {
                 if open.is_some() {
-                    return Err(corrupt("nested MULTI", used));
+                    return Err(corrupt("nested MULTI", offset));
                 }
 
                 open = Some(Open {
-                    start: used,
+                    start: offset,
                     commands: Vec::new(),
                 });
             }
             Some(Command::Transaction(TransactionCmd::Exec)) => {
                 let Some(transaction) = open.take() else {
-                    return Err(corrupt("EXEC without MULTI", used));
+                    return Err(corrupt("EXEC without MULTI", offset));
                 };
 
                 for (offset, command) in &transaction.commands {
@@ -210,16 +278,11 @@ fn replay(dbs: &mut Databases, data: &[u8]) -> io::Result<usize> {
                 }
             }
             _ => match &mut open {
-                Some(transaction) => transaction.commands.push((used, logged)),
-                None => apply(dbs, &logged, used)?,
+                Some(transaction) => transaction.commands.push((offset, logged)),
+                None => apply(dbs, &logged, offset)?,
             },
         }
-
-        used += n;
     }
-
-    // An unfinished transaction is dropped as a whole.
-    Ok(open.map_or(used, |transaction| transaction.start))
 }
 
 impl Aof {
@@ -238,20 +301,19 @@ impl Aof {
             _ => {}
         }
 
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        let good = replay(dbs, &data)?;
+        let good = replay(dbs, &file)?;
+        let length = file.metadata()?.len();
 
-        if good < data.len() {
+        if good < length {
             eprintln!(
                 "mq-kv: dropping {} bytes of an unfinished command",
-                data.len() - good
+                length - good
             );
-            file.set_len(good as u64)?;
+            file.set_len(good)?;
             file.sync_all()?;
         }
 
-        file.seek(io::SeekFrom::Start(good as u64))?;
+        file.seek(io::SeekFrom::Start(good))?;
         sync_dir(&path)?;
 
         let mut aof = Self {
@@ -262,8 +324,8 @@ impl Aof {
             policy,
             auto: AutoRewrite::default(),
             pending: Vec::new(),
-            size: good as u64,
-            base_size: good as u64,
+            size: good,
+            base_size: good,
             rewriting: None,
             failed_at: None,
             dirty: Arc::default(),
@@ -562,5 +624,93 @@ impl Aof {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbIndex;
+
+    /// A file that gives a few bytes at a time.
+    struct Slow<'a>(&'a [u8], usize);
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let n = buffer.len().min(self.1);
+            self.0.read(&mut buffer[..n])
+        }
+    }
+
+    fn encoded(commands: &[&[&[u8]]]) -> Vec<u8> {
+        let mut log = Vec::new();
+
+        for command in commands {
+            let args: Vec<_> = command.iter().map(|arg| arg.to_vec()).collect();
+            resp::encode_command(&args, &mut log);
+        }
+
+        log
+    }
+
+    #[test]
+    fn a_log_larger_than_what_is_read_at_once() {
+        // Around the size of a part, and several times that.
+        let values: Vec<Vec<u8>> = [0, 1, CHUNK - 40, CHUNK, 5 * CHUNK, 3]
+            .map(|size| vec![b'v'; size])
+            .into();
+        let mut log = Vec::new();
+
+        for value in &values {
+            log.extend(encoded(&[&[b"RPUSH", b"l", value]]));
+        }
+
+        for piece in [4099, CHUNK, usize::MAX] {
+            let mut dbs = Databases::default();
+            assert_eq!(
+                replay(&mut dbs, Slow(&log, piece)).unwrap(),
+                log.len() as u64
+            );
+            let mut commands = Commands::new(Slow(&log, piece));
+
+            for value in &values {
+                assert!(&commands.next().unwrap().unwrap().args[2] == value);
+            }
+
+            assert!(commands.next().unwrap().is_none());
+            assert!(commands.buffer.capacity() <= 2 * CHUNK);
+        }
+    }
+
+    #[test]
+    fn a_log_cut_anywhere_ends_at_the_last_whole_command() {
+        let parts = [
+            encoded(&[&[b"INCR", b"n"]]),
+            encoded(&[&[b"INDB", b"3", b"INCR", b"n"]]),
+            encoded(&[&[b"MULTI"], &[b"INCR", b"n"], &[b"INCR", b"n"], &[b"EXEC"]]),
+            encoded(&[&[b"INCR", b"n"]]),
+        ];
+        let log = parts.concat();
+        let ends: Vec<usize> = (0..=parts.len())
+            .map(|n| parts[..n].concat().len())
+            .collect();
+
+        for cut in 0..=log.len() {
+            let mut dbs = Databases::default();
+            let whole = ends.iter().rposition(|&end| end <= cut).unwrap();
+            let good = replay(&mut dbs, Slow(&log[..cut], 7)).unwrap();
+            assert_eq!(good, ends[whole] as u64);
+            assert_eq!(dbs[DbIndex::FIRST].dict.len(), usize::from(whole > 0));
+        }
+    }
+
+    #[test]
+    fn corruption_is_told_by_its_place_in_the_log() {
+        let mut log = encoded(&[&[b"SET", b"k", &vec![b'v'; 2 * CHUNK]]]);
+        let place = log.len();
+        log.extend(b"nonsense");
+        let error = replay(&mut Databases::default(), Slow(&log, 5000)).unwrap_err();
+        let wanted = format!("corrupt AOF at byte {place}: expected a command");
+        assert_eq!(error.to_string(), wanted);
     }
 }
