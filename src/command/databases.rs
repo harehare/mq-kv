@@ -106,15 +106,11 @@ fn move_key(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[B
         return Ok(Reply::Int(0));
     }
 
-    let expiry = dbs[at].expires.peek(key.as_slice()).copied();
+    let expiry = dbs[at].expiry(key);
     let Some(value) = dbs[at].remove(key) else {
         return Ok(Reply::Int(0));
     };
-    dbs[to].set(key, value, now);
-
-    if let Some(expiry) = expiry {
-        dbs[to].expires.insert(key, expiry);
-    }
+    dbs[to].set_until(key, value, expiry, now);
 
     log.verbatim(args);
     Ok(Reply::Int(1))
@@ -141,7 +137,7 @@ fn copy(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[Bytes
     let Some(value) = dbs[at].value(wanted.from).cloned() else {
         return Ok(Reply::Int(0));
     };
-    let expiry = dbs[at].expires.peek(wanted.from.as_slice()).copied();
+    let expiry = dbs[at].expiry(wanted.from);
     keys::put(&mut dbs[to], wanted.to, value, expiry, now);
     log.verbatim(args);
     Ok(Reply::Int(1))

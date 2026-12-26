@@ -185,7 +185,7 @@ fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
 
     match change {
         ExpiryChange::Remove => {
-            if ctx.db.expires.remove(key.as_slice()).is_some() {
+            if ctx.db.persist(key) {
                 ctx.log.persist(key);
             }
         }
@@ -194,7 +194,7 @@ fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
             ctx.log.del(key);
         }
         ExpiryChange::Set(at) => {
-            ctx.db.expires.insert(key, at);
+            ctx.db.expire_at(key, at);
             ctx.log.expire_at(key, at);
         }
     }
@@ -248,7 +248,7 @@ fn add_float(ctx: &mut Context, key: &Bytes, by: &[u8]) -> Result {
             .set(key, Value::Str(value.as_slice().into()), ctx.now),
     }
 
-    let expire_at = ctx.db.expires.peek(key.as_slice()).copied();
+    let expire_at = ctx.db.expiry(key);
     ctx.log.set(key, &value, expire_at);
     Ok(Reply::Bulk(value))
 }
@@ -437,16 +437,12 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
 
     let expire_at = match options.expiry {
         Expiry::Clear => None,
-        Expiry::Keep => ctx.db.expires.peek(key.as_slice()).copied(),
+        Expiry::Keep => ctx.db.expiry(key),
         Expiry::At(at) => Some(at),
     };
 
-    ctx.db
-        .set(key, Value::Str(value.as_slice().into()), ctx.now);
-
-    if let Some(at) = expire_at {
-        ctx.db.expires.insert(key, at);
-    }
+    let text = Value::Str(value.as_slice().into());
+    ctx.db.set_until(key, text, expire_at, ctx.now);
 
     ctx.log.set(key, value, expire_at);
     Ok(old.unwrap_or_else(Reply::ok))

@@ -241,7 +241,7 @@ fn run<N: Number>(ctx: &mut Context, key: &Bytes, options: &Options) -> Result {
         return unchanged(old);
     };
     let reply = Reply::Array(vec![value.reply()?, applied.reply()?]);
-    let had = ctx.db.expires.peek(key.as_slice()).copied();
+    let had = ctx.db.expiry(key);
     // `ENX` leaves a time that is already set.
     let at = at.filter(|_| !(options.only_first && had.is_some()));
 
@@ -266,11 +266,9 @@ fn run<N: Number>(ctx: &mut Context, key: &Bytes, options: &Options) -> Result {
     ctx.log.set(key, &text, had);
 
     if let Some(at) = at {
-        ctx.db.expires.insert(key, at);
+        ctx.db.expire_at(key, at);
         ctx.log.expire_at(key, at);
-    } else if matches!(options.expiry, Some(Expiry::Persist))
-        && ctx.db.expires.remove(key.as_slice()).is_some()
-    {
+    } else if matches!(options.expiry, Some(Expiry::Persist)) && ctx.db.persist(key) {
         ctx.log.persist(key);
     }
 

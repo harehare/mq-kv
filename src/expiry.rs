@@ -1,0 +1,193 @@
+//! When keys expire. A key is known here by its slot and the hash of its name
+//! alone: the name is in the keyspace already, and can be found there again by
+//! the hash.
+//!
+//! Two keys of one slot with the same hash would share a time. The hash is 64
+//! bits under a random key, so that does not happen by chance, nor can a client
+//! bring it about.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+
+use crate::prefetch::prefetch;
+use crate::slot::{SLOT_BITS, SLOTS, Slot};
+use crate::time::UnixMillis;
+
+/// What stands for a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place {
+    slot: Slot,
+    hash: NonZeroU64,
+}
+
+impl Place {
+    /// That of a name in `slot` which hashes to `hash`.
+    pub fn new(slot: Slot, hash: u64) -> Self {
+        let hash = NonZeroU64::new(hash).unwrap_or(NonZeroU64::MIN);
+        Self { slot, hash }
+    }
+
+    /// The slot of the key.
+    pub fn slot(self) -> Slot {
+        self.slot
+    }
+
+    /// The hash of its name.
+    pub fn hash(self) -> u64 {
+        self.hash.get()
+    }
+}
+
+/// The times of one slot, by the hashes. A tree grows by a node at a time: an
+/// array would be copied whole, and what it leaves behind fits nothing else.
+type Times = BTreeMap<NonZeroU64, UnixMillis>;
+
+/// When keys expire, for those that do.
+#[derive(Default)]
+pub struct Expiries {
+    /// Made at the first insert.
+    slots: Vec<Times>,
+    used: BTreeSet<Slot>,
+    len: usize,
+}
+
+impl Expiries {
+    /// About what one takes, for `MEMORY USAGE`.
+    pub const SIZE: usize = 26;
+
+    /// How many keys expire.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether none does.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// When the key at `place` expires, if it does.
+    pub fn get(&self, place: Place) -> Option<UnixMillis> {
+        let times = self.slots.get(place.slot.index())?;
+        times.get(&place.hash).copied()
+    }
+
+    /// Sets when it expires, returning what was set before.
+    pub fn insert(&mut self, place: Place, at: UnixMillis) -> Option<UnixMillis> {
+        if self.slots.is_empty() {
+            self.slots.resize_with(SLOTS, Times::default);
+        }
+
+        let times = &mut self.slots[place.slot.index()];
+
+        if times.is_empty() {
+            self.used.insert(place.slot);
+        }
+
+        let old = times.insert(place.hash, at);
+        self.len += usize::from(old.is_none());
+        old
+    }
+
+    /// Makes it stay, returning when it would have expired.
+    pub fn remove(&mut self, place: Place) -> Option<UnixMillis> {
+        let times = self.slots.get_mut(place.slot.index())?;
+        let old = times.remove(&place.hash)?;
+        self.len -= 1;
+
+        if times.is_empty() {
+            self.used.remove(&place.slot);
+        }
+
+        Some(old)
+    }
+
+    /// Some key that expires, picked by `random`. Those after a gap are favored.
+    pub fn random(&self, random: u64) -> Option<Place> {
+        let slot = Slot::wrapping(random);
+        let slot = *self.used.range(slot..).next().or(self.used.first())?;
+        // The bits that chose the slot do not choose the hash too.
+        let hash = NonZeroU64::MIN.saturating_add(random >> SLOT_BITS << SLOT_BITS);
+        let times = &self.slots[slot.index()];
+        let (&hash, _) = times.range(hash..).next().or(times.first_key_value())?;
+        Some(Place { slot, hash })
+    }
+
+    /// Up to `count` from the place `from` on, or from the start, and the place
+    /// to go on from unless that was the last. A place keeps its meaning when
+    /// others come and go.
+    pub fn some(
+        &self,
+        from: Option<Place>,
+        count: usize,
+    ) -> (Vec<(Place, UnixMillis)>, Option<Place>) {
+        let from = from.unwrap_or(Place::new(Slot::FIRST, 0));
+        let mut found = self.used.range(from.slot..).flat_map(|&slot| {
+            let first = if slot == from.slot {
+                from.hash
+            } else {
+                NonZeroU64::MIN
+            };
+            let times = self.slots[slot.index()].range(first..);
+            times.map(move |(&hash, &at)| (Place { slot, hash }, at))
+        });
+        let taken = found.by_ref().take(count).collect();
+        (taken, found.next().map(|(place, _)| place))
+    }
+
+    /// Loads what looking up each of `places` reads first.
+    pub fn prefetch(&self, places: &[Place]) {
+        if self.is_empty() {
+            return;
+        }
+
+        for place in places {
+            prefetch(&raw const self.slots[place.slot.index()]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eviction::Rng;
+
+    #[test]
+    fn walking_visits_each_once_and_goes_on_after_changes() {
+        let mut expiries = Expiries::default();
+        let mut rng = Rng::default();
+        let at = UnixMillis::saturating(1);
+        let places: BTreeSet<Place> = (0..3000)
+            .map(|_| Place::new(Slot::wrapping(rng.draw() % 50), rng.draw()))
+            .collect();
+
+        for &place in &places {
+            expiries.insert(place, at);
+        }
+
+        let (mut seen, mut from) = (Vec::new(), None);
+
+        loop {
+            let (some, next) = expiries.some(from, 7);
+            seen.extend(some.iter().map(|&(place, _)| place));
+            // What was seen may go meanwhile, which moves the others.
+            some.iter().step_by(2).for_each(|&(place, _)| {
+                expiries.remove(place);
+            });
+            from = next;
+
+            if from.is_none() {
+                break;
+            }
+        }
+
+        assert!(seen.iter().eq(&places));
+        assert!((0..100).all(|_| places.contains(&expiries.random(rng.draw()).unwrap())));
+
+        for &place in &places {
+            expiries.remove(place);
+        }
+
+        assert!(expiries.is_empty() && expiries.random(5).is_none());
+        assert_eq!(expiries.some(None, 5), (Vec::new(), None));
+    }
+}

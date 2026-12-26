@@ -1,9 +1,11 @@
 //! One table per hash slot, so that a slot's keys can be listed and moved.
 
 use std::collections::BTreeSet;
+use std::hash::RandomState;
 use std::time::{Duration, Instant};
 
-use crate::dict::Dict;
+use crate::dict::{self, Dict};
+use crate::expiry::Place;
 use crate::prefetch::prefetch;
 use crate::slot::{SLOT_BITS, SLOTS, Slot};
 
@@ -14,6 +16,9 @@ pub struct Keyspace<V> {
     used: BTreeSet<Slot>,
     rehashing: BTreeSet<Slot>,
     len: usize,
+    /// One for all slots, so that a name hashes the same whether or not its slot
+    /// has a table.
+    hasher: RandomState,
 }
 
 impl<V> Default for Keyspace<V> {
@@ -24,6 +29,7 @@ impl<V> Default for Keyspace<V> {
             used: BTreeSet::new(),
             rehashing: BTreeSet::new(),
             len: 0,
+            hasher: RandomState::new(),
         }
     }
 }
@@ -54,6 +60,17 @@ impl<V> Keyspace<V> {
         self.slots[slot.index()]
             .as_ref()?
             .random(random >> SLOT_BITS)
+    }
+
+    /// What stands for `key` where its name is not kept.
+    pub fn place(&self, key: &[u8]) -> Place {
+        Place::new(Slot::of(key), dict::hash(&self.hasher, key))
+    }
+
+    /// The key that `place` stands for, if it is there.
+    pub fn name_of(&self, place: Place) -> Option<&[u8]> {
+        let dict = self.slots.get(place.slot().index())?.as_ref()?;
+        dict.name_of(place.hash())
     }
 
     /// Every entry, slot by slot.
@@ -117,7 +134,7 @@ impl<V> Keyspace<V> {
 
     /// The value of `key`, without advancing a rehash.
     pub fn peek(&self, key: &[u8]) -> Option<&V> {
-        // Skips hashing; the expiry table is often empty.
+        // Skips hashing; the table of fields that expire is often empty.
         if self.is_empty() {
             return None;
         }
@@ -142,7 +159,9 @@ impl<V> Keyspace<V> {
             self.slots.resize_with(SLOTS, || None);
         }
 
-        let dict = self.slots[slot.index()].get_or_insert_default();
+        let hasher = &self.hasher;
+        let dict = self.slots[slot.index()]
+            .get_or_insert_with(|| Box::new(Dict::with_hasher(hasher.clone())));
 
         if dict.is_empty() {
             self.used.insert(slot);

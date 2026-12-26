@@ -42,7 +42,7 @@ fn state(db: &mut Db, now: u64) -> BTreeMap<String, String> {
         if kind.contains("none") {
             continue;
         }
-        let ttl = db.expires.peek(&k[..]).copied();
+        let ttl = db.expiry(&k[..]);
         let value = if kind.contains("string") {
             format!("{:?}", run(db, &[b"GET", &k]))
         } else if kind.contains("list") {

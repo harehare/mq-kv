@@ -220,7 +220,7 @@ fn dump(db: &Db) -> Vec<String> {
                 items.sort();
             }
 
-            let expiry = db.expires.peek(key);
+            let expiry = db.expiry(key);
             format!("{} {} {items:?} {expiry:?}", text(key), value.kind().name())
         })
         .collect();

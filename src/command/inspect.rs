@@ -5,6 +5,7 @@ use super::table::InspectCmd;
 use super::{Context, Error, Result, bulks, parse_int};
 use crate::db::{Bytes, Object};
 use crate::entry::Entry;
+use crate::expiry::Expiries;
 use crate::footprint::Samples;
 use crate::resp::Reply;
 
@@ -67,17 +68,17 @@ fn memory(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
         }
         _ => return Err(Error::Syntax),
     };
-    let expires = ctx.db.expires.peek(key).is_some();
+    let expires = ctx.db.expiry(key).is_some();
     let Some(object) = peek(ctx, key) else {
         return Ok(Reply::Null);
     };
     // The entry with the name and value, its share of a bucket, and what the
-    // value holds elsewhere. A key that expires has a second entry.
+    // value holds elsewhere. When it expires is kept apart.
     let slot = size_of::<usize>() + 1;
     let mut size = Entry::<Object>::size_for(key.len()) + slot + object.value.heap_size(samples);
 
     if expires {
-        size += Entry::<u64>::size_for(key.len()) + slot;
+        size += Expiries::SIZE;
     }
 
     Ok(Reply::count(size))

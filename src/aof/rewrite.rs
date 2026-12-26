@@ -59,7 +59,7 @@ pub fn write_entry(
     object: &Object,
     now: u64,
 ) {
-    let expiry = db.expires.peek(key).copied();
+    let expiry = db.expiry(key);
 
     if expiry.is_some_and(|at| at.is_due(now)) {
         return;

@@ -161,7 +161,7 @@ fn active_expiry_removes_untouched_keys() {
     }
 
     assert_eq!(s.db.dict.len(), 1);
-    assert!(s.db.expires.is_empty());
+    assert!(s.db.expiring() == 0);
 }
 
 #[test]
@@ -374,7 +374,8 @@ fn the_cycle_removes_untouched_fields() {
     s.run("RENAME h moved");
     let removed =
         s.db.field_expire_cycle(s.now + 5, std::time::Duration::from_secs(1));
-    assert_eq!(removed, [(b"moved".to_vec(), vec![b"a".to_vec()])]);
+    assert_eq!(removed.removed, [(b"moved".to_vec(), vec![b"a".to_vec()])]);
+    assert!(!removed.more);
     assert_eq!(s.run("HLEN moved"), Reply::Int(1));
 }
 

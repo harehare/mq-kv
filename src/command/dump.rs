@@ -162,11 +162,7 @@ pub(super) fn restore(ctx: &mut Context, args: &[Bytes]) -> Result {
         return Ok(Reply::ok());
     }
 
-    ctx.db.set(key, value, ctx.now);
-
-    if let Some(at) = at {
-        ctx.db.expires.insert(key, at);
-    }
+    ctx.db.set_until(key, value, at, ctx.now);
 
     // With the time itself, as a replay comes later.
     ctx.record(&[

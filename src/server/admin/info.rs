@@ -97,7 +97,7 @@ impl Store {
             .iter()
             .filter(|(_, db)| !db.dict.is_empty())
             .map(|(i, db)| {
-                let (keys, expires) = (db.dict.len(), db.expires.len());
+                let (keys, expires) = (db.dict.len(), db.expiring());
                 format!("db{i}:keys={keys},expires={expires}\r\n")
             })
             .collect()

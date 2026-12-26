@@ -22,6 +22,14 @@ const BUCKETS_PER_SAMPLE: usize = 64;
 /// Empty buckets one rehash step may skip, per bucket it moves.
 const EMPTY_VISITS: usize = 10;
 
+/// Unlike `hash_one`, leaves out the length, which only matters between the parts
+/// of a longer key.
+pub fn hash(hasher: &RandomState, key: &[u8]) -> u64 {
+    let mut hasher = hasher.build_hasher();
+    hasher.write(key);
+    hasher.finish()
+}
+
 /// Part of a hash, kept beside each entry so that most other keys are passed
 /// over without reading them. Taken from the end the bucket index does not use.
 fn tag(hash: u64) -> u8 {
@@ -161,11 +169,16 @@ impl<V> Dict<V> {
 
     /// An empty table.
     pub fn new() -> Self {
+        Self::with_hasher(RandomState::new())
+    }
+
+    /// An empty table that hashes names with `hasher`.
+    pub fn with_hasher(hasher: RandomState) -> Self {
         Self {
             tables: [buckets(INITIAL_SIZE), Vec::new()],
             used: [0, 0],
             rehash_idx: None,
-            hasher: RandomState::new(),
+            hasher,
         }
     }
 
@@ -260,12 +273,20 @@ impl<V> Dict<V> {
         self.tables.iter().flatten().flat_map(Bucket::iter)
     }
 
-    /// Unlike `hash_one`, leaves out the length, which only matters between the
-    /// parts of a longer key.
     fn hash(&self, key: &[u8]) -> u64 {
-        let mut hasher = self.hasher.build_hasher();
-        hasher.write(key);
-        hasher.finish()
+        hash(&self.hasher, key)
+    }
+
+    /// The name that hashes to `hash`, if there is one.
+    pub fn name_of(&self, hash: u64) -> Option<&[u8]> {
+        let tables = self.tables.iter().filter(|table| !table.is_empty());
+
+        tables
+            .flat_map(|table| table[hash as usize & (table.len() - 1)].chain())
+            .flat_map(|bucket| bucket.tags.iter().zip(&bucket.entries))
+            .filter(|(t, _)| **t == tag(hash))
+            .filter_map(|(_, entry)| entry.as_ref().map(Entry::name))
+            .find(|name| self.hash(name) == hash)
     }
 
     /// Starts loading the buckets that may hold `key`, and returns its hash.

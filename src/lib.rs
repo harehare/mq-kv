@@ -14,6 +14,7 @@ pub mod dict;
 #[allow(unsafe_code)]
 pub mod entry;
 pub mod eviction;
+pub mod expiry;
 pub mod footprint;
 /// Places as numbers.
 pub mod geohash;

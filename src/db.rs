@@ -1,5 +1,6 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
+use crate::expiry::{Expiries, Place};
 use crate::footprint::Samples;
 use crate::intset::integer;
 use crate::time::UnixMillis;
@@ -18,6 +19,9 @@ use crate::text::{Field, Str};
 pub type Bytes = Vec<u8>;
 
 const EXPIRE_SAMPLE: usize = 20;
+/// A cycle goes on while more than 1 in this many of a sample had expired, so
+/// about that share may take up memory after its time. As in Valkey.
+const STALE_SHARE: usize = 10;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
@@ -73,11 +77,11 @@ impl Default for Hash {
 pub struct FullHash {
     fields: Table<Field>,
     /// Only while some field has an expiry.
-    expiries: Option<Box<Expiries>>,
+    expiries: Option<Box<FieldExpiries>>,
 }
 
 #[derive(Clone)]
-struct Expiries {
+struct FieldExpiries {
     /// Absolute times in ms, only for fields that have one.
     times: HashMap<Bytes, UnixMillis>,
     /// No field expires before this, so that reads can skip looking.
@@ -118,7 +122,7 @@ impl Hash {
         }
     }
 
-    fn expiries(&self) -> Option<&Expiries> {
+    fn expiries(&self) -> Option<&FieldExpiries> {
         match self {
             Self::Small(_) => None,
             Self::Full(full) => full.expiries.as_deref(),
@@ -196,7 +200,7 @@ impl Hash {
                 return;
             };
             let expiries = full.expiries.get_or_insert_with(|| {
-                Box::new(Expiries {
+                Box::new(FieldExpiries {
                     times: HashMap::new(),
                     earliest: at,
                 })
@@ -429,7 +433,7 @@ impl Hash {
                         .times
                         .keys()
                         .map(|field| size_of::<(Bytes, u64)>() + field.capacity());
-                    size_of::<Expiries>() + samples.total(e.times.len(), times)
+                    size_of::<FieldExpiries>() + samples.total(e.times.len(), times)
                 });
                 size_of::<FullHash>() + hash.fields.heap_size(samples, Field::heap_size) + expiries
             }
@@ -488,6 +492,15 @@ impl std::fmt::Display for DbIndex {
     }
 }
 
+/// What a cycle of removing what has expired came to.
+#[derive(Debug, PartialEq)]
+pub struct Swept<T> {
+    /// What was removed.
+    pub removed: Vec<T>,
+    /// Whether it stopped for lack of time, with likely much left.
+    pub more: bool,
+}
+
 /// All the databases.
 // Boxed to keep what holds it small: most servers use one of them.
 pub struct Databases(Box<[Db; DbIndex::COUNT]>);
@@ -541,9 +554,9 @@ pub struct Db {
     pub dict: Keyspace<Object>,
     /// Randomness for sampling.
     pub rng: Rng,
-    /// Absolute expiry in ms, only for keys that have one.
-    pub expires: Keyspace<UnixMillis>,
-    expire_cursor: u64,
+    /// Only of keys that are in `dict`.
+    expiries: Expiries,
+    expire_cursor: Option<Place>,
     /// Hashes that may have fields with an expiry. Stale names are dropped when
     /// they are next looked at.
     field_keys: Keyspace<()>,
@@ -561,17 +574,52 @@ impl Db {
     /// Loads what commands on `keys` will read. Changes nothing.
     pub fn prefetch(&self, keys: &[&[u8]]) {
         self.dict.prefetch(keys);
-        self.expires.prefetch(keys);
+
+        if !self.expiries.is_empty() {
+            let places: Vec<_> = keys.iter().map(|key| self.dict.place(key)).collect();
+            self.expiries.prefetch(&places);
+        }
+    }
+
+    /// When `key` expires, if it does.
+    pub fn expiry(&self, key: &[u8]) -> Option<UnixMillis> {
+        // Skips hashing where nothing expires.
+        if self.expiries.is_empty() {
+            return None;
+        }
+
+        self.expiries.get(self.dict.place(key))
+    }
+
+    /// Sets when `key`, which must be there, expires.
+    pub fn expire_at(&mut self, key: &[u8], at: UnixMillis) {
+        debug_assert!(self.dict.peek(key).is_some(), "only a key can expire");
+        self.expiries.insert(self.dict.place(key), at);
+    }
+
+    /// Makes `key` stay; false if it did not expire.
+    pub fn persist(&mut self, key: &[u8]) -> bool {
+        !self.expiries.is_empty() && self.expiries.remove(self.dict.place(key)).is_some()
+    }
+
+    /// How many keys expire.
+    pub fn expiring(&self) -> usize {
+        self.expiries.len()
+    }
+
+    /// Some key that expires, picked by `random`.
+    pub fn random_expiring(&self, random: u64) -> Option<&[u8]> {
+        self.dict.name_of(self.expiries.random(random)?)
     }
 
     /// Whether `key` has an expiry at or before `now`.
     pub fn is_expired(&self, key: &[u8], now: u64) -> bool {
-        self.expires.peek(key).is_some_and(|at| at.is_due(now))
+        self.expiry(key).is_some_and(|at| at.is_due(now))
     }
 
     /// Deletes `key`, returning what it held.
     pub fn remove(&mut self, key: &[u8]) -> Option<Value> {
-        self.expires.remove(key);
+        self.persist(key);
         self.field_keys.remove(key);
         self.dict.remove(key).map(|o| o.value)
     }
@@ -583,7 +631,20 @@ impl Db {
 
     /// Sets `key`, dropping any expiry.
     pub fn set(&mut self, key: &[u8], value: Value, now: u64) {
-        self.expires.remove(key);
+        self.set_until(key, value, None, now);
+    }
+
+    /// Sets `key`, and when it expires if it is to.
+    pub fn set_until(&mut self, key: &[u8], value: Value, at: Option<UnixMillis>, now: u64) {
+        // Replaced at once: removing the old time first would be a second search.
+        match at {
+            Some(at) => {
+                self.expiries.insert(self.dict.place(key), at);
+            }
+            None => {
+                self.persist(key);
+            }
+        }
 
         if matches!(&value, Value::Hash(h) if h.is_volatile()) {
             self.field_keys.insert(key, ());
@@ -600,39 +661,35 @@ impl Db {
         self.expired = expired;
     }
 
-    /// Removes expired keys for about `budget`, returning them.
-    pub fn expire_cycle(&mut self, now: u64, budget: Duration) -> Vec<Bytes> {
+    /// Removes expired keys for about `budget`.
+    pub fn expire_cycle(&mut self, now: u64, budget: Duration) -> Swept<Bytes> {
         let start = Instant::now();
         let mut removed = Vec::new();
 
         loop {
-            let (mut seen, mut due) = (0, Vec::new());
+            let (some, next) = self.expiries.some(self.expire_cursor, EXPIRE_SAMPLE);
+            let seen = some.len();
+            let mut expired = 0;
+            self.expire_cursor = next;
 
-            for _ in 0..EXPIRE_SAMPLE * 10 {
-                self.expire_cursor = self.expires.scan(self.expire_cursor, |k, &at| {
-                    seen += 1;
+            for (place, _) in some.into_iter().filter(|(_, at)| at.is_due(now)) {
+                expired += 1;
 
-                    if at.is_due(now) {
-                        due.push(k.to_vec());
-                    }
-                });
+                let Some(key) = self.dict.name_of(place).map(<[u8]>::to_vec) else {
+                    debug_assert!(false, "an expiry without its key");
+                    self.expiries.remove(place);
+                    continue;
+                };
 
-                if seen >= EXPIRE_SAMPLE || self.expire_cursor == 0 {
-                    break;
-                }
-            }
-
-            let expired = due.len();
-
-            for key in due {
                 self.remove(&key);
                 removed.push(key);
                 self.expired += 1;
             }
 
-            // Go on only while a good share of the sample was stale.
-            if expired * 4 <= seen || start.elapsed() >= budget {
-                return removed;
+            let more = expired * STALE_SHARE > seen;
+
+            if !more || start.elapsed() >= budget {
+                return Swept { removed, more };
             }
         }
     }
@@ -664,47 +721,60 @@ impl Db {
         due
     }
 
-    /// Looks at some hashes with expiring fields for about `budget`, returning
-    /// the fields removed from each.
-    pub fn field_expire_cycle(&mut self, now: u64, budget: Duration) -> Vec<(Bytes, Vec<Bytes>)> {
+    /// Removes expired fields for about `budget`, with the key of each hash.
+    pub fn field_expire_cycle(&mut self, now: u64, budget: Duration) -> Swept<(Bytes, Vec<Bytes>)> {
         let start = Instant::now();
-        let mut keys = Vec::new();
-
-        for _ in 0..EXPIRE_SAMPLE * 10 {
-            self.field_cursor = self
-                .field_keys
-                .scan(self.field_cursor, |k, ()| keys.push(k.to_vec()));
-
-            if keys.len() >= EXPIRE_SAMPLE || self.field_cursor == 0 {
-                break;
-            }
-        }
-
         let mut removed = Vec::new();
 
-        for key in keys {
-            let due = self.expire_fields(&key, now);
+        loop {
+            let mut keys = Vec::new();
 
-            if !due.is_empty() {
-                removed.push((key.clone(), due));
+            for _ in 0..EXPIRE_SAMPLE * 10 {
+                self.field_cursor = self
+                    .field_keys
+                    .scan(self.field_cursor, |k, ()| keys.push(k.to_vec()));
+
+                if keys.len() >= EXPIRE_SAMPLE || self.field_cursor == 0 {
+                    break;
+                }
             }
 
-            if !matches!(self.value(&key), Some(Value::Hash(h)) if h.is_volatile()) {
-                self.field_keys.remove(&key);
+            let (seen, mut stale) = (keys.len(), 0);
+
+            for key in keys {
+                let due = self.expire_fields(&key, now);
+
+                if !matches!(self.value(&key), Some(Value::Hash(h)) if h.is_volatile()) {
+                    self.field_keys.remove(&key);
+                }
+
+                if !due.is_empty() {
+                    stale += 1;
+                    removed.push((key, due));
+                }
+
+                // One hash can take long. The rest are met again later.
+                if start.elapsed() >= budget {
+                    return Swept {
+                        removed,
+                        more: stale > 0,
+                    };
+                }
             }
 
-            if start.elapsed() >= budget {
-                break;
+            // As for keys.
+            if stale * STALE_SHARE <= seen {
+                return Swept {
+                    removed,
+                    more: false,
+                };
             }
         }
-
-        removed
     }
 
     /// Spends up to `budget` on unfinished rehashes.
     pub fn rehash_for(&mut self, budget: Duration) {
         self.dict.rehash_for(budget);
-        self.expires.rehash_for(budget);
         self.field_keys.rehash_for(budget);
     }
 }

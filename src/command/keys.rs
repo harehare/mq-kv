@@ -52,7 +52,7 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         KeyCmd::Persist => match args {
             [_, key] => {
                 ctx.expire_if_due(key);
-                let had = ctx.db.expires.remove(key.as_slice()).is_some();
+                let had = ctx.db.persist(key);
 
                 if had {
                     ctx.record(args);
@@ -75,7 +75,7 @@ fn expire_time(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
     let reply = if ctx.db.value(key).is_none() {
         TimeReply::Missing
     } else {
-        let at = ctx.db.expires.peek(key.as_slice());
+        let at = ctx.db.expiry(key);
         at.map_or(TimeReply::Never, |at| TimeReply::Millis(at.get()))
     };
 
@@ -261,11 +261,7 @@ impl<'a> CopyArgs<'a> {
 
 /// Stores a copy of a value with the expiry of what it was copied from.
 pub(crate) fn put(db: &mut Db, key: &[u8], value: Value, expiry: Option<UnixMillis>, now: u64) {
-    db.set(key, value, now);
-
-    if let Some(expiry) = expiry {
-        db.expires.insert(key, expiry);
-    }
+    db.set_until(key, value, expiry, now);
 }
 
 /// `COPY` within the database of the context.
@@ -295,7 +291,7 @@ fn copy(ctx: &mut Context, args: &[Bytes]) -> Result {
     let Some(value) = ctx.db.value(from).cloned() else {
         return Ok(Reply::Int(0));
     };
-    let expiry = ctx.db.expires.peek(from.as_slice()).copied();
+    let expiry = ctx.db.expiry(from);
     put(ctx.db, to, value, expiry, ctx.now);
     ctx.record(args);
     Ok(Reply::Int(1))
@@ -326,14 +322,10 @@ fn rename(ctx: &mut Context, args: &[Bytes], target: Target) -> Result {
     };
 
     if from != to {
-        let at = ctx.db.expires.peek(from.as_slice()).copied();
+        let at = ctx.db.expiry(from);
 
         if let Some(value) = ctx.db.remove(from) {
-            ctx.db.set(to, value, ctx.now);
-
-            if let Some(at) = at {
-                ctx.db.expires.insert(to, at);
-            }
+            ctx.db.set_until(to, value, at, ctx.now);
         }
 
         ctx.record(args);
@@ -412,7 +404,7 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
         return Ok(Reply::Int(0));
     }
 
-    let old = ctx.db.expires.peek(key.as_slice()).copied();
+    let old = ctx.db.expiry(key);
 
     if !condition.allows(old, at) {
         return Ok(Reply::Int(0));
@@ -422,7 +414,7 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
         ctx.db.remove(key);
         ctx.log.del(key);
     } else {
-        ctx.db.expires.insert(key, at);
+        ctx.db.expire_at(key, at);
         ctx.log.expire_at(key, at);
     }
 
@@ -440,7 +432,7 @@ fn ttl(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
     let reply = if ctx.db.value(key).is_none() {
         TimeReply::Missing
     } else {
-        let at = ctx.db.expires.peek(key.as_slice());
+        let at = ctx.db.expiry(key);
         at.map_or(TimeReply::Never, |at| {
             TimeReply::Millis(at.get().saturating_sub(ctx.now))
         })

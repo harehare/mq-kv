@@ -24,12 +24,12 @@ mod transaction;
 mod wait;
 
 use crate::position::{HistoryId, Offset};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mio::Waker;
 
@@ -53,7 +53,11 @@ use clock::Clock;
 use pubsub::PubSub;
 use session::{ClientId, Session};
 
-const CRON_EXPIRE_BUDGET: Duration = Duration::from_millis(1);
+/// How long clients may have to wait for expired keys, or fields, to be removed.
+const EXPIRE_BUDGET: Duration = Duration::from_millis(1);
+/// How long clients are served before more is removed, when much is left. With the
+/// budget, that takes at most about a quarter of the time, or a third with fields.
+const EXPIRE_PAUSE: Duration = Duration::from_millis(3);
 const CRON_REHASH_BUDGET: Duration = Duration::from_millis(1);
 const REPLICA_PING_MS: u64 = 1000;
 
@@ -193,6 +197,10 @@ pub struct Store {
     sessions: HashMap<ClientId, Session, Trusted>,
     /// Killed or timed out: closed at the end of this turn of the loop.
     doomed: Vec<ClientId>,
+    /// Databases with much left to remove that has expired.
+    behind: VecDeque<DbIndex>,
+    /// When some was last removed.
+    expired_at: Instant,
     pubsub: PubSub,
     blocking: Blocking,
     watchers: HashMap<Vec<u8>, Vec<ClientId>>,
@@ -254,6 +262,8 @@ impl Store {
             stopping: false,
             sessions: HashMap::default(),
             doomed: Vec::new(),
+            behind: VecDeque::new(),
+            expired_at: Instant::now(),
             pubsub: PubSub::default(),
             blocking: Blocking::default(),
             watchers: HashMap::new(),
@@ -456,14 +466,22 @@ impl Store {
     }
 
     /// Removes some of what has expired in one database.
+    /// Removes some of what has expired in `db`, and notes whether much is left.
     fn expire_some(&mut self, db: DbIndex, now: u64) {
-        for key in self.dbs[db].expire_cycle(now, CRON_EXPIRE_BUDGET) {
+        let keys = self.dbs[db].expire_cycle(now, EXPIRE_BUDGET);
+        let fields = self.dbs[db].field_expire_cycle(now, EXPIRE_BUDGET);
+
+        if (keys.more || fields.more) && !self.behind.contains(&db) {
+            self.behind.push_back(db);
+        }
+
+        for key in keys.removed {
             self.record_deletion(db, &key);
             self.log
                 .removed(crate::command::EXPIRED_EVENT, "expired", &key);
         }
 
-        for (key, fields) in self.dbs[db].field_expire_cycle(now, CRON_EXPIRE_BUDGET) {
+        for (key, fields) in fields.removed {
             self.log.set_enabled(self.logging());
             self.log.set_db(db);
             self.log.hdel(&key, fields);
@@ -476,6 +494,31 @@ impl Store {
         }
     }
 
+    /// How long until more that has expired is to be removed, if much is left.
+    fn expire_wait(&self) -> Option<Duration> {
+        let pause = EXPIRE_PAUSE.saturating_sub(self.expired_at.elapsed());
+        (!self.behind.is_empty()).then_some(pause)
+    }
+
+    /// Goes on removing, between the turns of `cron`, while much is left: one
+    /// database at a time.
+    fn catch_up(&mut self) -> io::Result<()> {
+        if self.expire_wait() != Some(Duration::ZERO) {
+            return Ok(());
+        }
+
+        if let Some(db) = self.behind.pop_front()
+            && !self.is_replica()
+        {
+            self.expire_some(db, now_ms());
+            self.drain_log();
+            self.commit()?;
+        }
+
+        self.expired_at = Instant::now();
+        Ok(())
+    }
+
     /// Periodic work, about every 100 ms.
     fn cron(&mut self) -> io::Result<()> {
         let now = now_ms();
@@ -485,6 +528,7 @@ impl Store {
                 self.expire_some(db, now);
             }
 
+            self.expired_at = Instant::now();
             self.drain_log();
         }
 

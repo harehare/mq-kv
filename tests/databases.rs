@@ -281,3 +281,21 @@ fn a_log_from_before_keeps_the_spellings_it_accepted() {
     assert!(db.value(b"l").is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn many_keys_that_expire_at_once_do_not_linger() {
+    let addr = start(Config::default);
+    let mut c = Client::new(addr);
+    c.run("SELECT 2");
+
+    for i in 0..300 {
+        let keys: Vec<String> = (0..100).map(|j| format!("k:{i}:{j} v")).collect();
+        c.run(&format!("MSETEX 100 {} PX 1500", keys.join(" ")));
+        c.run(&format!("HSET h:{i} f v g v"));
+        c.run(&format!("HPEXPIRE h:{i} 1500 FIELDS 2 f g"));
+    }
+
+    // Nothing reads them, so only the server's own rounds remove them. A round
+    // each 100 ms alone would take far longer than this waits.
+    c.until("DBSIZE", |n| n == ":0");
+}

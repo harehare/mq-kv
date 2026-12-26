@@ -605,6 +605,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
             at.saturating_duration_since(Instant::now())
                 .min(CRON_PERIOD)
         });
+        let wait = server.store.expire_wait().map_or(wait, |w| w.min(wait));
         let wait = if busy { Duration::ZERO } else { wait };
 
         if let Err(e) = server.poll.poll(&mut events, Some(wait)) {
@@ -644,6 +645,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
             last_cron = Instant::now();
         }
 
+        server.store.catch_up()?;
         server.store.expire_blocked(Instant::now());
         // A pop made for a waiter is logged before it can see the reply.
         server.store.commit()?;
