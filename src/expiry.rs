@@ -38,9 +38,107 @@ impl Place {
     }
 }
 
-/// The times of one slot, by the hashes. A tree grows by a node at a time: an
-/// array would be copied whole, and what it leaves behind fits nothing else.
-type Times = BTreeMap<NonZeroU64, UnixMillis>;
+/// The times of one slot, in the order of the hashes.
+enum Times {
+    /// A node of a tree has room for 11, much of it empty in most slots.
+    Few(Vec<(NonZeroU64, UnixMillis)>),
+    /// A tree grows by a node at a time: a long array would be copied whole, and
+    /// what it leaves behind fits nothing else.
+    #[expect(clippy::box_collection, reason = "keeps the other kind small")]
+    Many(Box<BTreeMap<NonZeroU64, UnixMillis>>),
+}
+
+const _: () = assert!(size_of::<Times>() == 24);
+
+impl Default for Times {
+    fn default() -> Self {
+        Self::Few(Vec::new())
+    }
+}
+
+impl Times {
+    /// The most that are held as an array.
+    const FEW: usize = 16;
+    /// How many an array gets room for at a time.
+    const STEP: usize = 2;
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Few(few) => few.is_empty(),
+            Self::Many(many) => many.is_empty(),
+        }
+    }
+
+    fn get(&self, hash: NonZeroU64) -> Option<UnixMillis> {
+        match self {
+            Self::Few(few) => {
+                let i = few.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+                Some(few[i].1)
+            }
+            Self::Many(many) => many.get(&hash).copied(),
+        }
+    }
+
+    fn insert(&mut self, hash: NonZeroU64, at: UnixMillis) -> Option<UnixMillis> {
+        let few = match self {
+            Self::Few(few) => few,
+            Self::Many(many) => return many.insert(hash, at),
+        };
+
+        match few.binary_search_by_key(&hash, |&(h, _)| h) {
+            Ok(i) => return Some(std::mem::replace(&mut few[i].1, at)),
+            Err(_) if few.len() == Self::FEW => {
+                let mut many: BTreeMap<_, _> = few.drain(..).collect();
+                many.insert(hash, at);
+                *self = Self::Many(Box::new(many));
+            }
+            Err(i) => {
+                if few.len() == few.capacity() {
+                    few.reserve_exact(Self::STEP);
+                }
+
+                few.insert(i, (hash, at));
+            }
+        }
+
+        None
+    }
+
+    fn remove(&mut self, hash: NonZeroU64) -> Option<UnixMillis> {
+        match self {
+            Self::Few(few) => {
+                let i = few.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+                let (_, at) = few.remove(i);
+
+                if few.capacity() - few.len() > 2 * Self::STEP || few.is_empty() {
+                    few.shrink_to_fit();
+                }
+
+                Some(at)
+            }
+            Self::Many(many) => {
+                let at = many.remove(&hash)?;
+
+                // Well below `FEW`, so as not to go back and forth.
+                if many.len() <= Self::FEW / 2 {
+                    *self = Self::Few(std::mem::take(&mut **many).into_iter().collect());
+                }
+
+                Some(at)
+            }
+        }
+    }
+
+    /// Those from `hash` on.
+    fn from(&self, hash: NonZeroU64) -> impl Iterator<Item = (NonZeroU64, UnixMillis)> {
+        let (few, many) = match self {
+            Self::Few(few) => (&few[few.partition_point(|&(h, _)| h < hash)..], None),
+            Self::Many(many) => (&[][..], Some(many.range(hash..))),
+        };
+        let many = many.into_iter().flatten().map(|(&hash, &at)| (hash, at));
+        few.iter().copied().chain(many)
+    }
+}
 
 /// When keys expire, for those that do.
 #[derive(Default)]
@@ -68,7 +166,7 @@ impl Expiries {
     /// When the key at `place` expires, if it does.
     pub fn get(&self, place: Place) -> Option<UnixMillis> {
         let times = self.slots.get(place.slot.index())?;
-        times.get(&place.hash).copied()
+        times.get(place.hash)
     }
 
     /// Sets when it expires, returning what was set before.
@@ -91,7 +189,7 @@ impl Expiries {
     /// Makes it stay, returning when it would have expired.
     pub fn remove(&mut self, place: Place) -> Option<UnixMillis> {
         let times = self.slots.get_mut(place.slot.index())?;
-        let old = times.remove(&place.hash)?;
+        let old = times.remove(place.hash)?;
         self.len -= 1;
 
         if times.is_empty() {
@@ -108,7 +206,8 @@ impl Expiries {
         // The bits that chose the slot do not choose the hash too.
         let hash = NonZeroU64::MIN.saturating_add(random >> SLOT_BITS << SLOT_BITS);
         let times = &self.slots[slot.index()];
-        let (&hash, _) = times.range(hash..).next().or(times.first_key_value())?;
+        let next = times.from(hash).next();
+        let (hash, _) = next.or_else(|| times.from(NonZeroU64::MIN).next())?;
         Some(Place { slot, hash })
     }
 
@@ -127,8 +226,8 @@ impl Expiries {
             } else {
                 NonZeroU64::MIN
             };
-            let times = self.slots[slot.index()].range(first..);
-            times.map(move |(&hash, &at)| (Place { slot, hash }, at))
+            let times = self.slots[slot.index()].from(first);
+            times.map(move |(hash, at)| (Place { slot, hash }, at))
         });
         let taken = found.by_ref().take(count).collect();
         (taken, found.next().map(|(place, _)| place))
@@ -143,6 +242,12 @@ impl Expiries {
         for place in places {
             prefetch(&raw const self.slots[place.slot.index()]);
         }
+
+        for place in places {
+            if let Times::Few(few) = &self.slots[place.slot.index()] {
+                prefetch(few.as_ptr());
+            }
+        }
     }
 }
 
@@ -150,6 +255,39 @@ impl Expiries {
 mod tests {
     use super::*;
     use crate::eviction::Rng;
+
+    #[test]
+    fn times_agree_with_a_sorted_map() {
+        let mut rng = Rng::default();
+        let (mut times, mut model) = (Times::default(), BTreeMap::new());
+        let (mut switches, mut was_few) = (0, true);
+
+        // More come than go, and then the other way round, over and over.
+        for step in 0..20_000_u64 {
+            let hash = NonZeroU64::new(rng.draw() % 40 + 1).unwrap();
+
+            if (rng.draw() % 8 == 0) != (step / 500 % 2 == 0) {
+                let at = UnixMillis::saturating(step);
+                assert_eq!(times.insert(hash, at), model.insert(hash, at));
+            } else {
+                assert_eq!(times.remove(hash), model.remove(&hash));
+            }
+
+            let asked = NonZeroU64::new(rng.draw() % 40 + 1).unwrap();
+            assert_eq!(times.get(asked), model.get(&asked).copied());
+            assert_eq!(times.is_empty(), model.is_empty());
+            assert!(
+                times
+                    .from(asked)
+                    .eq(model.range(asked..).map(|(&h, &at)| (h, at)))
+            );
+            let few = matches!(times, Times::Few(_));
+            switches += usize::from(few != was_few);
+            was_few = few;
+        }
+
+        assert!(switches > 10);
+    }
 
     #[test]
     fn walking_visits_each_once_and_goes_on_after_changes() {
