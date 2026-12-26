@@ -9,8 +9,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
+
+use mio::Waker;
 
 pub use rewrite::{snapshot, write_entry};
 
@@ -114,7 +117,10 @@ pub struct Aof {
     rewriting: Option<Rewriting>,
     failed_at: Option<Instant>,
     dirty: Arc<AtomicBool>,
-    syncing: bool,
+    /// Syncs once a second at most, under `everysec`.
+    syncer: Option<Thread>,
+    /// Woken after each such sync, for those who wait for one.
+    waker: Arc<OnceLock<Arc<Waker>>>,
     failed: Arc<AtomicBool>,
     /// Bytes written since opening; unlike `size`, a rewrite does not reset it.
     written: Arc<AtomicU64>,
@@ -329,7 +335,8 @@ impl Aof {
             rewriting: None,
             failed_at: None,
             dirty: Arc::default(),
-            syncing: false,
+            syncer: None,
+            waker: Arc::default(),
             failed: Arc::default(),
             written: Arc::default(),
             synced: Arc::default(),
@@ -412,38 +419,58 @@ impl Aof {
     pub fn set_policy(&mut self, policy: Fsync) {
         self.policy = policy;
 
-        if policy == Fsync::EverySec && !self.syncing {
-            self.syncing = true;
-            self.spawn_syncer();
+        if policy == Fsync::EverySec && self.syncer.is_none() {
+            self.syncer = Some(self.spawn_syncer());
         }
     }
 
-    fn spawn_syncer(&self) {
+    /// Has `waker` woken after each sync that nobody waited for.
+    pub fn set_waker(&self, waker: Arc<Waker>) {
+        // There is one event loop for as long as the file is open.
+        let _ = self.waker.set(waker);
+    }
+
+    fn spawn_syncer(&self) -> Thread {
+        const PERIOD: Duration = Duration::from_secs(1);
+
         let file = Arc::downgrade(&self.file);
         let (dirty, failed) = (self.dirty.clone(), self.failed.clone());
         let (written, synced) = (self.written.clone(), self.synced.clone());
-        std::thread::spawn(move || {
+        let waker = self.waker.clone();
+        let syncer = std::thread::spawn(move || {
             while let Some(shared) = file.upgrade() {
-                if dirty.swap(false, Ordering::AcqRel) {
-                    let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    // Read first: what is written during the sync may miss it.
-                    let upto = written.load(Ordering::Acquire);
+                if !dirty.swap(false, Ordering::AcqRel) {
+                    drop(shared);
+                    // The first write after a quiet time ends this, and is synced
+                    // at once. Else looks now and then whether the file is closed.
+                    std::thread::park_timeout(PERIOD);
+                    continue;
+                }
 
-                    match current.sync_data() {
-                        Ok(()) => {
-                            synced.fetch_max(upto, Ordering::AcqRel);
-                        }
-                        Err(e) => {
-                            eprintln!("mq-kv: AOF fsync: {e}");
-                            failed.store(true, Ordering::Release);
-                        }
+                let started = Instant::now();
+                let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                drop(shared);
+                // Read first: what is written during the sync may miss it.
+                let upto = written.load(Ordering::Acquire);
+
+                match current.sync_data() {
+                    Ok(()) => {
+                        synced.fetch_max(upto, Ordering::AcqRel);
+                    }
+                    Err(e) => {
+                        eprintln!("mq-kv: AOF fsync: {e}");
+                        failed.store(true, Ordering::Release);
                     }
                 }
 
-                drop(shared);
-                std::thread::sleep(Duration::from_secs(1));
+                if let Some(waker) = waker.get() {
+                    let _ = waker.wake();
+                }
+
+                std::thread::sleep(PERIOD.saturating_sub(started.elapsed()));
             }
         });
+        syncer.thread().clone()
     }
 
     /// Queues a command to be written.
@@ -487,7 +514,13 @@ impl Aof {
                 file.sync_data()?;
                 self.synced.fetch_max(written, Ordering::AcqRel);
             }
-            Fsync::EverySec => self.dirty.store(true, Ordering::Release),
+            Fsync::EverySec => {
+                if !self.dirty.swap(true, Ordering::AcqRel)
+                    && let Some(syncer) = &self.syncer
+                {
+                    syncer.unpark();
+                }
+            }
             Fsync::No => {}
         }
 

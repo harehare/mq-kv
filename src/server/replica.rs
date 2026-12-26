@@ -114,7 +114,13 @@ impl Store {
 
     /// Sets what wakes the event loop when replication data arrives.
     pub(super) fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(Arc::new(waker));
+        let waker = Arc::new(waker);
+
+        if let Some(aof) = &self.aof {
+            aof.set_waker(waker.clone());
+        }
+
+        self.waker = Some(waker);
 
         // It may have been a replica until now, and a primary's stream must not go
         // on under the id of another's.

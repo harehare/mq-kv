@@ -93,3 +93,22 @@ fn becoming_a_replica_ends_the_wait() {
     assert_eq!(admin.run("REPLICAOF 127.0.0.1 1"), "+OK");
     assert!(waiter.read().starts_with("-UNBLOCKED"));
 }
+
+#[test]
+fn a_write_after_a_quiet_time_is_synced_at_once() {
+    let path = temp("quiet").join("a.aof");
+    let mut c = Client::new(serve(move || store(&path, Fsync::EverySec, None)));
+    let mut quick = 0;
+
+    for _ in 0..4 {
+        // The last sync has to be more than a second ago.
+        std::thread::sleep(Duration::from_millis(1200));
+        c.run("SET k v");
+        let started = Instant::now();
+        assert_eq!(c.run("WAITAOF 1 0 0"), "[:1 :0]");
+        quick += usize::from(started.elapsed() < Duration::from_millis(200));
+    }
+
+    // Not all: a disk can be busy.
+    assert!(quick >= 3, "{quick} of 4");
+}
