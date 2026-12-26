@@ -93,9 +93,9 @@ pub(super) fn select(
 
     while let Some(option) = options.next() {
         match option.to_ascii_uppercase().as_slice() {
-            b"BYSCORE" if by != By::Lex => by = By::Score,
-            b"BYLEX" if by != By::Score => by = By::Lex,
-            b"REV" => reverse = true,
+            b"BYSCORE" if by == By::Rank => by = By::Score,
+            b"BYLEX" if by == By::Rank => by = By::Lex,
+            b"REV" if !reverse => reverse = true,
             b"WITHSCORES" => with_scores = true,
             b"LIMIT" => {
                 let offset = parse_int(options.next().ok_or(Error::Syntax)?)?;

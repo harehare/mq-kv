@@ -541,3 +541,22 @@ fn a_number_is_read_only_as_it_is_written_back() {
 
     assert_eq!(s.run("GET k"), bulk("x"));
 }
+
+#[test]
+fn an_option_said_twice_is_taken_as_valkey_takes_it() {
+    let mut s = Session::new();
+    s.run("SET k v EX 10 EX 20");
+    assert_eq!(s.run("TTL k"), Reply::Int(20));
+    assert!(is_error(s.run("SET k v EX 10 PX 10"), "ERR syntax"));
+    assert!(is_error(s.run("SET k v IFEQ v IFEQ v"), "ERR syntax"));
+    assert!(is_error(s.run("GETEX k EX 10 PERSIST"), "ERR syntax"));
+    s.run("ZADD z 1 a");
+    assert!(is_error(s.run("ZRANGE z 0 -1 REV REV"), "ERR syntax"));
+    assert!(is_error(s.run("FLUSHDB now"), "ERR syntax"));
+    assert_eq!(s.run("EXISTS z"), Reply::Int(1));
+    s.run("HSET h f 1");
+    assert_eq!(
+        s.run("HSCAN h 0 NOVALUES"),
+        Reply::Array(vec![bulk("0"), array(&["f"])])
+    );
+}

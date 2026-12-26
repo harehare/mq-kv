@@ -1,6 +1,6 @@
 use super::table::ZSetCmd;
 use super::{
-    Blocks, Context, Error, MultiPop, Pick, ReplySize, Result, ScanArgs, block_timeout,
+    Blocks, Context, Error, MultiPop, Pick, ReplySize, Result, ScanArgs, block_timeout, last_value,
     parse_float, parse_int, range, sample, scan_page, typed, typed_or_insert,
 };
 use std::collections::HashMap;
@@ -480,7 +480,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zpopmax, [_, key, count @ ..]) => pop(ctx, key, count, End::Highest),
         (C::Zscan, [_, key, cursor, options @ ..]) => {
             let set = typed!(ctx, key, ZSet);
-            let scan = ScanArgs::parse(cursor, options)?;
+            let scan = ScanArgs::parse_with(cursor, options, Some(b"NOSCORES"))?;
 
             match set {
                 // A small set replies whole, in score order, as Valkey does.
@@ -488,7 +488,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
                     let mut found = Vec::new();
 
                     for (member, score) in z.iter().filter(|(m, _)| scan.matches(m)) {
-                        member_reply(&mut found, member, score, true);
+                        member_reply(&mut found, member, score, !scan.names_only);
                     }
 
                     Ok(scan_page(0, found))
@@ -497,7 +497,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
                 Some(z) => Ok(scan.page(|cursor, count, found| {
                     z.scan(cursor, count, |member, score| {
                         if scan.matches(member) {
-                            member_reply(found, member, score, true);
+                            member_reply(found, member, score, !scan.names_only);
                         }
                     })
                 })),

@@ -18,7 +18,8 @@
 | Script | `MQ.EVAL` (experimental) |
 
 `EXPIRE` and its variants take `NX`, `XX`, `GT` and `LT`. `HSCAN`, `SSCAN` and `ZSCAN`
-return a key of up to 128 entries in one reply, and a larger one in parts.
+return a key of up to 128 entries in one reply, and a larger one in parts. `HSCAN ... NOVALUES` and
+`ZSCAN ... NOSCORES` leave out what goes with each name.
 
 `SCAN` takes `MATCH`, `COUNT` and `TYPE`, which is one of `string`, `hash`, `list`, `set`,
 `zset`, `stream`, `markdown` and `memory`.

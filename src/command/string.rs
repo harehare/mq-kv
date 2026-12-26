@@ -161,8 +161,14 @@ pub(super) enum ExpiryChange {
 fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
     let change = match options {
         [] => return get(ctx, key),
-        [option] if option.eq_ignore_ascii_case(b"PERSIST") => ExpiryChange::Remove,
-        [option, time] => {
+        all if all.iter().all(|o| o.eq_ignore_ascii_case(b"PERSIST")) => ExpiryChange::Remove,
+        // The same word said again takes over.
+        [option, .., time]
+            if options.len().is_multiple_of(2)
+                && options
+                    .chunks(2)
+                    .all(|pair| pair[0].eq_ignore_ascii_case(option)) =>
+        {
             let (unit, base) = time_option(option).ok_or(Error::Syntax)?;
             let invalid = Error::Other("ERR invalid expire time in 'getex' command");
             let at = expire_time(parse_int(time)?, unit, base, ctx.now).map_err(|_| invalid)?;
@@ -277,6 +283,8 @@ impl SetOptions {
             return_old: false,
         };
         let mut options = options.iter();
+        // The last word that gave a time: said again, it takes over.
+        let mut timed: Option<&Bytes> = None;
 
         while let Some(option) = options.next() {
             let (unit, base) = match option.to_ascii_uppercase().as_slice() {
@@ -288,7 +296,7 @@ impl SetOptions {
                     parsed.set_condition(Condition::IfPresent)?;
                     continue;
                 }
-                b"IFEQ" => {
+                b"IFEQ" if !matches!(parsed.condition, Condition::IfEqual(_)) => {
                     let expected = options.next().ok_or(Error::Syntax)?;
                     parsed.set_condition(Condition::IfEqual(expected.clone()))?;
                     continue;
@@ -305,6 +313,12 @@ impl SetOptions {
             };
 
             let time = parse_int(options.next().ok_or(Error::Syntax)?)?;
+
+            if timed.is_some_and(|word| word.eq_ignore_ascii_case(option)) {
+                parsed.expiry = Expiry::Clear;
+            }
+
+            timed = Some(option);
             parsed.set_expiry(Expiry::At(expire_time(time, unit, base, now)?))?;
         }
 

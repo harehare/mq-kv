@@ -1,5 +1,7 @@
 use super::table::KeyCmd;
-use super::{Context, Error, Result, TimeBase, TimeReply, TimeUnit, UnixMillis, parse_int};
+use super::{
+    Context, Error, Result, TimeBase, TimeReply, TimeUnit, UnixMillis, check_flush, parse_int,
+};
 use crate::db::{Bytes, Db, DbIndex, Type, Value};
 use crate::glob;
 use crate::resp::Reply;
@@ -21,6 +23,7 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         },
         KeyCmd::Dbsize => Ok(Reply::count(ctx.db.dict.len())),
         KeyCmd::Flushdb | KeyCmd::Flushall => {
+            check_flush(args)?;
             ctx.db.clear();
             ctx.record(args);
             Ok(Reply::ok())

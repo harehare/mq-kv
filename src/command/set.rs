@@ -1,6 +1,6 @@
 use super::table::SetCmd;
 use super::{
-    Context, Error, Pick, ReplySize, Result, ScanArgs, bulks, parse_int, sample, typed,
+    Context, Error, Pick, ReplySize, Result, ScanArgs, bulks, last_value, parse_int, sample, typed,
     typed_or_insert,
 };
 use crate::collections::{Member, Set};
@@ -196,12 +196,12 @@ fn intersection_size(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Resul
     }
 
     let (keys, options) = rest.split_at(numkeys);
-    let limit = match options {
-        [] => 0,
-        [word, n] if word.eq_ignore_ascii_case(b"LIMIT") => usize::try_from(parse_int(n)?)
-            .map_err(|_| Error::Other("ERR LIMIT can't be negative"))?,
-        _ => return Err(Error::Syntax),
-    };
+    let limit = last_value(options, b"LIMIT")?
+        .map(|n| {
+            usize::try_from(parse_int(n)?).map_err(|_| Error::Other("ERR LIMIT can't be negative"))
+        })
+        .transpose()?
+        .unwrap_or(0);
     // Stops counting at the limit.
     let limit = if limit > 0 { limit } else { usize::MAX };
     let size = picked(SetCmd::Sinter, sets(ctx, keys)?).take(limit).count();

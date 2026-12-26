@@ -41,7 +41,7 @@ fn run_across(
     args: &[Bytes],
 ) -> Reply {
     let result = match command {
-        KeyCmd::Flushall => Ok(flush_all(dbs, log, args)),
+        KeyCmd::Flushall => super::check_flush(args).map(|()| flush_all(dbs, log, args)),
         KeyCmd::Swapdb => swap(dbs, log, args),
         KeyCmd::Move => move_key(dbs, at, now, log, args),
         _ => copy(dbs, at, now, log, args),

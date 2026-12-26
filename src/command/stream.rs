@@ -5,7 +5,10 @@ mod delete;
 mod group;
 
 use super::table::{StreamCmd, streams_at};
-use super::{Context, Error, ReplySize, Result, Timeout, bulks, parse_int, typed, typed_or_insert};
+use super::{
+    Context, Error, ReplySize, Result, Timeout, bulks, last_value, parse_int, typed,
+    typed_or_insert,
+};
 use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
 use crate::stream::{EntryLog, Fields, MAX_FIELDS, StreamId, Trim};
@@ -278,13 +281,9 @@ fn range(ctx: &mut Context, args: &[Bytes], reverse: bool) -> Result {
         parse_bound(start, End::Start)?,
         parse_bound(end, End::Finish)?,
     );
-    let count = match options {
-        [] => None,
-        [word, n] if word.eq_ignore_ascii_case(b"COUNT") => {
-            Some(usize::try_from(parse_int(n)?.max(0)).map_err(|_| Error::Syntax)?)
-        }
-        _ => return Err(Error::Syntax),
-    };
+    let count = last_value(options, b"COUNT")?
+        .map(|n| usize::try_from(parse_int(n)?.max(0)).map_err(|_| Error::Syntax))
+        .transpose()?;
     let Some(stream) = typed!(ctx, key, Stream) else {
         return Ok(Reply::Array(Vec::new()));
     };

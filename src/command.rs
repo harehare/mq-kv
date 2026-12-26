@@ -194,6 +194,26 @@ thread_local! {
     static LENIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether a log is being re-run.
+pub(crate) fn replaying_log() -> bool {
+    LENIENT.get()
+}
+
+/// Refuses anything but the one optional `ASYNC` or `SYNC` of a flush.
+pub(crate) fn check_flush(args: &[Bytes]) -> std::result::Result<(), Error> {
+    let known = match args {
+        [_] => true,
+        [_, how] => how.eq_ignore_ascii_case(b"ASYNC") || how.eq_ignore_ascii_case(b"SYNC"),
+        _ => false,
+    };
+
+    if known || replaying_log() {
+        Ok(())
+    } else {
+        Err(Error::Syntax)
+    }
+}
+
 /// Parses a whole number, spelled as `intset::integer` takes it.
 pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
     crate::intset::integer(arg)
@@ -374,10 +394,21 @@ pub(crate) struct ScanArgs<'a> {
     cursor: u64,
     pattern: Option<&'a [u8]>,
     count: usize,
+    /// Whether to leave out what goes with each name.
+    pub(crate) names_only: bool,
 }
 
 impl<'a> ScanArgs<'a> {
     pub(crate) fn parse(cursor: &[u8], options: &'a [Bytes]) -> std::result::Result<Self, Error> {
+        Self::parse_with(cursor, options, None)
+    }
+
+    /// Like `parse`, also taking the word that asks for names only.
+    pub(crate) fn parse_with(
+        cursor: &[u8],
+        options: &'a [Bytes],
+        names_only: Option<&[u8]>,
+    ) -> std::result::Result<Self, Error> {
         let cursor = std::str::from_utf8(cursor)
             .ok()
             .and_then(|c| c.parse().ok())
@@ -386,12 +417,17 @@ impl<'a> ScanArgs<'a> {
             cursor,
             pattern: None,
             count: 10,
+            names_only: false,
         };
+        let mut options = options.iter();
 
-        for option in options.chunks(2) {
-            let [name, given] = option else {
-                return Err(Error::Syntax);
-            };
+        while let Some(name) = options.next() {
+            if names_only.is_some_and(|word| name.eq_ignore_ascii_case(word)) {
+                parsed.names_only = true;
+                continue;
+            }
+
+            let given = options.next().ok_or(Error::Syntax)?;
 
             if name.eq_ignore_ascii_case(b"MATCH") {
                 parsed.pattern = Some(given);
@@ -423,7 +459,7 @@ impl<'a> ScanArgs<'a> {
                 if self.matches(name) {
                     found.push(Reply::Bulk(name.to_vec()));
 
-                    if V::HELD {
+                    if V::HELD && !self.names_only {
                         found.push(Reply::Bulk(value.to_vec()));
                     }
                 }
@@ -437,6 +473,24 @@ impl<'a> ScanArgs<'a> {
         let next = scan(self.cursor, self.count, &mut found);
         scan_page(next, found)
     }
+}
+
+/// The value of an option that is the only one a command takes. Said more than
+/// once, the last one counts.
+pub(crate) fn last_value<'a>(
+    options: &'a [Bytes],
+    word: &[u8],
+) -> std::result::Result<Option<&'a Bytes>, Error> {
+    let mut last = None;
+
+    for pair in options.chunks(2) {
+        match pair {
+            [name, value] if name.eq_ignore_ascii_case(word) => last = Some(value),
+            _ => return Err(Error::Syntax),
+        }
+    }
+
+    Ok(last)
 }
 
 /// The reply of a `*SCAN`: where to go on from, and what was found.
