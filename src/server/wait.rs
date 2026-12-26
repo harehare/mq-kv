@@ -252,13 +252,15 @@ impl Store {
             return Err(error("ERR no session"));
         };
 
+        let deadline = limit.map(|t| Instant::now() + t);
+        self.blocking.deadlines.extend(deadline.map(|at| (at, id)));
         session.blocked = Some(Blocked {
             spec: *spec,
             args: args.to_vec(),
             keys: Vec::new(),
             empty: Reply::NullArray,
             wait: Some(wait),
-            deadline: limit.map(|t| Instant::now() + t),
+            deadline,
         });
         self.blocking.acks.push(id);
         self.ask_acks = true;

@@ -3,7 +3,7 @@
 //! run again when one of its keys is written.
 
 use crate::position::Offset;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use super::session::Blocked;
@@ -18,6 +18,9 @@ use crate::resp::{Args, Reply};
 pub(super) struct Blocking {
     /// Longest waiting first.
     waiting: HashMap<Bytes, VecDeque<ClientId>>,
+    /// When those with a timeout give up, soonest first, so that the loop need
+    /// not look at every client each time round.
+    pub(super) deadlines: BTreeSet<(Instant, ClientId)>,
     /// Keys written since waiters were last served.
     ready: VecDeque<Bytes>,
     /// Replies not yet handed to their connections.
@@ -93,22 +96,28 @@ impl Store {
             queue.push_back(id);
         }
 
+        let deadline = match timeout {
+            Timeout::Never => None,
+            Timeout::After(time) => Some(Instant::now() + time),
+        };
+        self.blocking.deadlines.extend(deadline.map(|at| (at, id)));
         session.blocked = Some(Blocked {
             spec,
             args,
             keys,
             empty,
             wait: None,
-            deadline: match timeout {
-                Timeout::Never => None,
-                Timeout::After(time) => Some(Instant::now() + time),
-            },
+            deadline,
         });
     }
 
     /// Stops a client waiting.
     pub(super) fn unblock(&mut self, id: ClientId) -> Option<Blocked> {
         let blocked = self.sessions.get_mut(&id)?.blocked.take()?;
+
+        if let Some(at) = blocked.deadline {
+            self.blocking.deadlines.remove(&(at, id));
+        }
 
         if blocked.wait.is_some() {
             self.blocking.acks.retain(|&waiter| waiter != id);
@@ -186,33 +195,18 @@ impl Store {
 
     /// The earliest time a waiting client gives up.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        if self.blocking.is_idle() {
-            return None;
-        }
-
-        self.sessions
-            .values()
-            .filter_map(|s| s.blocked.as_ref()?.deadline)
-            .min()
+        self.blocking.deadlines.first().map(|&(at, _)| at)
     }
 
     /// Gives up for those whose time has passed.
     pub(super) fn expire_blocked(&mut self, now: Instant) {
-        if self.blocking.is_idle() {
-            return;
-        }
+        while let Some(&(at, id)) = self.blocking.deadlines.first() {
+            if at > now {
+                return;
+            }
 
-        let due: Vec<ClientId> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| {
-                let deadline = s.blocked.as_ref().and_then(|b| b.deadline);
-                deadline.is_some_and(|at| at <= now)
-            })
-            .map(|(&id, _)| id)
-            .collect();
+            self.blocking.deadlines.pop_first();
 
-        for id in due {
             if let Some(blocked) = self.unblock(id) {
                 let reply = self.timed_out(id, blocked);
                 self.blocking.replies.push((id, reply));
