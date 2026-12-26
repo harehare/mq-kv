@@ -24,3 +24,8 @@ replicating and whose user may no longer do so.
 
 With `--tls-cert` and `--tls-key` the port serves TLS only. `--tls-ca-cert` also requires
 client certificates.
+
+## Browsers
+
+A web page can make a browser send a request to a port on its own machine. A connection
+that sends `POST` or `Host:` is closed, so that what follows is not run as commands.

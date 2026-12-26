@@ -193,6 +193,11 @@ impl Connection {
                         store.clock.lap();
                     } else if args.is_empty() {
                         store.clock.lap();
+                    } else if is_http(&args[0]) {
+                        // A web page can make a browser send a request whose
+                        // body is commands. Nothing after this may run.
+                        eprintln!("mq-kv: closing a connection that sends HTTP");
+                        self.closing = true;
                     } else {
                         self.answer(store, args)?;
                     }
@@ -293,6 +298,11 @@ impl Connection {
 
         self.stream.pump()
     }
+}
+
+/// Whether a command is how an HTTP request starts.
+fn is_http(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"POST") || name.eq_ignore_ascii_case(b"HOST:")
 }
 
 /// Parses the next whole commands in `input`, up to `batch`, with the length of

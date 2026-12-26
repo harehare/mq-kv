@@ -261,3 +261,22 @@ fn sent_together(addr: SocketAddr) {
     other.write_all(b"EXISTS gone\r\n").unwrap();
     expect(&mut other, b":1\r\n");
 }
+
+/// A browser can be made to send this to a server on its own machine.
+#[test]
+fn an_http_request_runs_nothing() {
+    let addr = common::start(mq_kv::server::Config::default);
+    let mut client = common::Client::new(addr);
+    client.run("SET kept 1");
+
+    for request in [
+        "POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nFLUSHALL\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\nFLUSHALL\r\n",
+    ] {
+        let mut browser = common::Client::new(addr);
+        browser.write(request.as_bytes());
+        assert!(browser.closed());
+    }
+
+    assert_eq!(client.run("GET kept"), "1");
+}
