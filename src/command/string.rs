@@ -1,7 +1,7 @@
 use super::table::StringCmd;
 use super::{
-    Context, Error, Result, TimeBase, TimeUnit, UnixMillis, float_sum, parse_float, parse_int,
-    parse_term, range, typed, typed_or_insert,
+    Context, Error, ReplySize, Result, TimeBase, TimeUnit, UnixMillis, float_sum, parse_float,
+    parse_int, parse_term, range, typed, typed_or_insert,
 };
 use super::{increx, lcs};
 use crate::db::{Bytes, Value};
@@ -60,14 +60,13 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
             Ok(Reply::Bulk(value[skip..skip + take].to_vec()))
         }
         (C::Setrange, [_, key, offset, patch]) => setrange(ctx, args, key, offset, patch),
-        (C::Mget, [_, keys @ ..]) => Ok(Reply::Array(
-            keys.iter()
-                .map(|k| match ctx.value(k) {
-                    Some(Value::Str(v)) => Reply::Bulk(v.to_vec()),
-                    _ => Reply::Null,
-                })
-                .collect(),
-        )),
+        (C::Mget, [_, keys @ ..]) => {
+            let values = keys.iter().map(|k| match ctx.value(k) {
+                Some(Value::Str(v)) => Reply::Bulk(v.to_vec()),
+                _ => Reply::Null,
+            });
+            Ok(Reply::Array(ReplySize::default().gather(values)?))
+        }
         (C::Mset, [_, pairs @ ..]) if pairs.len() % 2 == 0 => {
             for pair in pairs.chunks(2) {
                 ctx.db

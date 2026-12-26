@@ -11,5 +11,12 @@ The cases in the script, run with both RESP2 and RESP3, matched Valkey 9.2.2 whe
 compared. `DUMP` and `COMMAND` are not among them yet. They compare error codes rather than error texts, and
 ignore the order of unordered replies.
 
+Unlike Valkey, a reply that gathers more than 256 MiB of strings is refused with
+`ERR reply is too large`, so that a short request naming one large value many
+times cannot take all the memory. This covers `MGET`, `HMGET`, the random picks,
+`SORT ... GET`, `XREAD` and `EXEC`. `EXEC` still runs every command; replies over
+1 KiB past the limit are replaced by the error. A transaction holds at most 1 GiB
+of commands.
+
 Keys are stored in one table per hash slot, numbered as in Valkey Cluster, but
 clustering itself is not implemented.

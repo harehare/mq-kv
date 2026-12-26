@@ -1,7 +1,7 @@
 use super::table::ZSetCmd;
 use super::{
-    Blocks, Context, Error, MultiPop, Pick, Result, ScanArgs, block_timeout, parse_float,
-    parse_int, range, sample, scan_page, typed, typed_or_insert,
+    Blocks, Context, Error, MultiPop, Pick, ReplySize, Result, ScanArgs, block_timeout,
+    parse_float, parse_int, range, sample, scan_page, typed, typed_or_insert,
 };
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -264,8 +264,10 @@ fn random_member(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
     }
 
     let mut items = Vec::new();
+    let mut size = ReplySize::default();
 
     for (member, score) in picked {
+        size.add(member.len())?;
         member_reply(&mut items, member, score, with_scores);
     }
 

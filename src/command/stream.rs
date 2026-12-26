@@ -5,7 +5,7 @@ mod delete;
 mod group;
 
 use super::table::{StreamCmd, streams_at};
-use super::{Context, Error, Result, Timeout, bulks, parse_int, typed, typed_or_insert};
+use super::{Context, Error, ReplySize, Result, Timeout, bulks, parse_int, typed, typed_or_insert};
 use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
 use crate::stream::{EntryLog, Fields, MAX_FIELDS, StreamId, Trim};
@@ -407,6 +407,8 @@ fn read(ctx: &mut Context, args: &[Bytes]) -> Result {
     }
 
     let mut found = Vec::new();
+    // A stream may be named more than once.
+    let mut size = ReplySize::default();
 
     for (key, id) in wanted.keys.iter().zip(wanted.ids) {
         // `$` is only what is added from now on: nothing, the first time.
@@ -417,10 +419,9 @@ fn read(ctx: &mut Context, args: &[Bytes]) -> Result {
         let mut entries = stream.log.after(after).take(wanted.count).peekable();
 
         if entries.peek().is_some() {
-            found.push(Reply::Array(vec![
-                Reply::Bulk(key.clone()),
-                entries_reply(entries),
-            ]));
+            let reply = entries_reply(entries);
+            size.add(reply.payload())?;
+            found.push(Reply::Array(vec![Reply::Bulk(key.clone()), reply]));
         }
     }
 

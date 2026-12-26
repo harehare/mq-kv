@@ -75,7 +75,7 @@ pub struct Call {
     pub spec: Spec,
     /// Its arguments, the name included.
     pub args: Vec<Bytes>,
-    /// What it replied.
+    /// What it replied, if it changed anything.
     pub reply: Reply,
     /// Where in the log its changes are.
     pub logged: std::ops::Range<usize>,
@@ -200,6 +200,12 @@ fn call(values: Vec<RuntimeValue>) -> HostFnResult {
         let reply = super::run(&mut ctx, spec.command, &args);
         let logged = from..running.log.commands().len();
         let value = value_of(&reply);
+        // Only announcing changes looks at it, and what is read may be large.
+        let reply = if logged.is_empty() {
+            Reply::Null
+        } else {
+            reply
+        };
         running.calls.push(Call {
             spec,
             args,

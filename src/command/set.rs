@@ -1,6 +1,7 @@
 use super::table::SetCmd;
 use super::{
-    Context, Error, Pick, Result, ScanArgs, bulks, parse_int, sample, typed, typed_or_insert,
+    Context, Error, Pick, ReplySize, Result, ScanArgs, bulks, parse_int, sample, typed,
+    typed_or_insert,
 };
 use crate::collections::{Member, Set};
 use crate::db::{Bytes, Value};
@@ -174,7 +175,10 @@ fn random_member(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
         Pick::One => picked
             .first()
             .map_or(Reply::Null, |m| Reply::Bulk(m.to_vec())),
-        Pick::Distinct(_) | Pick::Repeating(_) => bulks(picked),
+        Pick::Distinct(_) | Pick::Repeating(_) => {
+            let members = picked.iter().map(|m| Reply::Bulk(m.to_vec()));
+            Reply::Array(ReplySize::default().gather(members)?)
+        }
     })
 }
 

@@ -2,8 +2,8 @@ use super::keys::ExpireIf;
 use super::string::{ExpiryChange, time_option};
 use super::table::HashCmd;
 use super::{
-    Context, Error, Pick, Result, ScanArgs, TimeBase, TimeReply, TimeUnit, UnixMillis, bulks,
-    float_sum, parse_float, parse_int, parse_term, sample, typed, typed_or_insert,
+    Context, Error, Pick, ReplySize, Result, ScanArgs, TimeBase, TimeReply, TimeUnit, UnixMillis,
+    bulks, float_sum, parse_float, parse_int, parse_term, sample, typed, typed_or_insert,
 };
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -326,8 +326,10 @@ fn random_field(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
     }
 
     let mut items = Vec::new();
+    let mut size = ReplySize::default();
 
     for (field, value) in picked {
+        size.add(field.len() + if with_values { value.len() } else { 0 })?;
         items.push(Reply::Bulk(field.to_vec()));
 
         if with_values {
@@ -488,16 +490,12 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         }
         (C::Hmget, [_, key, fields @ ..]) => {
             let hash = typed!(ctx, key, Hash);
-            Ok(Reply::Array(
-                fields
-                    .iter()
-                    .map(|f| {
-                        hash.as_ref()
-                            .and_then(|h| h.get(f))
-                            .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec()))
-                    })
-                    .collect(),
-            ))
+            let values = fields.iter().map(|f| {
+                hash.as_ref()
+                    .and_then(|h| h.get(f))
+                    .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec()))
+            });
+            Ok(Reply::Array(ReplySize::default().gather(values)?))
         }
         (C::Hstrlen, [_, key, field]) => Ok(Reply::Int(
             typed!(ctx, key, Hash)

@@ -6,11 +6,17 @@ use std::io;
 
 use super::session::Transaction;
 use super::{ClientId, Store};
+use crate::command::ReplySize;
 use crate::command::table::{
     self, Command, ConnectionCmd, KeyCmd, MemoryCmd, PubSubCmd, ServerCmd, Spec, TransactionCmd,
 };
 use crate::db::{Bytes, now_ms};
-use crate::resp::{Args, Reply};
+use crate::resp::{self, Args, Reply};
+
+/// The most bytes of commands a transaction holds.
+const MAX_QUEUED: usize = 2 * resp::MAX_BULK;
+/// Replies up to this long are kept however large the others were.
+const SMALL_REPLY: usize = 1024;
 
 fn error(message: &str) -> Reply {
     Reply::Error(message.into())
@@ -81,8 +87,12 @@ impl Store {
 
         match self.transaction(id) {
             Some(transaction) => {
-                transaction.queued.push((spec, args));
-                Reply::Simple("QUEUED")
+                if transaction.push(spec, args, MAX_QUEUED) {
+                    Reply::Simple("QUEUED")
+                } else {
+                    transaction.failed = true;
+                    error("ERR transaction is too large")
+                }
             }
             None => error("ERR no transaction"),
         }
@@ -176,6 +186,7 @@ impl Store {
 
         self.in_exec = true;
         let mut replies = Vec::with_capacity(transaction.queued.len());
+        let mut size = ReplySize::default();
 
         for (spec, args) in transaction.queued {
             // Permissions and the server's role may have changed since queueing.
@@ -184,7 +195,14 @@ impl Store {
                 Err(refused) => Some(refused),
             };
 
-            replies.push(reply.unwrap_or(Reply::Null));
+            let reply = reply.unwrap_or(Reply::Null);
+            // Every command runs, but past the limit the large replies are not
+            // kept.
+            let bytes = reply.payload();
+            replies.push(match size.add(bytes) {
+                Err(too_large) if bytes > SMALL_REPLY => error(too_large.message()),
+                _ => reply,
+            });
         }
 
         self.in_exec = false;

@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 
 use super::table::SortCmd;
-use super::{Context, Error, Result, parse_float, parse_int};
+use super::{Context, Error, ReplySize, Result, parse_float, parse_int};
 use crate::db::{Bytes, Value};
 use crate::list::{List, Side};
 use crate::resp::Reply;
@@ -269,9 +269,14 @@ pub(super) fn execute(ctx: &mut Context, command: SortCmd, args: &[Bytes]) -> Re
         elements.into_iter().map(Some).collect()
     } else {
         let mut found = Vec::new();
+        let mut size = ReplySize::default();
 
         for element in &elements {
-            found.extend(gets.iter().map(|get| get.lookup(ctx, element)));
+            for get in &gets {
+                let value = get.lookup(ctx, element);
+                size.add(value.as_ref().map_or(0, Vec::len))?;
+                found.push(value);
+            }
         }
 
         found

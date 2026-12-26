@@ -37,6 +37,24 @@ pub(super) struct Transaction {
     pub queued: Vec<(Spec, Args)>,
     /// A command could not be queued, so `EXEC` must refuse.
     pub failed: bool,
+    /// The bytes of the queued arguments.
+    bytes: usize,
+}
+
+impl Transaction {
+    /// Queues a command, unless its arguments take the whole past `limit`.
+    pub(super) fn push(&mut self, spec: Spec, args: Args, limit: usize) -> bool {
+        let bytes = args.iter().map(|a| a.len() + size_of::<Bytes>()).sum();
+        let total = self.bytes.saturating_add(bytes);
+
+        if total > limit {
+            return false;
+        }
+
+        self.bytes = total;
+        self.queued.push((spec, args));
+        true
+    }
 }
 
 /// A command waiting for data.
@@ -113,5 +131,21 @@ impl Session {
             protocol: Protocol::Resp2,
             written: Written::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::table;
+
+    #[test]
+    fn a_transaction_holds_so_much_and_no_more() {
+        let args: Args = vec![b"GET".to_vec(), vec![b'k'; 100]];
+        let spec = table::classify(&args).unwrap();
+        let mut transaction = Transaction::default();
+        assert!(transaction.push(spec, args.clone(), 200));
+        assert!(!transaction.push(spec, args, 200));
+        assert_eq!(transaction.queued.len(), 1);
     }
 }

@@ -331,6 +331,39 @@ impl TimeReply {
     }
 }
 
+/// The most string bytes one reply may gather from many places. A client that
+/// far behind on reading is dropped anyway.
+pub(crate) const MAX_REPLY: usize = 256 * 1024 * 1024;
+
+/// Counts a reply as it is built. Commands that can name one value many times
+/// check it, so that a short request cannot take all the memory there is.
+#[derive(Default)]
+pub(crate) struct ReplySize(usize);
+
+impl ReplySize {
+    /// Adds `bytes`, refusing once the whole is past `MAX_REPLY`.
+    pub(crate) fn add(&mut self, bytes: usize) -> std::result::Result<(), Error> {
+        self.0 = self.0.saturating_add(bytes);
+
+        if self.0 > MAX_REPLY {
+            return Err(Error::Other("ERR reply is too large"));
+        }
+
+        Ok(())
+    }
+
+    /// Gathers `items`, making no more of them than fit.
+    pub(crate) fn gather(
+        &mut self,
+        items: impl IntoIterator<Item = Reply>,
+    ) -> std::result::Result<Vec<Reply>, Error> {
+        items
+            .into_iter()
+            .map(|item| self.add(item.payload()).map(|()| item))
+            .collect()
+    }
+}
+
 /// An array reply of strings.
 pub fn bulks<T: AsRef<[u8]>>(items: impl IntoIterator<Item = T>) -> Reply {
     let bulk = |item: T| Reply::Bulk(item.as_ref().to_vec());
