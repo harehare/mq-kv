@@ -9,6 +9,9 @@ use crate::resp::Reply;
 
 /// Runs a command for a client that is in the database `at`. The number of
 /// arguments has been checked.
+// Inlined, with the rare ones kept apart: a call of its own around `run`, which
+// every command takes, costs a few percent of a `SET`.
+#[inline(always)]
 pub fn run_in(
     dbs: &mut Databases,
     at: DbIndex,
@@ -18,12 +21,30 @@ pub fn run_in(
     args: &[Bytes],
 ) -> Reply {
     log.set_db(at);
+
+    match command {
+        Command::Keys(
+            across @ (KeyCmd::Flushall | KeyCmd::Swapdb | KeyCmd::Move | KeyCmd::Copy),
+        ) => run_across(dbs, at, now, log, across, args),
+        _ => run(&mut Context::new(&mut dbs[at], now, log), command, args),
+    }
+}
+
+/// The commands that reach beyond the database they are run in.
+#[inline(never)]
+fn run_across(
+    dbs: &mut Databases,
+    at: DbIndex,
+    now: u64,
+    log: &mut Log,
+    command: KeyCmd,
+    args: &[Bytes],
+) -> Reply {
     let result = match command {
-        Command::Keys(KeyCmd::Flushall) => Ok(flush_all(dbs, log, args)),
-        Command::Keys(KeyCmd::Swapdb) => swap(dbs, log, args),
-        Command::Keys(KeyCmd::Move) => move_key(dbs, at, now, log, args),
-        Command::Keys(KeyCmd::Copy) => copy(dbs, at, now, log, args),
-        _ => return run(&mut Context::new(&mut dbs[at], now, log), command, args),
+        KeyCmd::Flushall => Ok(flush_all(dbs, log, args)),
+        KeyCmd::Swapdb => swap(dbs, log, args),
+        KeyCmd::Move => move_key(dbs, at, now, log, args),
+        _ => copy(dbs, at, now, log, args),
     };
 
     result.unwrap_or_else(|e| Reply::Error(e.message().into()))
