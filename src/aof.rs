@@ -214,7 +214,6 @@ impl<R: Read> Commands<R> {
             }
 
             match resp::parse(rest) {
-                Ok(Some((args, _))) if args.is_empty() => return Err(refuse("empty command")),
                 Ok(Some((args, length))) => {
                     let logged = Logged::parse(args).map_err(refuse)?;
                     self.used += length;

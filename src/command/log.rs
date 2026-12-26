@@ -40,7 +40,8 @@ impl Logged {
 
     /// Reads what `encode` wrote, once parsed.
     pub fn parse(mut args: Args) -> std::result::Result<Self, &'static str> {
-        if args.first().is_none_or(|name| name != IN_DB) {
+        // What runs a command takes for granted that it has a name.
+        if args.first().ok_or("empty command")? != IN_DB {
             return Ok(Self::first(args));
         }
 

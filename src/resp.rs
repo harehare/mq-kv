@@ -57,52 +57,128 @@ pub fn number(text: &[u8]) -> Option<i64> {
     }
 }
 
-/// Parses one command from the front of `buf`, returning it and the bytes used.
-/// `None` means more input is needed. An empty command is to be ignored.
-pub fn parse(buf: &[u8]) -> Result<Option<(Args, usize)>, ProtocolError> {
-    let Some((head, mut pos)) = line(buf, 0)? else {
+/// Reads how many arguments follow, and where they start. `None` means more input
+/// is needed, or that this is an inline command.
+fn array(buf: &[u8]) -> Result<Option<(usize, usize)>, ProtocolError> {
+    let Some((head, pos)) = line(buf, 0)? else {
         return Ok(None);
     };
-
     let Some(count) = head.strip_prefix(b"*") else {
-        // Inline command, as typed into `nc` or telnet.
-        let args = head
-            .split(u8::is_ascii_whitespace)
-            .filter(|a| !a.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect();
-        return Ok(Some((args, pos)));
+        return Ok(None);
     };
-
     let count = number(count)
         .filter(|&n| n <= MAX_ARGS as i64)
         .ok_or(ProtocolError("invalid multibulk length"))?;
-    // Bounded, as the count is only a claim so far.
-    let mut args = Vec::with_capacity(count.clamp(0, 16) as usize);
 
-    for _ in 0..count.max(0) {
-        let Some((head, start)) = line(buf, pos)? else {
+    Ok(Some((count.max(0) as usize, pos)))
+}
+
+/// Reads the argument at `pos`, and where the next one starts. `None` means more
+/// input is needed.
+fn bulk(buf: &[u8], pos: usize) -> Result<Option<(&[u8], usize)>, ProtocolError> {
+    let Some((head, start)) = line(buf, pos)? else {
+        return Ok(None);
+    };
+    let len = head
+        .strip_prefix(b"$")
+        .and_then(number)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= MAX_BULK)
+        .ok_or(ProtocolError("invalid bulk length"))?;
+    let end = start + len;
+
+    match buf.get(end..end + 2) {
+        Some(b"\r\n") => Ok(Some((&buf[start..end], end + 2))),
+        Some(_) => Err(ProtocolError("bulk string not terminated")),
+        None => Ok(None),
+    }
+}
+
+/// Parses one command from the front of `buf`, returning it and the bytes used.
+/// `None` means more input is needed. An empty command is to be ignored.
+pub fn parse(buf: &[u8]) -> Result<Option<(Args, usize)>, ProtocolError> {
+    let Some((count, mut pos)) = array(buf)? else {
+        // Inline command, as typed into `nc` or telnet.
+        return Ok(line(buf, 0)?.map(|(head, pos)| {
+            let args = head
+                .split(u8::is_ascii_whitespace)
+                .filter(|a| !a.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            (args, pos)
+        }));
+    };
+
+    // Bounded, as the count is only a claim so far.
+    let mut args = Vec::with_capacity(count.min(16));
+
+    for _ in 0..count {
+        let Some((arg, next)) = bulk(buf, pos)? else {
             return Ok(None);
         };
 
-        let len = head
-            .strip_prefix(b"$")
-            .and_then(number)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n <= MAX_BULK)
-            .ok_or(ProtocolError("invalid bulk length"))?;
-        let end = start + len;
-
-        match buf.get(end..end + 2) {
-            Some(b"\r\n") => args.push(buf[start..end].to_vec()),
-            Some(_) => return Err(ProtocolError("bulk string not terminated")),
-            None => return Ok(None),
-        }
-
-        pos = end + 2;
+        args.push(arg.to_vec());
+        pos = next;
     }
 
     Ok(Some((args, pos)))
+}
+
+/// How far a command that has not all arrived has been read, so that the rest of
+/// it is not read from the start each time more comes: one of a million
+/// arguments comes in hundreds of parts.
+#[derive(Debug, Default)]
+pub struct Partial {
+    /// Where the first argument not known to be whole starts, or 0 when nothing
+    /// is known.
+    pos: usize,
+    /// How many arguments are left from there.
+    left: usize,
+}
+
+impl Partial {
+    /// Whether a command has been read in part.
+    pub fn is_open(&self) -> bool {
+        self.pos > 0
+    }
+
+    /// Like the function `parse`. Until it returns a command, `buf` must be what
+    /// it was the last time with more at its end.
+    pub fn parse(&mut self, buf: &[u8]) -> Result<Option<(Args, usize)>, ProtocolError> {
+        if self.is_open() && !self.advance(buf)? {
+            return Ok(None);
+        }
+
+        let parsed = parse(buf)?;
+
+        if parsed.is_some() {
+            *self = Self::default();
+        } else {
+            self.advance(buf)?;
+        }
+
+        Ok(parsed)
+    }
+
+    /// Passes over the arguments that are whole. Returns whether all are.
+    fn advance(&mut self, buf: &[u8]) -> Result<bool, ProtocolError> {
+        if !self.is_open() {
+            let Some((count, pos)) = array(buf)? else {
+                return Ok(false);
+            };
+            *self = Self { pos, left: count };
+        }
+
+        while self.left > 0 {
+            let Some((_, pos)) = bulk(buf, self.pos)? else {
+                return Ok(false);
+            };
+            self.pos = pos;
+            self.left -= 1;
+        }
+
+        Ok(true)
+    }
 }
 
 /// A reply to a client.
@@ -260,6 +336,37 @@ mod tests {
 
         let args = vec![b"GET".to_vec(), b"a\r\n".to_vec()];
         assert_eq!(parse(input), Ok(Some((args, input.len()))));
+    }
+
+    #[test]
+    fn a_command_in_parts_is_read_as_a_whole_one() {
+        let inputs: [&[u8]; 9] = [
+            b"*2\r\n$3\r\nGET\r\n$3\r\na\r\n\r\n*1\r\n$4\r\nPING\r\n",
+            b"*3\r\n$0\r\n\r\n$1\r\n*\r\n$2\r\n$1\r\n",
+            b"PING a b\r\n",
+            b"*0\r\n",
+            b"*-1\r\n",
+            b"*x\r\n",
+            b"*2\r\n$1\r\na\r\n$-1\r\n",
+            b"*2\r\n$1\r\nab\r\n",
+            b"*2\r\n$1\r\na\r\n:1\r\n",
+        ];
+
+        for input in inputs {
+            for step in 1..=input.len() {
+                let mut partial = Partial::default();
+
+                for end in (step..=input.len()).step_by(step) {
+                    let expected = parse(&input[..end]);
+                    assert_eq!(partial.parse(&input[..end]), expected, "{end} by {step}");
+
+                    if expected != Ok(None) {
+                        assert!(expected.is_err() || !partial.is_open());
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

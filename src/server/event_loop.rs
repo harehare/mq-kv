@@ -48,6 +48,8 @@ struct Connection {
     input: Vec<u8>,
     /// Bytes of `input` already run.
     used: usize,
+    /// The command after them, if only part of it is there.
+    partial: resp::Partial,
     output: Vec<u8>,
     /// Bytes of `output` already written.
     sent: usize,
@@ -71,6 +73,7 @@ impl Connection {
             stream,
             input: Vec::new(),
             used: 0,
+            partial: resp::Partial::default(),
             output: Vec::new(),
             sent: 0,
             holds: VecDeque::new(),
@@ -165,7 +168,7 @@ impl Connection {
         let batch = store.batch(self.id);
 
         while !self.closing && !store.is_blocked(self.id) {
-            if batch > 1 && ahead.is_empty() {
+            if batch > 1 && ahead.is_empty() && !self.partial.is_open() {
                 ahead.reserve(batch);
                 parse_ahead(&self.input[self.used..], batch, &mut ahead);
                 store.prefetch(self.id, &ahead);
@@ -173,7 +176,7 @@ impl Connection {
 
             let next = ahead.pop_front().map_or_else(
                 // Cut short or wrong.
-                || resp::parse(&self.input[self.used..]),
+                || self.partial.parse(&self.input[self.used..]),
                 |command| Ok(Some(command)),
             );
 

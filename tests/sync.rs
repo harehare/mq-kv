@@ -1,5 +1,6 @@
 mod common;
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -179,4 +180,52 @@ fn a_late_answer_does_not_keep_a_group_together() {
 
     answer(1_000_000_000);
     assert_eq!(c.run("GET k"), "$-1");
+}
+
+/// What a primary sends is taken in by code that expects every command to have a
+/// name, so a link that brings one without is given up.
+#[test]
+fn an_empty_command_from_the_primary_does_no_harm() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let replica = serve(move || {
+        let mut store = Store::new(Config::default());
+        store.follow("127.0.0.1".into(), port);
+        store
+    });
+
+    let end = "*1\r\n$12\r\nSNAPSHOT-END\r\n";
+    let multi = "*1\r\n$5\r\nMULTI\r\n";
+    let unnamed = "*2\r\n$4\r\nINDB\r\n$1\r\n1\r\n";
+    let set = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+    let mut client = Client::new(replica);
+    listener.set_nonblocking(true).unwrap();
+    // Not without end: a replica that is gone does not connect.
+    let accept = || {
+        let begun = Instant::now();
+
+        loop {
+            if let Ok((link, _)) = listener.accept() {
+                link.set_nonblocking(false).unwrap();
+                return link;
+            }
+
+            assert!(begun.elapsed() < Duration::from_secs(10), "no link");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    for before in ["", end, &[end, multi].concat()] {
+        for empty in ["*0\r\n", "*-1\r\n"] {
+            let mut link = accept();
+            link.write_all([before, empty].concat().as_bytes()).unwrap();
+            assert_eq!(client.run("PING"), "+PONG");
+        }
+    }
+
+    // The replica goes on with a link that is as it should be.
+    let mut link = accept();
+    link.write_all([end, unnamed, set].concat().as_bytes())
+        .unwrap();
+    client.until("GET k", |v| v == "v");
 }

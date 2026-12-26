@@ -86,3 +86,32 @@ fn a_transaction_runs_all_but_keeps_only_what_fits() {
     );
     assert_eq!(client.run("PING"), "+PONG");
 }
+
+/// Reading it from the start each time more came took time by the square.
+#[test]
+fn a_command_of_many_arguments_is_read_once() {
+    let addr = common::start(Config::default);
+    let mut client = common::Client::new(addr);
+    let pairs = 250_000;
+    let mut command = format!("*{}\r\n$4\r\nMSET\r\n", 2 * pairs + 1);
+    command.push_str(&"$1\r\nk\r\n$1\r\nv\r\n".repeat(pairs));
+
+    let begun = std::time::Instant::now();
+    client.write(command.as_bytes());
+    assert_eq!(client.read(), "+OK");
+    let all = begun.elapsed();
+
+    // The same in a hundred commands, which are read once in any case.
+    let part = pairs / 100;
+    let mut parts = format!("*{}\r\n$4\r\nMSET\r\n", 2 * part + 1);
+    parts.push_str(&"$1\r\nk\r\n$1\r\nv\r\n".repeat(part));
+    let begun = std::time::Instant::now();
+    client.write(parts.repeat(100).as_bytes());
+
+    for _ in 0..100 {
+        assert_eq!(client.read(), "+OK");
+    }
+
+    let split = begun.elapsed();
+    assert!(all < split * 5, "{all:?}, but {split:?} in parts");
+}
