@@ -192,7 +192,8 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
         }
     }
 
-    let mut keys = Vec::new();
+    // About what is asked for, but not on the word of the client alone.
+    let mut keys = Vec::with_capacity(count.min(1024));
     let mut seen = 0;
 
     // Bounds the work on a sparse table.

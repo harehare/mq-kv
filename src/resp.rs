@@ -1,6 +1,6 @@
 //! Request parsing and reply encoding, in RESP2 and RESP3.
 
-use std::io::Write;
+use crate::intset::Digits;
 
 const MAX_LINE: usize = 64 * 1024;
 const MAX_ARGS: usize = 1024 * 1024;
@@ -178,7 +178,7 @@ impl Reply {
         match self {
             Self::Simple(s) => line_reply(out, b'+', s.as_bytes()),
             Self::Error(message) => line_reply(out, b'-', message.as_bytes()),
-            Self::Int(n) => number_reply(out, b':', n),
+            Self::Int(n) => number_reply(out, b':', *n),
             Self::Bulk(data) => bulk_reply(out, data),
             Self::Null | Self::NullArray if resp3 => out.extend_from_slice(b"_\r\n"),
             Self::Null => out.extend_from_slice(b"$-1\r\n"),
@@ -218,10 +218,14 @@ fn bulk_reply(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(b"\r\n");
 }
 
-fn number_reply(out: &mut Vec<u8>, kind: u8, n: impl std::fmt::Display) {
+/// A number or a length on its own line. Every reply has some, so they are not
+/// put through `fmt`.
+fn number_reply(out: &mut Vec<u8>, kind: u8, n: impl TryInto<i64>) {
     out.push(kind);
-    // Writing to a `Vec` cannot fail.
-    let _ = write!(out, "{n}\r\n");
+    // No length reaches `i64::MAX` in memory.
+    let digits = Digits::of(n.try_into().unwrap_or(i64::MAX));
+    out.extend_from_slice(digits.as_bytes());
+    out.extend_from_slice(b"\r\n");
 }
 
 fn line_reply(out: &mut Vec<u8>, kind: u8, text: &[u8]) {
@@ -235,7 +239,11 @@ fn line_reply(out: &mut Vec<u8>, kind: u8, text: &[u8]) {
 
 /// Encodes a command the way a client sends it.
 pub fn encode_command(args: &[Vec<u8>], out: &mut Vec<u8>) {
-    Reply::Array(args.iter().cloned().map(Reply::Bulk).collect()).encode(out, Protocol::Resp2);
+    number_reply(out, b'*', args.len());
+
+    for arg in args {
+        bulk_reply(out, arg);
+    }
 }
 
 #[cfg(test)]
