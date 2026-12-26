@@ -2205,6 +2205,37 @@ GEOSEARCH world FROMLONLAT 10.3 49.8 BYRADIUS 3000 km
 GEOSEARCH world FROMLONLAT 10.3 49.8 BYRADIUS 9000 km
 GEOSEARCH world FROMLONLAT 10.3 49.8 BYBOX 2000 300 km WITHDIST
 GEOSEARCH world FROMLONLAT 10.3 49.8 BYRADIUS 800 mi COUNT 5 ANY
+# Expiries at the edges, and picks whose reply does not depend on chance.
+SET edge v EX 9223372036854775
+SET edge v EX 9223372036854775807
+EXPIRE none 9223372036854775807
+SADD one a
+SRANDMEMBER one
+SRANDMEMBER one 3
+SRANDMEMBER one -3
+SRANDMEMBER one 0
+SRANDMEMBER none
+SRANDMEMBER none 2
+HSET onef f v
+HRANDFIELD onef
+HRANDFIELD onef -2 WITHVALUES
+ZADD onez 1 a
+ZRANDMEMBER onez -2 WITHSCORES
+ZRANDMEMBER none
+SPOP one 0
+SPOP one 5
+SPOP one
+SET gx v
+GETEX gx EX 100
+TTL gx
+GETEX gx PERSIST
+TTL gx
+GETEX gx PXAT 1
+EXISTS gx
+HGETEX onef EX 100 FIELDS 1 f
+HTTL onef FIELDS 1 f
+HGETEX onef PERSIST FIELDS 1 f
+HTTL onef FIELDS 1 f
 """.strip().splitlines()
 
 
@@ -2293,9 +2324,17 @@ def main():
 
     listed = theirs([b"COMMAND", b"LIST"])
     top = {c.decode().upper() for c in listed if b"|" not in c}
-    # Sent bare, these end the connection, or in mq-kv's case mean something else.
+    # Sent bare, these end the server, or in mq-kv's case mean something else.
     skip = {"QUIT", "SYNC", "SHUTDOWN"}
-    have = [c for c in top - skip if not str(ours([c.encode()])).count("unknown command")]
+    have = []
+
+    # A connection for each, as some change what later replies mean.
+    for name in sorted(top - skip):
+        reply = connect(int(sys.argv[1]))([name.encode()])
+
+        if "unknown command" not in str(reply):
+            have.append(name)
+
     have += ["QUIT", "SHUTDOWN"]
     ours([b"FLUSHALL"])
     print(f"commands: {len(have)} of Valkey's {len(top)}")
