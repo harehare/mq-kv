@@ -103,16 +103,17 @@ impl Connection {
         while self.holds.pop_front_if(|h| h.offset <= committed).is_some() {}
     }
 
-    /// Returns `false` once the connection should be dropped. An error is fatal
-    /// to the server: the changes could not be logged.
+    /// Reads and runs what is there, leaving the replies in the output. Returns
+    /// `false` once the connection should be dropped. An error is fatal to the
+    /// server: the changes could not be logged.
     fn drive(&mut self, store: &mut Store, chunk: &mut [u8], ready: Ready) -> io::Result<bool> {
         let until = Instant::now() + TURN;
         let resumed = std::mem::take(&mut self.unfinished);
         let mut more = resumed || ready != Ready::Write || self.stream.is_tls();
         self.ended |= ready == Ready::Closed;
 
-        if resumed && !self.run(store, until)? {
-            return Ok(false);
+        if resumed {
+            self.process(store, until)?;
         }
 
         while more && !self.closing && !self.unfinished {
@@ -124,11 +125,7 @@ impl Connection {
                     more = n == chunk.len() || self.ended || self.stream.is_tls();
                     self.input.extend_from_slice(&chunk[..n]);
                     self.account(store);
-
-                    if !self.run(store, until)? {
-                        return Ok(false);
-                    }
-
+                    self.process(store, until)?;
                     self.unfinished |= more && Instant::now() >= until;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -137,21 +134,18 @@ impl Connection {
             }
         }
 
-        if self.flush().is_err() {
-            return Ok(false);
+        Ok(true)
+    }
+
+    /// Sends what it can of the output. Returns `false` once the connection should
+    /// be dropped.
+    fn send(&mut self) -> bool {
+        if self.flush().is_err() || self.unsent() > self.limit {
+            return false;
         }
 
         let done = self.unsent() == 0 && !self.stream.has_pending();
-        Ok(!(self.closing && done))
-    }
-
-    /// Runs what is in the input and sends the replies. Returns `false` once the
-    /// connection should be dropped.
-    fn run(&mut self, store: &mut Store, until: Instant) -> io::Result<bool> {
-        self.process(store, until)?;
-        // Logged before the client can see the reply.
-        store.commit()?;
-        Ok(self.flush().is_ok() && self.unsent() <= self.limit)
+        !(self.closing && done)
     }
 
     fn account(&mut self, store: &mut Store) {
@@ -203,6 +197,7 @@ impl Connection {
                     }
 
                     if self.unsent() > self.limit {
+                        self.unfinished = true;
                         break;
                     }
 
@@ -353,6 +348,10 @@ struct Server {
     held: HashSet<Token>,
     /// Connections to go on with in the next turn.
     unfinished: HashSet<Token>,
+    /// Connections with replies that may tell of changes not logged yet.
+    answered: Vec<Token>,
+    /// When the first of those got its turn.
+    answered_at: Instant,
     /// Connections may be waiting that could not be accepted.
     refused: bool,
 }
@@ -420,7 +419,50 @@ impl Server {
         };
 
         if connection.drive(&mut self.store, &mut self.chunk, ready)? {
+            self.answer_soon(token)
+        } else {
+            let id = connection.id;
+            self.close(id);
+            Ok(())
+        }
+    }
+
+    /// Has the replies of a connection sent, once what they tell of is logged.
+    ///
+    /// That is done for many at once, as each write to the log takes a system
+    /// call, and with `always` a wait for the disk. The first is not kept waiting
+    /// for much longer than one turn.
+    fn answer_soon(&mut self, token: Token) -> io::Result<()> {
+        if self.answered.is_empty() {
+            self.answered_at = Instant::now();
+        }
+
+        self.answered.push(token);
+
+        if self.store.aof.is_none() || self.answered_at.elapsed() >= TURN {
+            self.answer()?;
+        }
+
+        Ok(())
+    }
+
+    /// Logs what was run, and only then sends the replies.
+    fn answer(&mut self) -> io::Result<()> {
+        self.store.commit()?;
+
+        for token in std::mem::take(&mut self.answered) {
+            let Some(connection) = self.connections.get_mut(&token) else {
+                continue;
+            };
+
+            let keep = connection.send();
             connection.account(&mut self.store);
+
+            if !keep {
+                let id = connection.id;
+                self.close(id);
+                continue;
+            }
 
             if !connection.holds.is_empty() {
                 self.held.insert(token);
@@ -429,9 +471,6 @@ impl Server {
             if connection.unfinished {
                 self.unfinished.insert(token);
             }
-        } else {
-            let id = connection.id;
-            self.close(id);
         }
 
         Ok(())
@@ -463,7 +502,7 @@ impl Server {
             let unblocked = self.store.take_unblocked();
 
             if unblocked.is_empty() {
-                return Ok(());
+                return self.answer();
             }
 
             for (id, reply, hold) in unblocked {
@@ -479,23 +518,7 @@ impl Server {
                 }
 
                 connection.process(&mut self.store, Instant::now() + TURN)?;
-                self.store.commit()?;
-                let failed = connection.flush().is_err()
-                    || connection.unsent() > connection.limit
-                    || (connection.closing && connection.unsent() == 0);
-                connection.account(&mut self.store);
-
-                if !connection.holds.is_empty() {
-                    self.held.insert(id.token());
-                }
-
-                if connection.unfinished {
-                    self.unfinished.insert(id.token());
-                }
-
-                if failed {
-                    self.close(id);
-                }
+                self.answer_soon(id.token())?;
             }
         }
     }
@@ -593,6 +616,8 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         next_token: WAKER.0,
         held: HashSet::new(),
         unfinished: HashSet::new(),
+        answered: Vec::new(),
+        answered_at: Instant::now(),
         refused: false,
     };
     let mut last_cron = Instant::now();
@@ -634,6 +659,8 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         for token in unfinished {
             server.ready(token, Ready::Read)?;
         }
+
+        server.answer()?;
 
         if last_cron.elapsed() >= CRON_PERIOD {
             server.store.cron()?;

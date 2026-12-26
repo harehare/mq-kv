@@ -85,9 +85,14 @@ fn start(path: &Path) -> (Server, TcpStream) {
 }
 
 fn start_with(path: &Path, extra: &[&str]) -> (Server, TcpStream) {
+    start_by(Command::new(env!("CARGO_BIN_EXE_mq-kv")), path, extra)
+}
+
+/// Starts a server with `command`, which takes the arguments of one.
+fn start_by(mut command: Command, path: &Path, extra: &[&str]) -> (Server, TcpStream) {
     let addr = common::free_addr();
     let alone = common::starting();
-    let child = Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+    let child = command
         .args(["--aof", path.to_str().unwrap(), "--appendfsync", "always"])
         .args(extra)
         .arg(addr.to_string())
@@ -137,6 +142,60 @@ fn acknowledged_writes_survive_a_kill() {
         "GET k\r\nTTL k\r\nLRANGE l 0 -1\r\nGET n\r\n",
         "$1\r\nv\r\n:1000\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\n1\r\n",
     );
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Replies to many clients are sent after one write to the log, which has to come
+/// first. Here one such write fails, and nobody may be told of what was in it.
+#[test]
+fn clients_are_only_told_what_is_in_the_log() {
+    use std::io::Read;
+
+    let path = temp("many");
+    let mut limited = Command::new("sh");
+    // In blocks of 512 bytes: room for about a thousand commands.
+    let script = "ulimit -f 64; exec \"$0\" \"$@\"";
+    limited.args(["-c", script, env!("CARGO_BIN_EXE_mq-kv")]);
+    let (mut server, first) = start_by(limited, &path, &[]);
+    let addr = first.peer_addr().unwrap();
+
+    let clients: Vec<_> = (0..20)
+        .map(|client| {
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                let mut told = 0;
+                let mut reply = [0; 64];
+
+                // Until the server is gone.
+                while stream
+                    .write_all(format!("INCR n{client}\r\n").as_bytes())
+                    .is_ok()
+                {
+                    match stream.read(&mut reply) {
+                        Ok(n) if n > 0 => told += 1,
+                        _ => break,
+                    }
+                }
+
+                told
+            })
+        })
+        .collect();
+
+    let told: Vec<u64> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+    assert!(!server.0.wait().unwrap().success());
+    assert!(told.iter().all(|&n| n > 0), "{told:?}");
+    let mut db = load(&path).unwrap();
+
+    for (client, told) in told.into_iter().enumerate() {
+        let kept: u64 = string(&mut db, &format!("n{client}"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        // One more may have been logged, with nobody told.
+        assert!(kept == told || kept == told + 1, "{kept} of {told}");
+    }
+
     std::fs::remove_file(path).unwrap();
 }
 
