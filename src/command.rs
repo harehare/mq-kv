@@ -181,6 +181,12 @@ macro_rules! typed_or_insert {
 /// Typed access to a key.
 pub(crate) use {typed, typed_or_insert};
 
+/// Whether a time can be read back from the log, which takes it as an `i64`. One
+/// that cannot would stop the next start.
+pub(crate) fn is_loggable(time: u64) -> bool {
+    i64::try_from(time).is_ok()
+}
+
 /// Parses a whole number.
 pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
     crate::resp::number(arg).ok_or(Error::NotInteger)

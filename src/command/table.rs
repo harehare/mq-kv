@@ -192,6 +192,11 @@ impl Spec {
         }
     }
 
+    /// The number of arguments, as `COMMAND` gives it: negative for at least.
+    pub fn arity(&self) -> i64 {
+        self.arity.into()
+    }
+
     /// The arguments that are keys.
     pub fn keys<'a>(&self, args: &'a [Vec<u8>]) -> impl Iterator<Item = &'a [u8]> {
         let (mut skip, mut step) = (1, 1);

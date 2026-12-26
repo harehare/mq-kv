@@ -390,3 +390,32 @@ fn a_rewrite_loads_when_the_last_id_was_lowered_below_a_trimmed_pending_entry() 
     assert_eq!(dump(&load(&path).unwrap()), dump(&db));
     std::fs::remove_file(path).unwrap();
 }
+
+/// What is logged must be readable: an expiry too far off would stop the next
+/// start.
+#[test]
+fn an_expiry_too_far_off_is_refused() {
+    let mut db = mq_kv::db::Db::new();
+    let mut log = mq_kv::command::Log::recording();
+    let far = "9223372036854775";
+
+    for command in [
+        format!("SET k v EX {far}"),
+        format!("SETEX k {far} v"),
+        format!("MSETEX 1 k v EX {far}"),
+        format!("HSETEX h EX {far} FIELDS 1 f v"),
+        format!("INCREX n EX {far}"),
+        "SET k v PX 9223372036854775807".to_string(),
+        "RESTORE k 9223372036854775807 x".to_string(),
+    ] {
+        let args: Vec<Vec<u8>> = command.split(' ').map(|a| a.into()).collect();
+        let mut ctx = mq_kv::command::Context::new(&mut db, 1_000_000, &mut log);
+        let reply = mq_kv::command::execute(&mut ctx, &args);
+        assert!(
+            matches!(reply, mq_kv::resp::Reply::Error(_)),
+            "{command}: {reply:?}"
+        );
+    }
+
+    assert!(log.is_empty());
+}

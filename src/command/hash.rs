@@ -2,8 +2,8 @@ use super::keys::ExpireIf;
 use super::string::time_option;
 use super::table::HashCmd;
 use super::{
-    Context, Error, Result, ScanArgs, TimeBase, TimeUnit, bulks, float_sum, parse_float, parse_int,
-    parse_term, sample, typed, typed_or_insert,
+    Context, Error, Result, ScanArgs, TimeBase, TimeUnit, bulks, float_sum, is_loggable,
+    parse_float, parse_int, parse_term, sample, typed, typed_or_insert,
 };
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -148,6 +148,7 @@ fn time(ctx: &Context, name: &[u8], value: &[u8]) -> std::result::Result<u64, Er
     value
         .checked_mul(unit.millis())
         .and_then(|t| t.checked_add(base.millis(ctx.now)))
+        .filter(|&t| is_loggable(t))
         .ok_or(Error::Other("ERR invalid expire time"))
 }
 

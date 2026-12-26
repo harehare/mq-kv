@@ -1,7 +1,7 @@
 use super::table::StringCmd;
 use super::{
-    Context, Error, Result, TimeBase, TimeUnit, float_sum, parse_float, parse_int, parse_term,
-    range, typed, typed_or_insert,
+    Context, Error, Result, TimeBase, TimeUnit, float_sum, is_loggable, parse_float, parse_int,
+    parse_term, range, typed, typed_or_insert,
 };
 use super::{increx, lcs};
 use crate::db::{Bytes, Value};
@@ -346,6 +346,7 @@ fn expire_time(
         .filter(|&t| t > 0)
         .and_then(|t| t.checked_mul(unit.millis()))
         .and_then(|t| t.checked_add(base.millis(now)))
+        .filter(|&t| is_loggable(t))
         .ok_or(Error::Other("ERR invalid expire time in 'set' command"))
 }
 

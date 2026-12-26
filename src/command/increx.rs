@@ -2,7 +2,10 @@
 //! What a rate limiter needs.
 
 use super::string::time_option;
-use super::{Context, Error, Result, TimeBase, TimeUnit, float_sum, parse_float, parse_int, typed};
+use super::{
+    Context, Error, Result, TimeBase, TimeUnit, float_sum, is_loggable, parse_float, parse_int,
+    typed,
+};
 use crate::db::{Bytes, Value};
 use crate::resp::Reply;
 
@@ -232,6 +235,7 @@ fn run<N: Number>(ctx: &mut Context, key: &Bytes, options: &Options) -> Result {
                 .filter(|&t| t > 0)
                 .and_then(|t| t.checked_mul(unit.millis()))
                 .and_then(|t| t.checked_add(base.millis(ctx.now)))
+                .filter(|&t| is_loggable(t))
                 .ok_or(Error::Other("ERR invalid expire time in 'increx' command"))?,
         ),
         _ => None,
