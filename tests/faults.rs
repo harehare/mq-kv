@@ -861,10 +861,11 @@ fn clients_can_find_the_primary_after_a_switch() {
         .find(|&&i| nodes[i].client().run("ROLE").starts_with("[master "))
         .unwrap();
     nodes[old].signal("-CONT");
-    nodes[old].up();
 
-    // One that only reads is let go, rather than left with a replica.
+    // One that only reads is let go, rather than left with a replica. Waiting
+    // for that first: it lets go of every client, one asking how it is too.
     assert!(reader.closed());
+    nodes[old].up();
 
     let addr = nodes[new].addr;
     let role = nodes[old].client().run("ROLE");
