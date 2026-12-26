@@ -4,13 +4,12 @@
 use crate::footprint::Samples;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::iter;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::entry::Entry;
 use crate::prefetch::prefetch;
 
-/// Buckets of an empty table.
-const INITIAL_SIZE: usize = 1;
 /// Entries that fit a bucket itself.
 const WAYS: usize = 6;
 /// Grow when buckets hold this many entries on average.
@@ -22,10 +21,16 @@ const BUCKETS_PER_SAMPLE: usize = 64;
 /// Empty buckets one rehash step may skip, per bucket it moves.
 const EMPTY_VISITS: usize = 10;
 
+/// Drawn once and used by every table: a small one would take twice the memory
+/// with a key of its own.
+static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// What `key` hashes to in every table, until the process ends.
+///
 /// Unlike `hash_one`, leaves out the length, which only matters between the parts
 /// of a longer key.
-pub fn hash(hasher: &RandomState, key: &[u8]) -> u64 {
-    let mut hasher = hasher.build_hasher();
+pub fn hash(key: &[u8]) -> u64 {
+    let mut hasher = HASHER.build_hasher();
     hasher.write(key);
     hasher.finish()
 }
@@ -123,16 +128,40 @@ impl<V> Bucket<V> {
 /// A hash table that resizes a few buckets at a time.
 #[derive(Clone)]
 pub struct Dict<V> {
-    /// `[1]` is non-empty only while rehashing.
-    tables: [Vec<Bucket<V>>; 2],
-    used: [usize; 2],
-    /// Next bucket of `tables[0]` to move.
-    rehash_idx: Option<usize>,
-    hasher: RandomState,
+    /// None until the first insert.
+    table: Box<[Bucket<V>]>,
+    /// Entries in `table`.
+    used: usize,
+    /// Apart, as few tables are being resized at any time.
+    moving: Option<Box<Moving<V>>>,
 }
 
-fn buckets<V>(size: usize) -> Vec<Bucket<V>> {
+const _: () = assert!(size_of::<Dict<u64>>() == 32);
+
+/// A resize under way.
+#[derive(Clone)]
+struct Moving<V> {
+    /// Never without buckets.
+    to: Box<[Bucket<V>]>,
+    /// Entries in `to`.
+    used: usize,
+    /// Next bucket of the old table to move.
+    next: usize,
+}
+
+fn buckets<V>(size: usize) -> Box<[Bucket<V>]> {
     iter::repeat_with(Bucket::default).take(size).collect()
+}
+
+/// Which of `size` buckets a hash belongs to.
+fn index(hash: u64, size: usize) -> usize {
+    hash as usize & (size - 1)
+}
+
+/// How many entries `size` buckets take before there are to be more.
+fn limit(size: usize) -> usize {
+    // A lone bucket is filled up: it cannot be crowded by chance.
+    if size == 1 { WAYS } else { size * FILL }
 }
 
 impl<V> Default for Dict<V> {
@@ -145,8 +174,7 @@ impl<V> Dict<V> {
     /// Bytes it holds on the heap, with what `held` says each value holds.
     pub fn heap_size(&self, samples: Samples, held: impl Fn(&V) -> usize) -> usize {
         let buckets: usize = self
-            .tables
-            .iter()
+            .tables()
             .map(|table| {
                 // Counting what overflows takes reading a bucket, so a large
                 // table is judged from some of them.
@@ -158,7 +186,7 @@ impl<V> Dict<V> {
                     iter::successors(bucket.next.as_deref(), |b| b.next.as_deref())
                 });
                 let overflow = overflow.count() * table.len() / looked.max(1);
-                (table.capacity() + overflow) * size_of::<Bucket<V>>()
+                (table.len() + overflow) * size_of::<Bucket<V>>()
             })
             .sum();
         let entries = self
@@ -167,24 +195,26 @@ impl<V> Dict<V> {
         buckets + samples.total(self.len(), entries)
     }
 
-    /// An empty table.
+    /// An empty table, which holds nothing on the heap.
     pub fn new() -> Self {
-        Self::with_hasher(RandomState::new())
+        Self {
+            table: Box::default(),
+            used: 0,
+            moving: None,
+        }
     }
 
-    /// An empty table that hashes names with `hasher`.
-    pub fn with_hasher(hasher: RandomState) -> Self {
-        Self {
-            tables: [buckets(INITIAL_SIZE), Vec::new()],
-            used: [0, 0],
-            rehash_idx: None,
-            hasher,
-        }
+    /// The old and the new table, those that have buckets.
+    fn tables(&self) -> impl Iterator<Item = &[Bucket<V>]> {
+        let new = self.moving.as_deref().map(|moving| &*moving.to);
+        iter::once(&*self.table)
+            .chain(new)
+            .filter(|table| !table.is_empty())
     }
 
     /// Number of entries.
     pub fn len(&self) -> usize {
-        self.used[0] + self.used[1]
+        self.used + self.moving.as_ref().map_or(0, |moving| moving.used)
     }
 
     /// Whether there are no entries.
@@ -194,12 +224,22 @@ impl<V> Dict<V> {
 
     /// Whether entries are still being moved to a new table.
     pub fn is_rehashing(&self) -> bool {
-        self.rehash_idx.is_some()
+        self.moving.is_some()
     }
 
     /// Bucket count of the table being filled.
     pub fn capacity(&self) -> usize {
-        self.tables[usize::from(self.is_rehashing())].len()
+        self.moving
+            .as_ref()
+            .map_or(self.table.len(), |moving| moving.to.len())
+    }
+
+    /// The buckets that may hold something: those already moved are empty.
+    fn live(&self) -> (&[Bucket<V>], &[Bucket<V>]) {
+        match &self.moving {
+            Some(moving) => (&self.table[moving.next..], &moving.to),
+            None => (&self.table, &[]),
+        }
     }
 
     /// Some key, picked by `random`. Not uniform across buckets.
@@ -208,18 +248,12 @@ impl<V> Dict<V> {
             return None;
         }
 
-        let (old, new) = (self.tables[0].len(), self.tables[1].len());
-        // Buckets already moved are empty.
-        let skip = self.rehash_idx.unwrap_or(0);
+        let (old, new) = self.live();
+        let count = (old.len() + new.len()) as u64;
 
         loop {
-            let i = skip + (random % (old - skip + new) as u64) as usize;
-
-            let bucket = if i < old {
-                &self.tables[0][i]
-            } else {
-                &self.tables[1][i - old]
-            };
+            let i = (random % count) as usize;
+            let bucket = old.get(i).unwrap_or_else(|| &new[i - old.len()]);
 
             random = random.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ 1;
             let held = bucket.iter().count() as u64;
@@ -241,22 +275,16 @@ impl<V> Dict<V> {
             return None;
         }
 
-        let (old, new) = (self.tables[0].len(), self.tables[1].len());
-        // Buckets already moved are empty.
-        let skip = self.rehash_idx.unwrap_or(0);
+        let (old, new) = self.live();
+        let count = (old.len() + new.len()) as u64;
         let mut draw = move || {
             random = random.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ 1;
             random
         };
 
         loop {
-            let i = skip + (draw() % (old - skip + new) as u64) as usize;
-
-            let bucket = if i < old {
-                &self.tables[0][i]
-            } else {
-                &self.tables[1][i - old]
-            };
+            let i = (draw() % count) as usize;
+            let bucket = old.get(i).unwrap_or_else(|| &new[i - old.len()]);
 
             // A place that holds nothing starts over: taking any entry of the
             // bucket would favor those in buckets that hold few.
@@ -270,40 +298,30 @@ impl<V> Dict<V> {
 
     /// Every entry exactly once.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
-        self.tables.iter().flatten().flat_map(Bucket::iter)
+        self.tables().flatten().flat_map(Bucket::iter)
     }
 
-    fn hash(&self, key: &[u8]) -> u64 {
-        hash(&self.hasher, key)
-    }
-
-    /// The name that hashes to `hash`, if there is one.
-    pub fn name_of(&self, hash: u64) -> Option<&[u8]> {
-        let tables = self.tables.iter().filter(|table| !table.is_empty());
-
-        tables
-            .flat_map(|table| table[hash as usize & (table.len() - 1)].chain())
+    /// The name that hashes to `wanted`, if there is one.
+    pub fn name_of(&self, wanted: u64) -> Option<&[u8]> {
+        self.tables()
+            .flat_map(|table| table[index(wanted, table.len())].chain())
             .flat_map(|bucket| bucket.tags.iter().zip(&bucket.entries))
-            .filter(|(t, _)| **t == tag(hash))
+            .filter(|(t, _)| **t == tag(wanted))
             .filter_map(|(_, entry)| entry.as_ref().map(Entry::name))
-            .find(|name| self.hash(name) == hash)
+            .find(|name| hash(name) == wanted)
     }
 
-    /// Starts loading the buckets that may hold `key`, and returns its hash.
-    pub fn prefetch_buckets(&self, key: &[u8]) -> u64 {
-        let hash = self.hash(key);
-
-        for table in self.tables.iter().filter(|table| !table.is_empty()) {
-            prefetch(&raw const table[hash as usize & (table.len() - 1)]);
+    /// Starts loading the buckets that a key with this hash may be in.
+    pub fn prefetch_buckets(&self, hash: u64) {
+        for table in self.tables() {
+            prefetch(&raw const table[index(hash, table.len())]);
         }
-
-        hash
     }
 
     /// Starts loading the entries whose tag fits, once their bucket is there.
     pub fn prefetch_entries(&self, hash: u64) {
-        for table in self.tables.iter().filter(|table| !table.is_empty()) {
-            let bucket = &table[hash as usize & (table.len() - 1)];
+        for table in self.tables() {
+            let bucket = &table[index(hash, table.len())];
             let tagged = bucket.tags.iter().zip(&bucket.entries);
 
             for (_, entry) in tagged.filter(|(t, _)| **t == tag(hash)) {
@@ -315,21 +333,17 @@ impl<V> Dict<V> {
     }
 
     fn find(&self, key: &[u8]) -> Option<&Entry<V>> {
-        let hash = self.hash(key);
-        self.tables
-            .iter()
-            .filter(|table| !table.is_empty())
-            .find_map(|table| table[hash as usize & (table.len() - 1)].find(tag(hash), key))
+        let hash = hash(key);
+        self.tables()
+            .find_map(|table| table[index(hash, table.len())].find(tag(hash), key))
     }
 
     fn find_mut(&mut self, hash: u64, key: &[u8]) -> Option<&mut Entry<V>> {
-        self.tables
-            .iter_mut()
+        let new = self.moving.as_deref_mut().map(|moving| &mut *moving.to);
+        iter::once(&mut *self.table)
+            .chain(new)
             .filter(|table| !table.is_empty())
-            .find_map(|table| {
-                let b = hash as usize & (table.len() - 1);
-                table[b].find_mut(tag(hash), key)
-            })
+            .find_map(|table| table[index(hash, table.len())].find_mut(tag(hash), key))
     }
 
     /// The value of `key`, advancing a rehash.
@@ -341,8 +355,7 @@ impl<V> Dict<V> {
     /// The value of `key`, to change it.
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
         self.rehash_step(1);
-        let hash = self.hash(key);
-        self.find_mut(hash, key).map(Entry::value_mut)
+        self.find_mut(hash(key), key).map(Entry::value_mut)
     }
 
     /// Like `get`, without advancing a rehash.
@@ -358,98 +371,108 @@ impl<V> Dict<V> {
     /// Returns the previous value of `key`.
     pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
         self.rehash_step(1);
-        let hash = self.hash(key);
+        let hash = hash(key);
 
         if let Some(entry) = self.find_mut(hash, key) {
             return Some(std::mem::replace(entry.value_mut(), value));
         }
 
+        if !self.is_rehashing() && self.used >= limit(self.table.len()) {
+            self.resize();
+        }
+
         // New keys go to the new table only, so the old one just drains.
-        let t = usize::from(self.is_rehashing());
-        let b = hash as usize & (self.tables[t].len() - 1);
-        self.tables[t][b].push(tag(hash), Entry::new(key, value));
-        self.used[t] += 1;
-        self.resize_if_needed();
+        let (table, used) = match &mut self.moving {
+            Some(moving) => (&mut moving.to, &mut moving.used),
+            None => (&mut self.table, &mut self.used),
+        };
+        table[index(hash, table.len())].push(tag(hash), Entry::new(key, value));
+        *used += 1;
         None
     }
 
     /// Removes `key`, returning its value.
     pub fn remove(&mut self, key: &[u8]) -> Option<V> {
         self.rehash_step(1);
-        let hash = self.hash(key);
-        let (t, entry) = self.tables.iter_mut().enumerate().find_map(|(t, table)| {
-            let b = (hash as usize) & table.len().checked_sub(1)?;
-            Some((t, table[b].take(tag(hash), key)?))
-        })?;
-        self.used[t] -= 1;
-        self.resize_if_needed();
+        let hash = hash(key);
+        let new = self.moving.as_deref_mut();
+        let new = new.map(|moving| (&mut moving.to, &mut moving.used));
+        let entry = iter::once((&mut self.table, &mut self.used))
+            .chain(new)
+            .filter(|(table, _)| !table.is_empty())
+            .find_map(|(table, used)| {
+                let entry = table[index(hash, table.len())].take(tag(hash), key)?;
+                *used -= 1;
+                Some(entry)
+            })?;
+        self.shrink_if_sparse();
         Some(entry.into_value())
     }
 
-    fn resize_if_needed(&mut self) {
-        if self.is_rehashing() {
-            return;
+    fn shrink_if_sparse(&mut self) {
+        let size = self.table.len();
+
+        if !self.is_rehashing() && size > 1 && self.used * MIN_FILL <= size * FILL {
+            self.resize();
         }
+    }
 
-        let (len, size) = (self.used[0], self.tables[0].len());
-
-        let fits = |len: usize| (len / FILL + 1).next_power_of_two().max(INITIAL_SIZE);
-        let target = if len >= size * FILL || (size > INITIAL_SIZE && len * MIN_FILL <= size * FILL)
-        {
-            fits(len)
-        } else {
-            return;
-        };
-
-        self.tables[1] = buckets(target);
-        self.rehash_idx = Some(0);
+    /// Begins to move to a table that suits one entry more than there are.
+    fn resize(&mut self) {
+        let to = buckets(((self.used + 1) / FILL + 1).next_power_of_two());
+        self.moving = Some(Box::new(Moving {
+            to,
+            used: 0,
+            next: 0,
+        }));
+        // All there is to do where the old table had one bucket, or none.
+        self.rehash_step(1);
     }
 
     /// Moves up to `n` buckets to the new table.
     pub fn rehash_step(&mut self, mut n: usize) {
-        let Some(mut idx) = self.rehash_idx else {
+        let Some(moving) = self.moving.as_deref_mut() else {
             return;
         };
 
         let mut empty_visits = n.saturating_mul(EMPTY_VISITS);
 
-        while n > 0 && self.used[0] > 0 {
-            while self.tables[0][idx].is_empty() {
-                idx += 1;
+        while n > 0 && self.used > 0 {
+            while self.table[moving.next].is_empty() {
+                moving.next += 1;
                 empty_visits -= 1;
 
                 if empty_visits == 0 {
-                    self.rehash_idx = Some(idx);
                     return;
                 }
             }
 
-            let mut chain = Some(std::mem::take(&mut self.tables[0][idx]));
+            let mut chain = Some(std::mem::take(&mut self.table[moving.next]));
 
             while let Some(mut bucket) = chain {
                 for entry in bucket.entries.iter_mut().filter_map(Option::take) {
-                    let hash = self.hash(entry.name());
-                    let b = hash as usize & (self.tables[1].len() - 1);
-                    self.tables[1][b].push(tag(hash), entry);
-                    self.used[0] -= 1;
-                    self.used[1] += 1;
+                    let hash = hash(entry.name());
+                    let b = index(hash, moving.to.len());
+                    moving.to[b].push(tag(hash), entry);
+                    self.used -= 1;
+                    moving.used += 1;
                 }
 
                 chain = bucket.next.take().map(|next| *next);
             }
 
-            idx += 1;
+            moving.next += 1;
             n -= 1;
         }
 
-        if self.used[0] == 0 {
-            self.tables[0] = std::mem::take(&mut self.tables[1]);
-            self.used = [self.used[1], 0];
-            self.rehash_idx = None;
-            // Removals during the rehash may call for another.
-            self.resize_if_needed();
-        } else {
-            self.rehash_idx = Some(idx);
+        if self.used == 0
+            && let Some(moving) = self.moving.take()
+        {
+            self.table = moving.to;
+            self.used = moving.used;
+            // Removals during the rehash may call for another. What was added
+            // is seen to at the next insert.
+            self.shrink_if_sparse();
         }
     }
 
@@ -470,17 +493,21 @@ impl<V> Dict<V> {
         let mut v = cursor;
         let mask_of = |t: &[Bucket<V>]| t.len() as u64 - 1;
 
-        if !self.is_rehashing() {
-            let mask = mask_of(&self.tables[0]);
+        if self.is_empty() {
+            return 0;
+        }
 
-            for (k, val) in self.tables[0][(v & mask) as usize].iter() {
+        let Some(moving) = &self.moving else {
+            let mask = mask_of(&self.table);
+
+            for (k, val) in self.table[(v & mask) as usize].iter() {
                 visit(k, val);
             }
 
             return next_cursor(v, mask);
-        }
+        };
 
-        let (mut small, mut large) = (&self.tables[0], &self.tables[1]);
+        let (mut small, mut large) = (&self.table, &moving.to);
 
         if small.len() > large.len() {
             std::mem::swap(&mut small, &mut large);
