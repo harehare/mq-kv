@@ -224,6 +224,17 @@ impl Default for Acl {
 }
 
 impl Acl {
+    /// The rules of `name` alone, to check commands with elsewhere.
+    pub fn only(&self, name: &str) -> Self {
+        let user = self.users.get_key_value(name);
+        Self {
+            users: user
+                .map(|(n, u)| (n.clone(), u.clone()))
+                .into_iter()
+                .collect(),
+        }
+    }
+
     /// Applies every rule, or none if one is invalid.
     pub fn set_user(&mut self, name: &str, rules: &[String]) -> Result<(), String> {
         if name.is_empty() || name.contains(char::is_whitespace) {

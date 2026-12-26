@@ -1,17 +1,20 @@
 //! `MQ.EVAL script numkeys key... arg...`: a script in the mq language that
 //! reads and writes the keys it names. Experimental.
 //!
-//! The script sees `KEYS` and `ARGV`, and calls `kv_get`, `kv_set` and
-//! `kv_incr`. Each call runs the matching command, so what is logged is the
-//! writes, not the script. Writes made before a failure stay.
+//! The script sees `KEYS` and `ARGV`, and calls `kv_call(name, [args...])`,
+//! or `kv_get`, `kv_set` and `kv_incr` for short. Each call runs the command,
+//! so what is logged is the writes, not the script. Writes made before a
+//! failure stay.
 
 use std::cell::RefCell;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use mq_lang::{HostFnResult, HostFunctionError, RuntimeValue, Shared};
 
-use super::table::{self, StringCmd};
+use super::table::{self, Category, Command, Spec};
 use super::{Context, Error, Log, Result, parse_int};
+use crate::acl::Acl;
 use crate::db::{Bytes, Db};
 use crate::resp::Reply;
 use crate::sandbox::Sandbox;
@@ -26,24 +29,56 @@ const RUNS_PER_ENGINE: usize = 32;
 /// The largest integer an mq number holds exactly.
 const MAX_EXACT: i64 = 1 << 53;
 
-/// Which commands the caller may run from a script.
-#[derive(Debug, Clone, Copy)]
-pub struct Permit {
-    /// `kv_get`
-    pub get: bool,
-    /// `kv_set`
-    pub set: bool,
-    /// `kv_incr`
-    pub incr: bool,
+/// What a script may run: no more than whoever sent it could run directly,
+/// as things stand when it starts. The default allows everything.
+#[derive(Default)]
+pub struct Gate {
+    /// The rules of the user running it, `None` for no rules.
+    pub user: Option<(Acl, String)>,
+    /// Why commands that read are refused, if they are.
+    pub reads_refused: Option<String>,
+    /// Why commands that write are refused, if they are.
+    pub writes_refused: Option<String>,
+    /// Commands that grow the data are refused past this.
+    pub max_memory: Option<NonZeroUsize>,
 }
 
-impl Permit {
-    /// Everything.
-    pub const ALL: Self = Self {
-        get: true,
-        set: true,
-        incr: true,
-    };
+impl Gate {
+    fn check(&self, spec: &Spec, args: &[Bytes]) -> std::result::Result<(), String> {
+        if let Some((acl, name)) = &self.user {
+            acl.check(name, spec, args)?;
+        }
+
+        let refused = match spec.category {
+            Category::Read => &self.reads_refused,
+            Category::Write => &self.writes_refused,
+            _ => &None,
+        };
+
+        if let Some(why) = refused {
+            return Err(why.clone());
+        }
+
+        let over = |limit: NonZeroUsize| crate::memory::used() > limit.get();
+
+        if spec.grows && self.max_memory.is_some_and(over) {
+            return Err("OOM command not allowed when used memory > 'maxmemory'.".into());
+        }
+
+        Ok(())
+    }
+}
+
+/// A command that a script ran, for what is told of it afterwards.
+pub struct Call {
+    /// What was run.
+    pub spec: Spec,
+    /// Its arguments, the name included.
+    pub args: Vec<Bytes>,
+    /// What it replied.
+    pub reply: Reply,
+    /// Where in the log its changes are.
+    pub logged: std::ops::Range<usize>,
 }
 
 /// What the running script works on. mq host functions cannot borrow from
@@ -53,7 +88,8 @@ struct Running {
     log: Log,
     now: u64,
     keys: Vec<Bytes>,
-    permit: Permit,
+    gate: Gate,
+    calls: Vec<Call>,
 }
 
 thread_local! {
@@ -61,17 +97,28 @@ thread_local! {
     static ENGINE: RefCell<Option<(Sandbox, usize)>> = const { RefCell::new(None) };
 }
 
-fn value_of(reply: Reply) -> HostFnResult {
+fn value_of(reply: &Reply) -> HostFnResult {
+    let items = |items: &[Reply]| {
+        let values = items.iter().map(value_of);
+        let values = values.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok::<_, HostFunctionError>(RuntimeValue::Array(Shared::new(values)))
+    };
+
     Ok(match reply {
-        Reply::Null => RuntimeValue::NONE,
-        Reply::Bulk(bytes) => bytes_value(bytes),
-        Reply::Int(n) if (-MAX_EXACT..=MAX_EXACT).contains(&n) => {
-            RuntimeValue::Number((n as f64).into())
+        Reply::Null | Reply::NullArray => RuntimeValue::NONE,
+        Reply::Bulk(bytes) | Reply::Double(bytes) | Reply::Verbatim(bytes) => {
+            bytes_value(bytes.clone())
+        }
+        Reply::Int(n) if (-MAX_EXACT..=MAX_EXACT).contains(n) => {
+            RuntimeValue::Number((*n as f64).into())
         }
         Reply::Int(n) => bytes_value(n.to_string().into_bytes()),
         Reply::Simple(s) => bytes_value(s.as_bytes().to_vec()),
-        Reply::Error(message) => return Err(HostFunctionError::new(message)),
-        _ => return Err(HostFunctionError::new("unexpected reply")),
+        Reply::Error(message) => return Err(HostFunctionError::new(message.clone())),
+        Reply::Array(list) | Reply::Set(list) | Reply::Map(list) => items(list)?,
+        Reply::Many(_) | Reply::Push(_) => {
+            return Err(HostFunctionError::new("unexpected reply"));
+        }
     })
 }
 
@@ -92,40 +139,85 @@ fn argument(value: &RuntimeValue) -> std::result::Result<Bytes, HostFunctionErro
     })
 }
 
-/// Runs `name key [value]` for the script.
-fn call(name: &str, command: StringCmd, values: &[RuntimeValue]) -> HostFnResult {
-    let mut args = vec![name.as_bytes().to_vec()];
+/// Whether a script may run `command` at all. What it may touch is what its
+/// keys name, so what reaches further is left out.
+fn scriptable(command: Command) -> bool {
+    matches!(
+        command,
+        Command::Keys(_)
+            | Command::String(_)
+            | Command::Hash(_)
+            | Command::List(_)
+            | Command::Set(_)
+            | Command::ZSet(_)
+            | Command::Stream(_)
+            | Command::Geo(_)
+            | Command::Hll(_)
+            | Command::Bitmap(_)
+            | Command::Inspect(_)
+            | Command::Markdown(_)
+            | Command::Memory(_)
+    )
+}
 
-    for value in values {
-        args.push(argument(value)?);
+/// Runs the command `args` for the script.
+fn call(values: Vec<RuntimeValue>) -> HostFnResult {
+    let args = values
+        .iter()
+        .map(argument)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let refuse = |why: &str| Err(HostFunctionError::new(why.to_string()));
+    let Some(spec) = args.first().and_then(|_| table::classify(&args)) else {
+        return refuse("unknown command");
+    };
+
+    if !spec.accepts(args.len()) {
+        return refuse("wrong number of arguments");
+    }
+
+    if !scriptable(spec.command) || spec.keys(&args).next().is_none() {
+        return refuse(&format!("'{}' cannot be run from a script", spec.name));
     }
 
     RUNNING.with_borrow_mut(|running| {
-        let running = running
-            .as_mut()
-            .ok_or_else(|| HostFunctionError::new("no script is running"))?;
-        let allowed = match command {
-            StringCmd::Get => running.permit.get,
-            StringCmd::Set => running.permit.set,
-            _ => running.permit.incr,
+        let Some(running) = running.as_mut() else {
+            return refuse("no script is running");
         };
+        running
+            .gate
+            .check(&spec, &args)
+            .map_err(HostFunctionError::new)?;
 
-        if !allowed {
-            return Err(HostFunctionError::new(format!(
-                "NOPERM no permissions to run the '{}' command",
-                name.to_lowercase()
-            )));
+        if !spec
+            .keys(&args)
+            .all(|key| running.keys.iter().any(|k| k == key))
+        {
+            return refuse("the script used a key it did not declare");
         }
 
-        if !running.keys.contains(&args[1]) {
-            return Err(HostFunctionError::new(
-                "the script used a key it did not declare",
-            ));
-        }
-
+        let from = running.log.commands().len();
         let mut ctx = Context::new(&mut running.db, running.now, &mut running.log);
-        value_of(super::run(&mut ctx, table::Command::String(command), &args))
+        let reply = super::run(&mut ctx, spec.command, &args);
+        let logged = from..running.log.commands().len();
+        let value = value_of(&reply);
+        running.calls.push(Call {
+            spec,
+            args,
+            reply,
+            logged,
+        });
+        value
     })
+}
+
+/// `name` followed by `values`, for the short forms.
+fn call_short(name: &str, values: &[RuntimeValue]) -> HostFnResult {
+    let name = bytes_value(name.as_bytes().to_vec());
+    call(
+        std::iter::once(name)
+            .chain(values.iter().cloned())
+            .collect(),
+    )
 }
 
 fn new_engine() -> Sandbox {
@@ -134,15 +226,19 @@ fn new_engine() -> Sandbox {
     engine.set_timeout(TIMEOUT);
     engine.set_max_call_stack_depth(CALL_DEPTH);
     // Typed arguments let the piped value stand in for the key.
-    engine.register_fn("kv_get", |key: RuntimeValue| {
-        call("GET", StringCmd::Get, &[key])
+    engine.register_fn("kv_call", |name: RuntimeValue, args: RuntimeValue| {
+        let RuntimeValue::Array(args) = args else {
+            return Err(HostFunctionError::new(
+                "kv_call takes a name and an array of arguments",
+            ));
+        };
+        call(std::iter::once(name).chain(args.iter().cloned()).collect())
     });
+    engine.register_fn("kv_get", |key: RuntimeValue| call_short("GET", &[key]));
     engine.register_fn("kv_set", |key: RuntimeValue, value: RuntimeValue| {
-        call("SET", StringCmd::Set, &[key, value])
+        call_short("SET", &[key, value])
     });
-    engine.register_fn("kv_incr", |key: RuntimeValue| {
-        call("INCR", StringCmd::Incr, &[key])
-    });
+    engine.register_fn("kv_incr", |key: RuntimeValue| call_short("INCR", &[key]));
     mq
 }
 
@@ -161,6 +257,19 @@ fn reply_of(value: &RuntimeValue, size: &mut usize) -> std::result::Result<Reply
             return Ok(Reply::Array(items.collect::<std::result::Result<_, _>>()?));
         }
         RuntimeValue::Bytes(b) => Reply::Bulk(b.to_vec()),
+        RuntimeValue::Dict(entries) => {
+            let mut pairs = Vec::new();
+
+            for (name, value) in entries.iter() {
+                pairs.push(reply_of(
+                    &RuntimeValue::String(Shared::new(name.to_string())),
+                    size,
+                )?);
+                pairs.push(reply_of(value, size)?);
+            }
+
+            return Ok(Reply::Map(pairs));
+        }
         other => {
             let text = other.to_string();
 
@@ -210,7 +319,7 @@ fn evaluate(script: &str, keys: &[Bytes], argv: &[Bytes]) -> std::result::Result
 }
 
 /// Runs `MQ.EVAL`, whose number of arguments has been checked.
-pub fn eval(ctx: &mut Context, args: &[Bytes], permit: Permit) -> Result {
+pub fn eval(ctx: &mut Context, args: &[Bytes], gate: Gate, calls: &mut Vec<Call>) -> Result {
     let [_, script, numkeys, rest @ ..] = args else {
         return Err(Error::Arity);
     };
@@ -229,7 +338,8 @@ pub fn eval(ctx: &mut Context, args: &[Bytes], permit: Permit) -> Result {
         log: std::mem::take(ctx.log),
         now: ctx.now,
         keys: keys.to_vec(),
-        permit,
+        gate,
+        calls: Vec::new(),
     }));
     // The data must come back even if the language panics.
     let outcome = std::panic::catch_unwind(|| evaluate(script, keys, argv));
@@ -237,6 +347,7 @@ pub fn eval(ctx: &mut Context, args: &[Bytes], permit: Permit) -> Result {
     if let Some(running) = RUNNING.take() {
         *ctx.db = running.db;
         *ctx.log = running.log;
+        *calls = running.calls;
     }
 
     Ok(match outcome {

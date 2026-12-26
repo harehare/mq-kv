@@ -4,9 +4,8 @@
 use super::Store;
 use crate::command::table::GeoCmd as G;
 use crate::command::table::{
-    self, BitCmd as B, Command, GroupVerb, HashCmd as H, KeyCmd as K, ListCmd as L,
-    MarkdownCmd as Md, MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St,
-    ZSetCmd as Z,
+    BitCmd as B, Command, GroupVerb, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md,
+    MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
 };
 use crate::db::Bytes;
 use crate::resp::{Args, Reply};
@@ -468,13 +467,25 @@ impl Store {
 
     /// Announces what `command` did, given what it added to the log.
     pub(super) fn notify(&mut self, command: Command, args: &[Bytes], reply: &Reply, from: usize) {
+        let to = self.log.commands().len();
+        self.notify_logged(command, args, reply, from..to);
+    }
+
+    /// Like `notify`, for a command whose changes are `logged` in the log.
+    pub(super) fn notify_logged(
+        &mut self,
+        command: Command,
+        args: &[Bytes],
+        reply: &Reply,
+        logged: std::ops::Range<usize>,
+    ) {
         if self.config.notify == 0 || self.is_replica() {
             return;
         }
 
         // Removals of what had expired are logged too, but announced apart.
         let expiries = self.log.removals();
-        let changes: Vec<Args> = self.log.commands()[from..]
+        let changes: Vec<Args> = self.log.commands()[logged]
             .iter()
             .filter(|c| {
                 !expiries
@@ -486,17 +497,6 @@ impl Store {
         self.publish_removals();
 
         if changes.is_empty() {
-            return;
-        }
-
-        // A script's changes are the commands it ran.
-        if matches!(command, Command::Script(_)) {
-            for change in &changes {
-                if let Some(spec) = table::lookup(&change[0]) {
-                    let (events, _) = events(spec.command, change, &Reply::Null, &changes);
-                    self.publish_all(events, None);
-                }
-            }
             return;
         }
 

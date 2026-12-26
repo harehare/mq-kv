@@ -48,8 +48,15 @@ in between. It is experimental. Lua (`EVAL`, `FCALL` and `FUNCTION`) is not supp
 MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 counter
 ```
 
-- `kv_get(key)`, `kv_set(key, value)` and `kv_incr(key)` work only on the keys passed, and
-  only if the user may run `GET`, `SET` or `INCR`.
+- `kv_call(name, [arg...])` runs a command on keys, such as
+  `kv_call("LPUSH", [KEYS[0], "job"])`. Server, connection, pub/sub and
+  transaction commands are not offered, nor is `SORT`.
+- `kv_get(key)`, `kv_set(key, value)` and `kv_incr(key)` are short for `GET`,
+  `SET` and `INCR`.
+- Every key a command names must be among the keys passed, and the user must be
+  allowed to run the command.
+- Arrays and sets reply as mq arrays, maps as a flat array of names and values,
+  and no value as `None`. A dict the script returns replies as a map.
 - A script has 100 ms. Writes made before it fails stay.
 - The writes are logged and replicated, not the script.
 - mq numbers are 64-bit floats, so `to_number` rounds integers above 2^53.

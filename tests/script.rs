@@ -1,4 +1,5 @@
-use mq_kv::command::script::{self, Permit};
+use mq_kv::acl::Acl;
+use mq_kv::command::script::{self, Gate};
 use mq_kv::command::{Context, Log};
 use mq_kv::db::Db;
 use mq_kv::resp::Reply;
@@ -16,16 +17,17 @@ impl Session {
         }
     }
 
-    fn eval_as(&mut self, permit: Permit, code: &str, keys: &[&str]) -> Reply {
+    fn eval_as(&mut self, gate: Gate, code: &str, keys: &[&str]) -> Reply {
         let mut args = vec!["MQ.EVAL".into(), code.into(), keys.len().to_string()];
         args.extend(keys.iter().map(|k| k.to_string()));
         let args: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
         let mut ctx = Context::new(&mut self.db, 1_000_000, &mut self.log);
-        script::eval(&mut ctx, &args, permit).unwrap_or_else(|e| Reply::Error(format!("{e:?}")))
+        script::eval(&mut ctx, &args, gate, &mut Vec::new())
+            .unwrap_or_else(|e| Reply::Error(format!("{e:?}")))
     }
 
     fn eval(&mut self, code: &str, keys: &[&str]) -> Reply {
-        self.eval_as(Permit::ALL, code, keys)
+        self.eval_as(Gate::default(), code, keys)
     }
 
     fn logged(&self) -> Vec<String> {
@@ -57,9 +59,12 @@ fn only_declared_keys_and_permitted_commands() {
     let reply = s.eval(r#"kv_get("other")"#, &["n"]);
     assert!(is_error(&reply, "did not declare"), "{reply:?}");
 
-    let read_only = Permit {
-        set: false,
-        ..Permit::ALL
+    let mut acl = Acl::default();
+    let rules = ["on", "~*", "+@read"].map(String::from);
+    acl.set_user("reader", &rules).unwrap();
+    let read_only = Gate {
+        user: Some((acl, "reader".into())),
+        ..Gate::default()
     };
     let reply = s.eval_as(read_only, r#"kv_set(KEYS[0], "v")"#, &["n"]);
     assert!(is_error(&reply, "NOPERM"), "{reply:?}");
@@ -77,6 +82,61 @@ fn a_failure_keeps_the_data_and_earlier_writes() {
         s.eval("kv_get(KEYS[0])", &["k"]),
         Reply::Bulk(b"v".to_vec())
     );
+}
+
+#[test]
+fn any_command_on_the_declared_keys() {
+    let mut s = Session::new();
+    let release = r#"if (kv_get(KEYS[0]) == ARGV[0]): kv_call("DEL", [KEYS[0]]) else: 0"#;
+    s.eval(r#"kv_call("SET", [KEYS[0], "me"])"#, &["lock"]);
+    assert_eq!(
+        s.eval(r#"kv_call("ZADD", [KEYS[0], 1, "a", 2.5, "b"])"#, &["z"]),
+        Reply::Int(2)
+    );
+    assert_eq!(
+        s.eval(
+            r#"kv_call("ZRANGE", [KEYS[0], 0, -1, "WITHSCORES"])"#,
+            &["z"]
+        ),
+        Reply::Array(
+            ["a", "1", "b", "2.5"]
+                .into_iter()
+                .map(|v| Reply::Bulk(v.into()))
+                .collect()
+        )
+    );
+    assert_eq!(
+        s.eval(&release.replace("ARGV[0]", r#""other""#), &["lock"]),
+        Reply::Int(0)
+    );
+    assert_eq!(
+        s.eval(&release.replace("ARGV[0]", r#""me""#), &["lock"]),
+        Reply::Int(1)
+    );
+
+    for (code, why) in [
+        (r#"kv_call("FLUSHALL", [])"#, "cannot be run from a script"),
+        (r#"kv_call("KEYS", ["*"])"#, "cannot be run from a script"),
+        (
+            r#"kv_call("SORT", [KEYS[0]])"#,
+            "cannot be run from a script",
+        ),
+        (
+            r#"kv_call("CONFIG", ["GET", "*"])"#,
+            "cannot be run from a script",
+        ),
+        (
+            r#"kv_call("MQ.EVAL", ["1", 0])"#,
+            "cannot be run from a script",
+        ),
+        (r#"kv_call("RENAME", [KEYS[0], "else"])"#, "did not declare"),
+        (r#"kv_call("NOPE", [])"#, "unknown command"),
+        (r#"kv_call("GET", [])"#, "wrong number"),
+        (r#"kv_call("GET", KEYS[0])"#, "an array"),
+    ] {
+        let reply = s.eval(code, &["z"]);
+        assert!(is_error(&reply, why), "{code}: {reply:?}");
+    }
 }
 
 #[test]
@@ -110,6 +170,10 @@ fn a_program_reaches_nothing_outside_the_server() {
             &[]
         ),
         Reply::Int(7)
+    );
+    assert_eq!(
+        s.eval(r#"{"a": 1}"#, &[]),
+        Reply::Map(vec![Reply::Bulk(b"a".to_vec()), Reply::Int(1)])
     );
     // Printing goes nowhere, and does not stop the next script.
     s.eval(r#"print("x") | stderr("y")"#, &[]);

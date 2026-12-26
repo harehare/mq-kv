@@ -7,10 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::replica::join_address;
 use super::{ClientId, Store, resp3};
 use crate::command;
-use crate::command::script::{self, Permit};
-use crate::command::table::{
-    self, Category, Command, ConnectionCmd, ScriptCmd, Spec, TransactionCmd,
-};
+use crate::command::script::{self, Gate};
+use crate::command::table::{self, Category, Command, ConnectionCmd, Spec, TransactionCmd};
 use crate::db::Bytes;
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Entry, LogKind};
@@ -206,15 +204,23 @@ impl Store {
                 .map_err(Reply::Error)?;
         }
 
-        if spec.category == Category::Write && self.is_replaced() {
+        // What a primary cut off from its group holds may be out of date.
+        if spec.command == Command::Transaction(TransactionCmd::Exec) {
+            self.role_refusal(Category::Read)?;
+        }
+
+        self.role_refusal(spec.category)
+    }
+
+    /// Why this server, as it stands, takes no command of `category`.
+    fn role_refusal(&self, category: Category) -> Result<(), Reply> {
+        if category == Category::Write && self.is_replaced() {
             return Err(error(
                 "READONLY This primary has been replaced by a newer one.",
             ));
         }
 
-        // What a primary cut off from its group holds may be out of date.
-        let data = matches!(spec.category, Category::Read | Category::Write)
-            || spec.command == Command::Transaction(TransactionCmd::Exec);
+        let data = matches!(category, Category::Read | Category::Write);
 
         if data && self.lacks_quorum() {
             return Err(error(
@@ -222,11 +228,11 @@ impl Store {
             ));
         }
 
-        if spec.category == Category::Write && self.lacks_replicas() {
+        if category == Category::Write && self.lacks_replicas() {
             return Err(error("NOREPLICAS Not enough good replicas to write."));
         }
 
-        if spec.category == Category::Write && self.is_replica() {
+        if category == Category::Write && self.is_replica() {
             let mut why = String::from("READONLY You can't write against a read only replica.");
 
             // Saves the client from asking around.
@@ -334,24 +340,30 @@ impl Store {
     /// A script may only run what its caller could run directly.
     fn run_script(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
         let user = self.sessions.get(&id).and_then(|s| s.user.as_deref());
-        let user = user.unwrap_or_default();
-        let may = |name: &str| {
-            // The keys are checked against those the script declared.
-            table::lookup(name.as_bytes())
-                .is_some_and(|spec| self.acl.check(user, spec, &[]).is_ok())
+        let user = user.unwrap_or_default().to_string();
+        let refusal = |category| match self.role_refusal(category) {
+            Err(Reply::Error(why)) => Some(why),
+            _ => None,
         };
-        let permit = Permit {
-            get: may("GET"),
-            set: may("SET"),
-            incr: may("INCR"),
+        let gate = Gate {
+            reads_refused: refusal(Category::Read),
+            writes_refused: refusal(Category::Write),
+            user: Some((self.acl.only(&user), user)),
+            // A replica takes whatever its primary holds.
+            max_memory: self.config.max_memory.filter(|_| !self.is_replica()),
         };
         let now = self.clock.now_ms();
+        let mut calls = Vec::new();
         let mut ctx = self.context(now);
-        let from = ctx.log.commands().len();
-        let reply = script::eval(&mut ctx, args, permit)
+        let reply = script::eval(&mut ctx, args, gate, &mut calls)
             .unwrap_or_else(|e| Reply::Error(e.message().into()));
-        let script = Command::Script(ScriptCmd::Eval);
-        self.notify(script, args, &reply, from);
+
+        // What it ran is told of as if the client had run it.
+        for call in calls {
+            self.notify_logged(call.spec.command, &call.args, &call.reply, call.logged);
+            self.stats.count(&call.spec, 0);
+            self.show_to_monitors(id, &call.spec, &call.args);
+        }
 
         // So that the writes are replayed together or not at all.
         if !self.in_exec {
