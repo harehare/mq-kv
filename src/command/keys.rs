@@ -1,13 +1,14 @@
 use super::table::KeyCmd;
 use super::{Context, Error, Result, TimeBase, TimeUnit, UnixMillis, parse_int};
-use crate::db::{Bytes, Type};
+use crate::db::{Bytes, Type, Value};
 use crate::glob;
 use crate::resp::Reply;
 
 /// Runs one command of this group.
 pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Result {
     match command {
-        KeyCmd::Del | KeyCmd::Unlink => del(ctx, args),
+        KeyCmd::Del => del(ctx, args, drop),
+        KeyCmd::Unlink => del(ctx, args, crate::lazyfree::free),
         KeyCmd::Exists | KeyCmd::Touch => exists(ctx, args),
         KeyCmd::Type => match args {
             [_, key] => {
@@ -95,7 +96,7 @@ fn random_key(ctx: &mut Context) -> Reply {
     }
 }
 
-fn del(ctx: &mut Context, args: &[Bytes]) -> Result {
+fn del(ctx: &mut Context, args: &[Bytes], free: fn(Value)) -> Result {
     if args.len() < 2 {
         return Err(Error::Arity);
     }
@@ -106,8 +107,9 @@ fn del(ctx: &mut Context, args: &[Bytes]) -> Result {
     for key in &args[1..] {
         ctx.expire_if_due(key);
 
-        if ctx.db.remove(key).is_some() {
+        if let Some(value) = ctx.db.remove(key) {
             removed.push(key.clone());
+            free(value);
         }
     }
 

@@ -22,6 +22,7 @@ pub mod glob;
 pub mod hash;
 pub mod intset;
 pub mod keyspace;
+pub mod lazyfree;
 pub mod list;
 pub mod markdown;
 #[allow(unsafe_code)]

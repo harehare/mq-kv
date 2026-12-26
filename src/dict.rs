@@ -17,6 +17,8 @@ const WAYS: usize = 6;
 const FILL: usize = 5;
 /// Shrink when fewer than 1 in `MIN_FILL` of that would be held.
 const MIN_FILL: usize = 8;
+/// Buckets looked at per sample asked for by `MEMORY USAGE`.
+const BUCKETS_PER_SAMPLE: usize = 64;
 /// Empty buckets one rehash step may skip, per bucket it moves.
 const EMPTY_VISITS: usize = 10;
 
@@ -138,10 +140,17 @@ impl<V> Dict<V> {
             .tables
             .iter()
             .map(|table| {
-                let overflow = table.iter().flat_map(|bucket| {
+                // Counting what overflows takes reading a bucket, so a large
+                // table is judged from some of them.
+                let looked = match samples.0 {
+                    0 => table.len(),
+                    n => table.len().min(n.saturating_mul(BUCKETS_PER_SAMPLE)),
+                };
+                let overflow = table.iter().take(looked).flat_map(|bucket| {
                     iter::successors(bucket.next.as_deref(), |b| b.next.as_deref())
                 });
-                (table.capacity() + overflow.count()) * size_of::<Bucket<V>>()
+                let overflow = overflow.count() * table.len() / looked.max(1);
+                (table.capacity() + overflow) * size_of::<Bucket<V>>()
             })
             .sum();
         let entries = self

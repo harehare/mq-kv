@@ -103,3 +103,11 @@ fn a_count_picks_different_members_and_a_negative_one_may_repeat() {
         }
     }
 }
+
+#[test]
+fn unlink_removes_large_and_small_values_at_once() {
+    let mut db = filled(5_000);
+    run(&mut db, "SET s v");
+    assert_eq!(run(&mut db, "UNLINK set hash zset ints s none"), ["Int(5)"]);
+    assert_eq!(run(&mut db, "DBSIZE"), ["Int(0)"]);
+}
