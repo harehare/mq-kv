@@ -2457,6 +2457,15 @@ FLUSHALL now
 EXISTS z
 FLUSHDB ASYNC
 FLUSHALL SYNC
+FLUSHALL
+XADD x +1 f v
+XADD x +2-+3 f v
+XADD x ++3 f v
+XADD x -3 f v
+XRANGE x +1 +2
+XRANGE x (+1 +
+XDEL x +1
+XLEN x
 """.strip().splitlines()
 
 

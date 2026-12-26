@@ -16,9 +16,11 @@ use crate::stream::{EntryLog, Fields, MAX_FIELDS, StreamId, Trim};
 const INVALID_ID: Error =
     Error::Other("ERR Invalid stream ID specified as stream command argument");
 
-/// A whole number without a sign, as the parts of an ID are.
+/// A part of an ID: a whole number, to which Valkey lets a `+` be put.
 fn unsigned(text: &[u8]) -> Option<u64> {
-    if !text.first().is_some_and(u8::is_ascii_digit) {
+    let digits = text.strip_prefix(b"+").unwrap_or(text);
+
+    if !digits.first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
 
