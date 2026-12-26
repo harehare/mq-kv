@@ -188,21 +188,17 @@ macro_rules! typed_or_insert {
 /// Typed access to a key.
 pub(crate) use {typed, typed_or_insert};
 
-/// Parses a whole number.
-pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
-    crate::resp::number(arg).ok_or(Error::NotInteger)
+thread_local! {
+    /// Set while a log is re-run, which must accept whatever was accepted when
+    /// it was written: earlier versions took `007` or `+7` for a number.
+    static LENIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Reads a number to add to, or to add. Refuses spellings that Valkey does, such
-/// as `007`, but not while replaying: older logs may have added to one.
-pub(crate) fn parse_term(text: &[u8], replaying: bool) -> std::result::Result<i64, Error> {
-    let plain = matches!(text, [b'0'] | [b'1'..=b'9', ..] | [b'-', b'1'..=b'9', ..]);
-
-    if plain || replaying {
-        parse_int(text)
-    } else {
-        Err(Error::NotInteger)
-    }
+/// Parses a whole number, spelled as `intset::integer` takes it.
+pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
+    crate::intset::integer(arg)
+        .or_else(|| crate::resp::number(arg).filter(|_| LENIENT.get()))
+        .ok_or(Error::NotInteger)
 }
 
 /// Parses a number; NaN is refused.
@@ -585,7 +581,12 @@ pub fn replay(dbs: &mut Databases, log: &mut Log, logged: &Logged) -> Reply {
     match table::lookup(&args[0]) {
         None => unknown(&args[0]),
         Some(spec) if !spec.accepts(args.len()) => wrong_arity(spec),
-        Some(spec) => run_in(dbs, logged.db, REPLAY_TIME, log, spec.command, args),
+        Some(spec) => {
+            let before = LENIENT.replace(true);
+            let reply = run_in(dbs, logged.db, REPLAY_TIME, log, spec.command, args);
+            LENIENT.set(before);
+            reply
+        }
     }
 }
 

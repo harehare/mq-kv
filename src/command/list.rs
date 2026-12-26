@@ -178,8 +178,10 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
 
             let count = match count.first() {
                 Some(c) => Some(
-                    usize::try_from(parse_int(c)?)
-                        .map_err(|_| Error::Other("ERR value is out of range"))?,
+                    parse_int(c)
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or(Error::Other("ERR value is out of range, must be positive"))?,
                 ),
                 None => None,
             };

@@ -247,3 +247,37 @@ fn wait_until(mut done: impl FnMut() -> bool) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+#[test]
+fn a_log_from_before_keeps_the_spellings_it_accepted() {
+    let dir = temp("spellings");
+    let path = dir.join("old.aof");
+    // Earlier versions took these for numbers, and logged them as sent.
+    let log: String = [
+        "SET k hello",
+        "SETRANGE k 007 !",
+        "INCRBY n +7",
+        "RPUSH l a a",
+        "LREM l -0 a",
+    ]
+    .iter()
+    .map(|line| {
+        let words: Vec<&str> = line.split(' ').collect();
+        let bulk = |w: &&str| format!("${}\r\n{w}\r\n", w.len());
+        format!(
+            "*{}\r\n{}",
+            words.len(),
+            words.iter().map(bulk).collect::<String>()
+        )
+    })
+    .collect();
+    std::fs::write(&path, log).unwrap();
+
+    let mut dbs = Databases::default();
+    Aof::open(&path, Fsync::No, &mut dbs).unwrap();
+    let db = &dbs[DbIndex::FIRST];
+    assert!(matches!(db.value(b"k"), Some(Value::Str(v)) if **v == *b"hello\0\0!"));
+    assert!(matches!(db.value(b"n"), Some(Value::Str(v)) if **v == *b"7"));
+    assert!(db.value(b"l").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

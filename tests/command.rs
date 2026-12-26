@@ -513,3 +513,31 @@ fn scan_can_keep_to_one_type() {
     assert_eq!(s.run("SCAN 0 TYPE zset"), page(&[]));
     assert!(is_error(s.run("SCAN 0 TYPE nope"), "ERR"));
 }
+
+#[test]
+fn a_number_is_read_only_as_it_is_written_back() {
+    let mut s = Session::new();
+    s.run("SET k x");
+
+    for odd in ["007", "+7", "-0"] {
+        for line in [
+            format!("EXPIRE k {odd}"),
+            format!("GETRANGE k {odd} 1"),
+            format!("INCRBY n {odd}"),
+        ] {
+            assert!(
+                is_error(s.run(&line), "ERR value is not an integer"),
+                "{line}"
+            );
+        }
+    }
+
+    // Seconds too many to be ms are a slip, not a time long past. Ms are taken
+    // as given, as Valkey does.
+    for command in ["EXPIRE", "EXPIREAT"] {
+        let reply = s.run(&format!("{command} k -9223372036854775808"));
+        assert!(is_error(reply, "ERR invalid expire time"), "{command}");
+    }
+
+    assert_eq!(s.run("GET k"), bulk("x"));
+}

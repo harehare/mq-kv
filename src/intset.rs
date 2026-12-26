@@ -46,10 +46,11 @@ impl Digits {
     }
 }
 
-/// The integer `text` spells, if it is spelled the one way `Digits` would: any
-/// other spelling is a different member.
+/// The integer `text` spells, if it is spelled the one way it is written back:
+/// no `+`, leading zero or `-0`. This is what counts as an integer everywhere.
 pub fn integer(text: &[u8]) -> Option<i64> {
-    crate::resp::number(text).filter(|&n| Digits::of(n).as_bytes() == text)
+    let canonical = matches!(text, [b'0'] | [b'1'..=b'9', ..] | [b'-', b'1'..=b'9', ..]);
+    crate::resp::number(text).filter(|_| canonical)
 }
 
 /// How many bytes each member takes.

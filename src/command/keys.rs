@@ -386,7 +386,22 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
         return Err(Error::Arity);
     };
 
-    let at = UnixMillis::resolve(parse_int(time)?, unit, base, ctx.now).ok_or(Error::NotInteger)?;
+    let amount = parse_int(time)?;
+    // Refused when it leaves the range either way: taken for long past, a slip
+    // would delete the key.
+    let fits = i64::try_from(unit.millis())
+        .ok()
+        .and_then(|unit| amount.checked_mul(unit))
+        .zip(i64::try_from(base.millis(ctx.now)).ok())
+        .is_some_and(|(ms, base)| ms.checked_add(base).is_some());
+    let at = UnixMillis::resolve(amount, unit, base, ctx.now)
+        .filter(|_| fits)
+        .ok_or(Error::Other(match (unit, base) {
+            (TimeUnit::Seconds, TimeBase::Now) => "ERR invalid expire time in 'expire' command",
+            (TimeUnit::Millis, TimeBase::Now) => "ERR invalid expire time in 'pexpire' command",
+            (TimeUnit::Seconds, TimeBase::Epoch) => "ERR invalid expire time in 'expireat' command",
+            (TimeUnit::Millis, TimeBase::Epoch) => "ERR invalid expire time in 'pexpireat' command",
+        }))?;
     let condition = ExpireIf::parse(options)?;
 
     if ctx.value(key).is_none() {

@@ -1,6 +1,7 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
 use crate::footprint::Samples;
+use crate::intset::integer;
 use crate::time::UnixMillis;
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -380,7 +381,7 @@ impl Value {
 
         match self {
             // Numbers are not kept as such: this tells what the text is.
-            Self::Str(s) if is_integer(s) => "int",
+            Self::Str(s) if integer(s).is_some() => "int",
             // As far as Valkey puts the key and value in one allocation.
             Self::Str(s) if key_len + s.len() <= 112 => "embstr",
             Self::Str(_) | Self::Markdown(_) | Self::Memory(_) => "raw",
@@ -405,11 +406,6 @@ impl Value {
             Self::Memory(m) => cloned_size(m),
         }
     }
-}
-
-/// Whether `text` is a whole number spelled the one way it is written back.
-fn is_integer(text: &[u8]) -> bool {
-    crate::resp::number(text).is_some_and(|n| n.to_string().as_bytes() == text)
 }
 
 /// What a copy of `value` allocates, for those made of too many nested parts to
@@ -467,7 +463,7 @@ impl DbIndex {
 
     /// Reads it from an argument.
     pub fn parse(text: &[u8]) -> Option<Self> {
-        crate::resp::number(text).and_then(Self::new)
+        integer(text).and_then(Self::new)
     }
 
     /// Every database, in order.
