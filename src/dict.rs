@@ -267,7 +267,7 @@ impl<V> Dict<V> {
 
     /// Like `random`, with each key as likely as any other, which takes more
     /// tries: for replies, where `random` is near enough to choose what to evict.
-    pub fn fair_random(&self, mut random: u64) -> Option<&[u8]> {
+    pub fn fair_random(&self, mut random: u64) -> Option<(&[u8], &V)> {
         // Places tried in a bucket, more than most hold.
         const PLACES: usize = 2 * WAYS;
 
@@ -290,8 +290,8 @@ impl<V> Dict<V> {
             // bucket would favor those in buckets that hold few.
             let places = bucket.iter().count().max(PLACES) as u64;
 
-            if let Some((key, _)) = bucket.iter().nth((draw() % places) as usize) {
-                return Some(key);
+            if let Some(entry) = bucket.iter().nth((draw() % places) as usize) {
+                return Some(entry);
             }
         }
     }

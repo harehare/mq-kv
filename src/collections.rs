@@ -134,8 +134,8 @@ impl<'a, V: Cell> View<'a, V> {
                 Some((name, value))
             }
             Self::Large(dict) => {
-                let name = dict.fair_random(random)?;
-                Some((name, dict.peek(name)?.bytes()))
+                let (name, value) = dict.fair_random(random)?;
+                Some((name, value.bytes()))
             }
         }
     }
