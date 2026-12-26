@@ -2,11 +2,11 @@
 
 | Group | Commands |
 | --- | --- |
-| Server | `AUTH` `ACL` `PING` `ECHO` `HELLO` `INFO` `TIME` `SELECT` `CLIENT` `CONFIG` `SLOWLOG` `QUIT` `RESET` `CLUSTER KEYSLOT` |
+| Server | `AUTH` `ACL` `PING` `ECHO` `HELLO` `INFO` `TIME` `SELECT` `CLIENT` `CONFIG` `SLOWLOG` `QUIT` `RESET` `COMMAND` `CLUSTER KEYSLOT` |
 | Persistence | `BGREWRITEAOF` `SAVE` `BGSAVE` `LASTSAVE` `REPLICAOF` `ROLE` `WAIT` `WAITAOF` |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB` |
 | Transaction | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
-| Keys | `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `KEYS` `SCAN` `DBSIZE` `RENAME` `RENAMENX` `RANDOMKEY` `COPY` `FLUSHDB` `FLUSHALL` |
+| Keys | `DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `KEYS` `SCAN` `DBSIZE` `RENAME` `RENAMENX` `RANDOMKEY` `COPY` `DUMP` `RESTORE` `FLUSHDB` `FLUSHALL` |
 | Expiry | `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` |
 | String | `GET` `SET` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETRANGE` `SETRANGE` `MGET` `MSET` `INCR` `DECR` `INCRBY` `DECRBY` `APPEND` `STRLEN` `MSETNX` `GETEX` `DELIFEQ` `INCRBYFLOAT` `MSETEX` `SUBSTR` |
 | Hash | `HSET` `HSETNX` `HGET` `HMGET` `HDEL` `HGETALL` `HKEYS` `HVALS` `HLEN` `HSTRLEN` `HEXISTS` `HINCRBY` `HINCRBYFLOAT` `HSCAN` `HRANDFIELD` `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME` `HPERSIST` `HSETEX` `HGETEX` `HMSET` `HGETDEL` |
@@ -42,7 +42,7 @@ field's expiry, and `HINCRBY` keeps it. `HSETEX` sets fields together with an ex
 ## Scripts
 
 `MQ.EVAL script numkeys key... arg...` runs a script written in mq, with no other command
-in between. It is experimental.
+in between. It is experimental. Lua (`EVAL`, `FCALL` and `FUNCTION`) is not supported.
 
 ```
 MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 counter
@@ -53,6 +53,14 @@ MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 coun
 - A script has 100 ms. Writes made before it fails stay.
 - The writes are logged and replicated, not the script.
 - mq numbers are 64-bit floats, so `to_number` rounds integers above 2^53.
+
+## Dump and restore
+
+`DUMP` gives a value in a format of `mq-kv`'s own, which `RESTORE` takes. It is not
+Valkey's RDB encoding, so keys cannot be moved between the two this way.
+
+`COMMAND`, `COMMAND COUNT`, `INFO`, `LIST` and `GETKEYS` describe the commands.
+`COMMAND DOCS` answers that there is none.
 
 ## Keyspace notifications
 

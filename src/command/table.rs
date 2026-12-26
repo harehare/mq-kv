@@ -197,6 +197,23 @@ impl Spec {
         self.arity.into()
     }
 
+    /// Where the first and last keys are and how far apart, as `COMMAND` gives
+    /// them, and whether that takes reading the arguments to know.
+    pub fn key_positions(&self) -> (i64, i64, i64, bool) {
+        match self.keys {
+            Keys::None => (0, 0, 0, false),
+            Keys::First => (1, 1, 1, false),
+            Keys::Second => (2, 2, 1, false),
+            Keys::Two => (1, 2, 1, false),
+            Keys::All => (1, -1, 1, false),
+            Keys::AllButLast => (1, -2, 1, false),
+            Keys::AllFromSecond => (2, -1, 1, false),
+            Keys::Pairs => (1, -1, 2, false),
+            Keys::Stored | Keys::Sorted | Keys::Radius(_) => (1, 1, 1, true),
+            Keys::Counted(_) | Keys::CountedPairs | Keys::Streams => (0, 0, 0, true),
+        }
+    }
+
     /// The arguments that are keys.
     pub fn keys<'a>(&self, args: &'a [Vec<u8>]) -> impl Iterator<Item = &'a [u8]> {
         let (mut skip, mut step) = (1, 1);
@@ -465,6 +482,8 @@ commands! {
         Pexpiretime = "PEXPIRETIME": read(2),
         Randomkey = "RANDOMKEY": read(1).keys(Keys::None),
         Copy = "COPY": write(-3).keys(Keys::Two).grows(),
+        Dump = "DUMP": read(2),
+        Restore = "RESTORE": write(-4).grows().dangerous(),
     }
     String(StringCmd) {
         Get = "GET": read(2),

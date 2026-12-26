@@ -2,6 +2,8 @@
 
 mod rewrite;
 
+pub(crate) use rewrite::write_value;
+
 use crate::position::{HistoryId, LogPos, Offset, Term};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};

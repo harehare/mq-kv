@@ -41,6 +41,8 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         KeyCmd::Pexpiretime => expire_time(ctx, args, TimeUnit::Millis),
         KeyCmd::Randomkey => Ok(random_key(ctx)),
         KeyCmd::Copy => copy(ctx, args),
+        KeyCmd::Dump => super::dump::dump(ctx, args),
+        KeyCmd::Restore => super::dump::restore(ctx, args),
         KeyCmd::Persist => match args {
             [_, key] => {
                 ctx.expire_if_due(key);

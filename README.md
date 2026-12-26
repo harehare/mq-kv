@@ -19,6 +19,7 @@ and **agent memory** that can be searched within a token budget.
 - `MD.*`: sections, appends and mq queries on Markdown
 - `MEM.*`: notes ranked by word match, importance, recency and use
 - Transactions, Pub/Sub and blocking pops for queues
+- Scripts in the mq language (experimental)
 - Append-only file, backups and asynchronous replication
 - Passwords, ACLs, TLS and `maxmemory` eviction
 

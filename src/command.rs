@@ -3,6 +3,7 @@
 
 mod bits;
 mod connection;
+mod dump;
 mod hash;
 mod inspect;
 mod keys;

@@ -224,6 +224,7 @@ fn events<'a>(
                 }
             }
             K::Persist => keep(GENERIC, "persist"),
+            K::Restore => keep(GENERIC, "restore"),
             _ => (Vec::new(), None),
         },
         Command::Hash(c) => match c {

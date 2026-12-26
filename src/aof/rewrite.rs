@@ -42,9 +42,20 @@ pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now:
         return;
     }
 
+    write_value(out, key, &object.value, expiry, now);
+}
+
+/// Adds what recreates `value` as `key`, expiring at `expiry`.
+pub(crate) fn write_value(
+    out: &mut Vec<u8>,
+    key: &[u8],
+    value: &Value,
+    expiry: Option<u64>,
+    now: u64,
+) {
     let one = |item: &[u8]| [Some(item.to_vec()), None];
 
-    match &object.value {
+    match value {
         Value::Str(v) => {
             let mut rest = vec![v.to_vec()];
 

@@ -1,8 +1,9 @@
 //! What client libraries send while connecting.
 
-use super::table::ConnectionCmd;
+use super::table::{self, Category, ConnectionCmd, Spec};
 use super::{Error, Result};
 use crate::db::Bytes;
+use crate::glob;
 use crate::resp::Reply;
 use crate::slot::key_slot;
 
@@ -23,7 +24,7 @@ pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
             [_, db] if db == b"0" => Ok(Reply::ok()),
             _ => Err(Error::Other("ERR DB index is out of range")),
         },
-        ConnectionCmd::Command => Ok(Reply::Array(Vec::new())),
+        ConnectionCmd::Command => introspect(args),
         ConnectionCmd::Cluster => match args {
             [_, sub, key] if sub.eq_ignore_ascii_case(b"KEYSLOT") => {
                 Ok(Reply::Int(key_slot(key).into()))
@@ -33,6 +34,109 @@ pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
         ConnectionCmd::Auth | ConnectionCmd::Quit | ConnectionCmd::Reset => {
             Err(Error::Other("ERR command is not allowed here"))
         }
+    }
+}
+
+fn text(s: &str) -> Reply {
+    Reply::Bulk(s.as_bytes().to_vec())
+}
+
+/// What `COMMAND` says about one command, in Valkey's order.
+fn info(spec: &Spec) -> Reply {
+    let (first, last, step, movable) = spec.key_positions();
+    let (flag, category) = match spec.category {
+        Category::Read => (Some("readonly"), "@read"),
+        Category::Write => (Some("write"), "@write"),
+        Category::Admin => (Some("admin"), "@admin"),
+        Category::PubSub => (Some("pubsub"), "@pubsub"),
+        Category::Connection => (None, "@connection"),
+    };
+    let flags = [
+        flag,
+        spec.grows.then_some("denyoom"),
+        spec.blocks.map(|_| "blocking"),
+        movable.then_some("movablekeys"),
+    ];
+    let mut categories = vec![Reply::Simple(category)];
+
+    if spec.dangerous {
+        categories.push(Reply::Simple("@dangerous"));
+    }
+
+    Reply::Array(vec![
+        text(&spec.name.to_lowercase()),
+        Reply::Int(spec.arity()),
+        Reply::Array(flags.into_iter().flatten().map(Reply::Simple).collect()),
+        Reply::Int(first),
+        Reply::Int(last),
+        Reply::Int(step),
+        Reply::Array(categories),
+        // Tips, key specifications and subcommands are not described.
+        Reply::Array(Vec::new()),
+        Reply::Array(Vec::new()),
+        Reply::Array(Vec::new()),
+    ])
+}
+
+/// `COMMAND [COUNT | LIST | INFO | GETKEYS | DOCS]`
+fn introspect(args: &[Bytes]) -> Result {
+    let Some(sub) = args.get(1) else {
+        return Ok(Reply::Array(table::COMMANDS.iter().map(info).collect()));
+    };
+
+    match (sub.to_ascii_uppercase().as_slice(), &args[2..]) {
+        (b"COUNT", []) => Ok(Reply::count(table::COMMANDS.len())),
+        (b"INFO", []) => Ok(Reply::Array(table::COMMANDS.iter().map(info).collect())),
+        (b"INFO", names) => Ok(Reply::Array(
+            names
+                .iter()
+                .map(|name| table::lookup(name).map_or(Reply::NullArray, info))
+                .collect(),
+        )),
+        (b"LIST", filter) => {
+            let pattern = match filter {
+                [] => None,
+                [by, kind, pattern]
+                    if by.eq_ignore_ascii_case(b"FILTERBY")
+                        && kind.eq_ignore_ascii_case(b"PATTERN") =>
+                {
+                    Some(pattern.to_ascii_lowercase())
+                }
+                _ => return Err(Error::Syntax),
+            };
+            let names = table::COMMANDS.iter().map(|c| c.name.to_lowercase());
+            let found = names.filter(|name| {
+                pattern
+                    .as_ref()
+                    .is_none_or(|p| glob::matches(p, name.as_bytes()))
+            });
+            Ok(Reply::Array(found.map(|name| text(&name)).collect()))
+        }
+        // There are none to give, which clients take well.
+        (b"DOCS", _) => Ok(Reply::Map(Vec::new())),
+        (b"GETKEYS", command @ [name, ..]) => {
+            let spec = table::lookup(name).ok_or(Error::Other("ERR Invalid command specified"))?;
+
+            if !spec.accepts(command.len()) {
+                return Err(Error::Other(
+                    "ERR Invalid number of arguments specified for command",
+                ));
+            }
+
+            let keys: Vec<Reply> = spec
+                .keys(command)
+                .map(|key| Reply::Bulk(key.to_vec()))
+                .collect();
+
+            if keys.is_empty() {
+                return Err(Error::Other("ERR The command has no key arguments"));
+            }
+
+            Ok(Reply::Array(keys))
+        }
+        _ => Err(Error::Other(
+            "ERR unknown COMMAND subcommand or wrong number of arguments",
+        )),
     }
 }
 

@@ -1,0 +1,173 @@
+//! `DUMP` and `RESTORE`. The payload is the commands that recreate the value,
+//! as the AOF rewrite writes them, between a mark and a checksum. It is not
+//! Valkey's RDB encoding, so the two cannot restore each other's.
+
+use aws_lc_rs::digest;
+
+use super::table::{self, Command, GroupVerb, HashCmd, ListCmd, MarkdownCmd, MemoryCmd};
+use super::table::{SetCmd, StreamCmd, StringCmd, ZSetCmd};
+use super::{Context, Error, GENERIC_EVENT, Log, Result, is_loggable, parse_int};
+use crate::aof::write_value;
+use crate::db::{Bytes, Db, Value};
+use crate::resp::{self, Reply};
+
+const MAGIC: &[u8] = b"MQKV\x01";
+const SUM: usize = 20;
+const BAD_PAYLOAD: Error = Error::Other("ERR DUMP payload version or checksum are wrong");
+const BAD_DATA: Error = Error::Other("ERR Bad data format");
+
+fn checksum(data: &[u8]) -> digest::Digest {
+    digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data)
+}
+
+/// `DUMP key`
+pub(super) fn dump(ctx: &mut Context, args: &[Bytes]) -> Result {
+    let [_, key] = args else {
+        return Err(Error::Arity);
+    };
+    let now = ctx.now;
+    let Some(value) = ctx.value(key) else {
+        return Ok(Reply::Null);
+    };
+    let mut out = MAGIC.to_vec();
+    // The key is left empty, as `RESTORE` names it.
+    write_value(&mut out, b"", value, None, now);
+
+    if out.len() == MAGIC.len() {
+        return Ok(Reply::Null);
+    }
+
+    let sum = checksum(&out);
+    out.extend_from_slice(sum.as_ref());
+    Ok(Reply::Bulk(out))
+}
+
+/// Where the key goes in a command of a payload, or `None` if no payload may
+/// hold it. Anyone can make a payload, so only what builds one value is let
+/// through: anything else would get past access control.
+fn key_position(args: &[Bytes]) -> Option<usize> {
+    let command = table::lookup(args.first()?)?;
+
+    let position = match command.command {
+        Command::String(StringCmd::Set) if args.len() == 3 => 1,
+        Command::Hash(HashCmd::Hset | HashCmd::Hpexpireat)
+        | Command::List(ListCmd::Rpush)
+        | Command::Set(SetCmd::Sadd)
+        | Command::ZSet(ZSetCmd::Zadd)
+        | Command::Stream(
+            StreamCmd::Xadd | StreamCmd::Xclaim | StreamCmd::Xdel | StreamCmd::Xsetid,
+        )
+        | Command::Markdown(MarkdownCmd::Set)
+        | Command::Memory(MemoryCmd::Restore | MemoryCmd::Seq) => 1,
+        Command::Stream(StreamCmd::Xgroup) => match GroupVerb::parse(args.get(1)?)? {
+            GroupVerb::Create | GroupVerb::CreateConsumer => 2,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    (command.accepts(args.len()) && args.len() > position).then_some(position)
+}
+
+/// Builds the value of a payload in a keyspace of its own, so that a bad one
+/// changes nothing.
+fn load(key: &[u8], payload: &[u8]) -> std::result::Result<Value, Error> {
+    let body = payload.len().checked_sub(SUM).ok_or(BAD_PAYLOAD)?;
+    let (body, sum) = payload.split_at(body);
+
+    if checksum(body).as_ref() != sum {
+        return Err(BAD_PAYLOAD);
+    }
+
+    let mut rest = body.strip_prefix(MAGIC).ok_or(BAD_PAYLOAD)?;
+    let mut db = Db::new();
+    let mut log = Log::default();
+    let mut ctx = Context::replaying(&mut db, &mut log);
+
+    while !rest.is_empty() {
+        let Ok(Some((mut args, used))) = resp::parse(rest) else {
+            return Err(BAD_DATA);
+        };
+        rest = &rest[used..];
+        let position = key_position(&args).ok_or(BAD_DATA)?;
+        args[position] = key.to_vec();
+        let command = table::lookup(&args[0]).ok_or(BAD_DATA)?.command;
+
+        if matches!(super::run(&mut ctx, command, &args), Reply::Error(_)) {
+            return Err(BAD_DATA);
+        }
+    }
+
+    db.remove(key).ok_or(BAD_DATA)
+}
+
+/// `RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME s] [FREQ n]`
+pub(super) fn restore(ctx: &mut Context, args: &[Bytes]) -> Result {
+    let [_, key, ttl, payload, options @ ..] = args else {
+        return Err(Error::Arity);
+    };
+    let (mut replace, mut absolute) = (false, false);
+    let mut options = options.iter();
+
+    while let Some(option) = options.next() {
+        match option.to_ascii_uppercase().as_slice() {
+            b"REPLACE" => replace = true,
+            b"ABSTTL" => absolute = true,
+            // For eviction, which starts over here.
+            b"IDLETIME" | b"FREQ" => {
+                if parse_int(options.next().ok_or(Error::Syntax)?)? < 0 {
+                    return Err(Error::Syntax);
+                }
+            }
+            _ => return Err(Error::Syntax),
+        }
+    }
+
+    ctx.expire_if_due(key);
+
+    if !replace && ctx.db.value(key).is_some() {
+        return Ok(Reply::Error(
+            "BUSYKEY Target key name already exists.".into(),
+        ));
+    }
+
+    let ttl = u64::try_from(parse_int(ttl)?)
+        .map_err(|_| Error::Other("ERR Invalid TTL value, must be >= 0"))?;
+    let at = match ttl {
+        0 => None,
+        ttl if absolute => Some(ttl),
+        ttl => Some(ctx.now.saturating_add(ttl)),
+    };
+
+    if at.is_some_and(|at| !is_loggable(at)) {
+        return Err(Error::Other("ERR Invalid TTL value, must be >= 0"));
+    }
+    let value = load(key, payload)?;
+
+    // Over before it began.
+    if !ctx.is_replaying() && at.is_some_and(|at| at <= ctx.now) {
+        if ctx.db.remove(key).is_some() {
+            ctx.log.del(key);
+            ctx.log.removed(GENERIC_EVENT, "del", key);
+        }
+
+        return Ok(Reply::ok());
+    }
+
+    ctx.db.set(key, value, ctx.now);
+
+    if let Some(at) = at {
+        ctx.db.expires.insert(key, at);
+    }
+
+    // With the time itself, as a replay comes later.
+    ctx.record(&[
+        b"RESTORE".to_vec(),
+        key.clone(),
+        at.unwrap_or(0).to_string().into_bytes(),
+        payload.clone(),
+        b"REPLACE".to_vec(),
+        b"ABSTTL".to_vec(),
+    ]);
+    Ok(Reply::ok())
+}

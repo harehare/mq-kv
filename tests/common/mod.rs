@@ -98,6 +98,17 @@ impl Client {
         }
     }
 
+    /// Reads one bulk reply as it is, `None` if it is something else.
+    pub fn read_bytes(&mut self) -> Option<Vec<u8>> {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        let length: usize = line.trim_end().strip_prefix('$')?.parse().ok()?;
+        let mut body = vec![0; length + 2];
+        self.0.read_exact(&mut body).unwrap();
+        body.truncate(length);
+        Some(body)
+    }
+
     /// Sends a command whose arguments have no spaces.
     pub fn run(&mut self, command: &str) -> String {
         self.send(command);
