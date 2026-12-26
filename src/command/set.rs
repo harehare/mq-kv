@@ -1,7 +1,10 @@
 use super::table::SetCmd;
-use super::{Context, Error, Result, ScanArgs, bulks, parse_int, sample, typed, typed_or_insert};
+use super::{
+    Context, Error, Pick, Result, ScanArgs, bulks, parse_int, sample, typed, typed_or_insert,
+};
 use crate::collections::{Member, Set};
 use crate::db::{Bytes, Value};
+use crate::eviction::Rng;
 use crate::resp::Reply;
 
 /// The sets in `keys`, where a missing one is `None`.
@@ -114,21 +117,23 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
         _ => return Err(Error::Syntax),
     };
 
-    let start = ctx.db.rng.draw();
+    let seed = ctx.db.rng.draw();
     let mut popped = Vec::new();
 
     if let Some(set) = typed!(ctx, key, Set) {
         let take = wanted.unwrap_or(1).min(set.len());
 
         if take > 0 {
-            // O(n): a run from a random place.
-            let skip = start as usize % set.len();
-            // Twice over, to wrap around.
-            let members = set.iter().chain(set.iter());
-            popped = members.skip(skip).take(take).map(|m| m.to_vec()).collect();
+            let mut rng = Rng::seeded(seed);
 
-            for member in &popped {
-                set.remove(member);
+            // One at a time, so that they are different.
+            while popped.len() < take {
+                let Some(member) = set.random(rng.draw()).map(|m| m.to_vec()) else {
+                    break;
+                };
+
+                set.remove(&member);
+                popped.push(member);
             }
         }
     }
@@ -146,23 +151,30 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
 
 /// `SRANDMEMBER key [count]`
 fn random_member(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
-    let count = match count {
-        [] => None,
-        [n] => Some(parse_int(n)?),
+    let pick = match count {
+        [] => Pick::One,
+        [n] => Pick::parse(Some(n))?,
         _ => return Err(Error::Syntax),
     };
     let seed = ctx.db.rng.draw();
-    let set = typed!(ctx, key, Set);
-    let members: Vec<Member> = set.iter().flat_map(|s| s.iter()).collect();
-    let picked = sample(members.len(), count.unwrap_or(1), seed)?;
-    let picked = picked.into_iter().map(|i| members[i]);
+    let picked = match typed!(ctx, key, Set) {
+        Some(set) => sample(
+            set.len(),
+            pick,
+            seed,
+            |r| set.random(r),
+            // Owned, as the digits of an integer are spelled when read.
+            |m| m.to_vec(),
+            || set.iter(),
+        ),
+        None => Vec::new(),
+    };
 
-    Ok(match count {
-        Some(_) => bulks(picked),
-        None => picked
-            .into_iter()
-            .next()
+    Ok(match pick {
+        Pick::One => picked
+            .first()
             .map_or(Reply::Null, |m| Reply::Bulk(m.to_vec())),
+        Pick::Distinct(_) | Pick::Repeating(_) => bulks(picked),
     })
 }
 

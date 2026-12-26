@@ -6,7 +6,7 @@ use aws_lc_rs::digest;
 
 use super::table::{self, Command, GroupVerb, HashCmd, ListCmd, MarkdownCmd, MemoryCmd};
 use super::table::{SetCmd, StreamCmd, StringCmd, ZSetCmd};
-use super::{Context, Error, GENERIC_EVENT, Log, Result, is_loggable, parse_int};
+use super::{Context, Error, GENERIC_EVENT, Log, Result, UnixMillis, parse_int};
 use crate::aof::write_value;
 use crate::db::{Bytes, Db, Value};
 use crate::resp::{self, Reply};
@@ -135,17 +135,19 @@ pub(super) fn restore(ctx: &mut Context, args: &[Bytes]) -> Result {
         .map_err(|_| Error::Other("ERR Invalid TTL value, must be >= 0"))?;
     let at = match ttl {
         0 => None,
-        ttl if absolute => Some(ttl),
-        ttl => Some(ctx.now.saturating_add(ttl)),
+        ttl => {
+            let at = if absolute {
+                ttl
+            } else {
+                ctx.now.saturating_add(ttl)
+            };
+            Some(UnixMillis::new(at).ok_or(Error::Other("ERR Invalid TTL value, must be >= 0"))?)
+        }
     };
-
-    if at.is_some_and(|at| !is_loggable(at)) {
-        return Err(Error::Other("ERR Invalid TTL value, must be >= 0"));
-    }
     let value = load(key, payload)?;
 
     // Over before it began.
-    if !ctx.is_replaying() && at.is_some_and(|at| at <= ctx.now) {
+    if !ctx.is_replaying() && at.is_some_and(|at| at.is_due(ctx.now)) {
         if ctx.db.remove(key).is_some() {
             ctx.log.del(key);
             ctx.log.removed(GENERIC_EVENT, "del", key);
@@ -164,7 +166,7 @@ pub(super) fn restore(ctx: &mut Context, args: &[Bytes]) -> Result {
     ctx.record(&[
         b"RESTORE".to_vec(),
         key.clone(),
-        at.unwrap_or(0).to_string().into_bytes(),
+        at.map_or(0, UnixMillis::get).to_string().into_bytes(),
         payload.clone(),
         b"REPLACE".to_vec(),
         b"ABSTTL".to_vec(),

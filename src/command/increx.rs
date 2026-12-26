@@ -3,7 +3,7 @@
 
 use super::string::time_option;
 use super::{
-    Context, Error, Result, TimeBase, TimeUnit, float_sum, is_loggable, parse_float, parse_int,
+    Context, Error, Result, TimeBase, TimeUnit, UnixMillis, float_sum, parse_float, parse_int,
     typed,
 };
 use crate::db::{Bytes, Value};
@@ -230,12 +230,9 @@ fn run<N: Number>(ctx: &mut Context, key: &Bytes, options: &Options) -> Result {
 
     let at = match options.expiry {
         Some(Expiry::At(unit, base, time)) => Some(
-            u64::try_from(time)
-                .ok()
+            Some(time)
                 .filter(|&t| t > 0)
-                .and_then(|t| t.checked_mul(unit.millis()))
-                .and_then(|t| t.checked_add(base.millis(ctx.now)))
-                .filter(|&t| is_loggable(t))
+                .and_then(|t| UnixMillis::resolve(t, unit, base, ctx.now))
                 .ok_or(Error::Other("ERR invalid expire time in 'increx' command"))?,
         ),
         _ => None,
@@ -248,7 +245,7 @@ fn run<N: Number>(ctx: &mut Context, key: &Bytes, options: &Options) -> Result {
     // `ENX` leaves a time that is already set.
     let at = at.filter(|_| !(options.only_first && had.is_some()));
 
-    if at.is_some_and(|at| at <= ctx.now) {
+    if at.is_some_and(|at| at.is_due(ctx.now)) {
         if exists {
             ctx.db.remove(key);
             ctx.log.del(key);

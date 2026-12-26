@@ -6,6 +6,7 @@ use super::table::GroupVerb;
 use crate::db::Bytes;
 use crate::resp::Args;
 use crate::stream::StreamId;
+use crate::time::UnixMillis;
 
 /// Changes waiting to be written out.
 #[derive(Default)]
@@ -127,12 +128,12 @@ impl Log {
     }
 
     /// `SET key value`, with the expiry as an absolute time.
-    pub fn set(&mut self, key: &[u8], value: &[u8], expire_at: Option<u64>) {
+    pub fn set(&mut self, key: &[u8], value: &[u8], expire_at: Option<UnixMillis>) {
         self.push(|| {
             let mut command = args([b"SET", key, value]);
 
             if let Some(at) = expire_at {
-                command.extend([b"PXAT".to_vec(), number(at)]);
+                command.extend([b"PXAT".to_vec(), number(at.get())]);
             }
 
             command
@@ -140,8 +141,8 @@ impl Log {
     }
 
     /// `PEXPIREAT key at`
-    pub fn expire_at(&mut self, key: &[u8], at: u64) {
-        self.push(|| args([b"PEXPIREAT", key, &number(at)]));
+    pub fn expire_at(&mut self, key: &[u8], at: UnixMillis) {
+        self.push(|| args([b"PEXPIREAT", key, &number(at.get())]));
     }
 
     /// `HPERSIST key FIELDS n field...`
@@ -174,12 +175,12 @@ impl Log {
     }
 
     /// `HPEXPIREAT key at FIELDS n field...`
-    pub fn hexpire_at(&mut self, key: &[u8], at: u64, fields: &[Bytes]) {
+    pub fn hexpire_at(&mut self, key: &[u8], at: UnixMillis, fields: &[Bytes]) {
         self.push(|| {
             let mut command = args([
                 b"HPEXPIREAT",
                 key,
-                &number(at),
+                &number(at.get()),
                 b"FIELDS",
                 &number(fields.len() as u64),
             ]);

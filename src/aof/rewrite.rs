@@ -1,5 +1,6 @@
 //! The shortest command list that recreates a dataset.
 
+use crate::time::UnixMillis;
 use std::collections::BTreeSet;
 
 use crate::command::table::GroupVerb;
@@ -38,7 +39,7 @@ where
 pub fn write_entry(out: &mut Vec<u8>, db: &Db, key: &[u8], object: &Object, now: u64) {
     let expiry = db.expires.peek(key).copied();
 
-    if expiry.is_some_and(|at| at <= now) {
+    if expiry.is_some_and(|at| at.is_due(now)) {
         return;
     }
 
@@ -50,7 +51,7 @@ pub(crate) fn write_value(
     out: &mut Vec<u8>,
     key: &[u8],
     value: &Value,
-    expiry: Option<u64>,
+    expiry: Option<UnixMillis>,
     now: u64,
 ) {
     let one = |item: &[u8]| [Some(item.to_vec()), None];
@@ -74,7 +75,7 @@ pub(crate) fn write_value(
         }
         Value::Markdown(d) => command(out, "MD.SET", key, vec![d.source().as_bytes().to_vec()]),
         Value::Hash(h) => {
-            let live = |f: &[u8]| h.expiry(f).is_none_or(|at| at > now);
+            let live = |f: &[u8]| h.expiry(f).is_none_or(|at| !at.is_due(now));
             batched(
                 out,
                 "HSET",

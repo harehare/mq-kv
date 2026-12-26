@@ -209,6 +209,43 @@ impl<V> Dict<V> {
         }
     }
 
+    /// Like `random`, with each key as likely as any other, which takes more
+    /// tries: for replies, where `random` is near enough to choose what to evict.
+    pub fn fair_random(&self, mut random: u64) -> Option<&[u8]> {
+        // Places tried in a bucket, more than most hold.
+        const PLACES: usize = 2 * WAYS;
+
+        if self.is_empty() {
+            return None;
+        }
+
+        let (old, new) = (self.tables[0].len(), self.tables[1].len());
+        // Buckets already moved are empty.
+        let skip = self.rehash_idx.unwrap_or(0);
+        let mut draw = move || {
+            random = random.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ 1;
+            random
+        };
+
+        loop {
+            let i = skip + (draw() % (old - skip + new) as u64) as usize;
+
+            let bucket = if i < old {
+                &self.tables[0][i]
+            } else {
+                &self.tables[1][i - old]
+            };
+
+            // A place that holds nothing starts over: taking any entry of the
+            // bucket would favor those in buckets that hold few.
+            let places = bucket.iter().count().max(PLACES) as u64;
+
+            if let Some((key, _)) = bucket.iter().nth((draw() % places) as usize) {
+                return Some(key);
+            }
+        }
+    }
+
     /// Every entry exactly once.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
         self.tables.iter().flatten().flat_map(Bucket::iter)

@@ -6,6 +6,7 @@ use super::{Context, Error, Result, typed};
 use crate::db::{Bytes, Value};
 use crate::recall::{Entry, MAX_ENTRIES, MAX_TEXT, Memory, tokens};
 use crate::resp::Reply;
+use crate::time::UnixMillis;
 
 const MAX_TAGS: usize = 8;
 const DEFAULT_BUDGET: usize = 2000;
@@ -62,7 +63,7 @@ fn restore_command(key: &[u8], id: u64, e: &Entry) -> Vec<Bytes> {
             e.used,
             u64::from(e.hits),
             u64::from(e.importance),
-            e.expires,
+            e.expires.map_or(0, UnixMillis::get),
         ]
         .map(|n| n.to_string().into_bytes()),
     );
@@ -111,7 +112,7 @@ fn add(ctx: &mut Context, key: &Bytes, body: &[u8], options: &[Bytes]) -> Result
         created: ctx.now,
         used: ctx.now,
         hits: 0,
-        expires: 0,
+        expires: None,
     };
 
     for option in options.chunks(2) {
@@ -126,7 +127,10 @@ fn add(ctx: &mut Context, key: &Bytes, body: &[u8], options: &[Bytes]) -> Result
                     .filter(|n| (1..=10).contains(n))
                     .ok_or(Error::Other("ERR importance is 1 to 10"))?;
             }
-            b"TTL" => entry.expires = ctx.now.saturating_add(duration(value)?),
+            b"TTL" => {
+                let at = ctx.now.saturating_add(duration(value)?);
+                entry.expires = Some(UnixMillis::saturating(at));
+            }
             b"TAG" if entry.tags.len() < MAX_TAGS => entry.tags.push(text(value)?),
             _ => return Err(Error::Syntax),
         }
@@ -287,7 +291,11 @@ pub(super) fn execute(ctx: &mut Context, command: MemoryCmd, args: &[Bytes]) -> 
                 used: number(used)?,
                 hits: u32::try_from(number(hits)?).map_err(|_| Error::NotInteger)?,
                 importance: u8::try_from(number(importance)?).map_err(|_| Error::NotInteger)?,
-                expires: number(expires)?,
+                // 0 for never. A log from before may name a later time than
+                // there is.
+                expires: Some(number(expires)?)
+                    .filter(|&at| at > 0)
+                    .map(UnixMillis::saturating),
                 text: text(body)?,
                 tags: tags
                     .iter()

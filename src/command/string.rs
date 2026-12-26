@@ -1,6 +1,6 @@
 use super::table::StringCmd;
 use super::{
-    Context, Error, Result, TimeBase, TimeUnit, float_sum, is_loggable, parse_float, parse_int,
+    Context, Error, Result, TimeBase, TimeUnit, UnixMillis, float_sum, parse_float, parse_int,
     parse_term, range, typed, typed_or_insert,
 };
 use super::{increx, lcs};
@@ -148,17 +148,25 @@ fn get(ctx: &mut Context, key: &[u8]) -> Result {
     Ok(typed!(ctx, key, Str).map_or(Reply::Null, |v| Reply::Bulk(v.to_vec())))
 }
 
+/// What `GETEX` and `HGETEX` were asked to do to an expiry.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ExpiryChange {
+    /// `PERSIST`
+    Remove,
+    /// `EX`, `PX`, `EXAT` or `PXAT`
+    Set(UnixMillis),
+}
+
 /// `GETEX key [EX s|PX ms|EXAT s|PXAT ms|PERSIST]`
 fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
-    // `None` removes the expiry.
     let change = match options {
         [] => return get(ctx, key),
-        [option] if option.eq_ignore_ascii_case(b"PERSIST") => None,
+        [option] if option.eq_ignore_ascii_case(b"PERSIST") => ExpiryChange::Remove,
         [option, time] => {
             let (unit, base) = time_option(option).ok_or(Error::Syntax)?;
             let invalid = Error::Other("ERR invalid expire time in 'getex' command");
             let at = expire_time(parse_int(time)?, unit, base, ctx.now).map_err(|_| invalid)?;
-            Some(at)
+            ExpiryChange::Set(at)
         }
         _ => return Err(Error::Syntax),
     };
@@ -170,16 +178,16 @@ fn getex(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
     }
 
     match change {
-        None => {
+        ExpiryChange::Remove => {
             if ctx.db.expires.remove(key.as_slice()).is_some() {
                 ctx.log.persist(key);
             }
         }
-        Some(at) if at <= ctx.now => {
+        ExpiryChange::Set(at) if at.is_due(ctx.now) => {
             ctx.db.remove(key);
             ctx.log.del(key);
         }
-        Some(at) => {
+        ExpiryChange::Set(at) => {
             ctx.db.expires.insert(key, at);
             ctx.log.expire_at(key, at);
         }
@@ -251,7 +259,7 @@ enum Condition {
 enum Expiry {
     Clear,
     Keep,
-    At(u64),
+    At(UnixMillis),
 }
 
 /// `SET key value [NX|XX|IFEQ old] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
@@ -340,13 +348,10 @@ fn expire_time(
     unit: TimeUnit,
     base: TimeBase,
     now: u64,
-) -> std::result::Result<u64, Error> {
-    u64::try_from(time)
-        .ok()
+) -> std::result::Result<UnixMillis, Error> {
+    Some(time)
         .filter(|&t| t > 0)
-        .and_then(|t| t.checked_mul(unit.millis()))
-        .and_then(|t| t.checked_add(base.millis(now)))
-        .filter(|&t| is_loggable(t))
+        .and_then(|t| UnixMillis::resolve(t, unit, base, now))
         .ok_or(Error::Other("ERR invalid expire time in 'set' command"))
 }
 

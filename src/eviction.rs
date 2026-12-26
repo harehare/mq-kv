@@ -171,7 +171,7 @@ pub fn victim(db: &mut Db, policy: Policy, now: u64) -> Option<Bytes> {
             Policy::AllKeysLfu | Policy::VolatileLfu => {
                 u64::from(u8::MAX - object.access.decayed(now))
             }
-            Policy::VolatileTtl => u64::MAX - *db.expires.peek(&key)?,
+            Policy::VolatileTtl => u64::MAX - db.expires.peek(&key)?.get(),
             _ => 0,
         };
 

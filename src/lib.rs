@@ -40,6 +40,7 @@ pub mod slot;
 pub mod stats;
 pub mod stream;
 pub mod text;
+pub mod time;
 pub mod transport;
 pub mod writer;
 

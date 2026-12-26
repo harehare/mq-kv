@@ -26,11 +26,14 @@ mod string;
 pub mod table;
 mod zset;
 
+use std::collections::HashSet;
+use std::hash::Hash;
 use std::time::Duration;
 
 use crate::collections::Cell;
 use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
+pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
 pub use list::Side;
 pub use log::Log;
 pub(crate) use log::{claim_command, entries_read};
@@ -182,12 +185,6 @@ macro_rules! typed_or_insert {
 /// Typed access to a key.
 pub(crate) use {typed, typed_or_insert};
 
-/// Whether a time can be read back from the log, which takes it as an `i64`. One
-/// that cannot would stop the next start.
-pub(crate) fn is_loggable(time: u64) -> bool {
-    i64::try_from(time).is_ok()
-}
-
 /// Parses a whole number.
 pub fn parse_int(arg: &[u8]) -> std::result::Result<i64, Error> {
     crate::resp::number(arg).ok_or(Error::NotInteger)
@@ -230,36 +227,86 @@ pub(crate) fn float_sum(current: f64, by: f64) -> std::result::Result<Bytes, Err
 /// Most items a random pick with repeats may ask for.
 const MAX_SAMPLE: u64 = 1 << 20;
 
-/// Positions to pick from `len` items: `count` different ones, or for a
-/// negative count, `-count` with repeats.
-pub(crate) fn sample(len: usize, count: i64, seed: u64) -> std::result::Result<Vec<usize>, Error> {
+/// What the count of a `*RANDMEMBER` asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Pick {
+    /// Without a count: one item, replied by itself.
+    One,
+    /// Up to this many different items.
+    Distinct(usize),
+    /// This many, any of which may come again.
+    Repeating(usize),
+}
+
+impl Pick {
+    /// A negative count allows repeats.
+    pub(crate) fn parse(count: Option<&[u8]>) -> std::result::Result<Self, Error> {
+        let Some(count) = count else {
+            return Ok(Self::One);
+        };
+        let count = parse_int(count)?;
+
+        if let Ok(different) = usize::try_from(count) {
+            return Ok(Self::Distinct(different));
+        }
+
+        usize::try_from(count.unsigned_abs())
+            .ok()
+            .filter(|&n| n as u64 <= MAX_SAMPLE)
+            .map(Self::Repeating)
+            .ok_or(Error::Other("ERR value is out of range"))
+    }
+}
+
+/// Picks from `len` items as `pick` says. `one` draws any item, and `name`
+/// tells two apart. Only a pick of a good share of the items reads `all` of
+/// them.
+pub(crate) fn sample<T: Copy, N: Hash + Eq, I: Iterator<Item = T>>(
+    len: usize,
+    pick: Pick,
+    seed: u64,
+    one: impl Fn(u64) -> Option<T>,
+    name: impl Fn(T) -> N,
+    all: impl FnOnce() -> I,
+) -> Vec<T> {
     let mut rng = crate::eviction::Rng::seeded(seed);
 
     if len == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
-    if count < 0 {
-        if count.unsigned_abs() > MAX_SAMPLE {
-            return Err(Error::Other("ERR value is out of range"));
+    let take = match pick {
+        Pick::Repeating(count) => return (0..count).filter_map(|_| one(rng.draw())).collect(),
+        Pick::Distinct(count) => count.min(len),
+        Pick::One => 1,
+    };
+
+    // Few of many: draw, and again for one already drawn.
+    if take <= len / 3 {
+        let mut seen = HashSet::with_capacity(take);
+        let mut picked = Vec::with_capacity(take);
+
+        while picked.len() < take {
+            if let Some(item) = one(rng.draw())
+                && seen.insert(name(item))
+            {
+                picked.push(item);
+            }
         }
 
-        return Ok((0..count.unsigned_abs())
-            .map(|_| (rng.draw() % len as u64) as usize)
-            .collect());
+        return picked;
     }
 
-    let take = usize::try_from(count).map_or(len, |c| c.min(len));
-    let mut all: Vec<usize> = (0..len).collect();
+    let mut picked: Vec<T> = all().collect();
 
     // The first `take` steps of a shuffle.
     for i in 0..take {
-        let j = i + (rng.draw() % (len - i) as u64) as usize;
-        all.swap(i, j);
+        let j = i + (rng.draw() % (picked.len() - i) as u64) as usize;
+        picked.swap(i, j);
     }
 
-    all.truncate(take);
-    Ok(all)
+    picked.truncate(take);
+    picked
 }
 
 /// An array reply of strings.
@@ -353,44 +400,6 @@ pub fn range(start: i64, stop: i64, len: usize) -> (usize, usize) {
     let start = at(start).clamp(0, len);
     let end = at(stop).saturating_add(1).clamp(start, len);
     (start as usize, (end - start) as usize)
-}
-
-/// The unit of a time argument.
-#[derive(Debug, Clone, Copy)]
-pub enum TimeUnit {
-    /// Whole seconds.
-    Seconds,
-    /// Milliseconds.
-    Millis,
-}
-
-impl TimeUnit {
-    /// One unit in ms.
-    pub fn millis(self) -> u64 {
-        match self {
-            Self::Seconds => 1000,
-            Self::Millis => 1,
-        }
-    }
-}
-
-/// What a time argument counts from.
-#[derive(Debug, Clone, Copy)]
-pub enum TimeBase {
-    /// A duration from the current time.
-    Now,
-    /// A point in time since the Unix epoch.
-    Epoch,
-}
-
-impl TimeBase {
-    /// The base in ms, when the current time is `now`.
-    pub fn millis(self, now: u64) -> u64 {
-        match self {
-            Self::Now => now,
-            Self::Epoch => 0,
-        }
-    }
 }
 
 /// `numkeys key... first|second [COUNT n]`, as the `*MPOP` commands take.

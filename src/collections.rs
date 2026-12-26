@@ -125,6 +125,21 @@ impl<'a, V: Cell> View<'a, V> {
         }
     }
 
+    pub(crate) fn random(self, random: u64) -> Option<(&'a [u8], &'a [u8])> {
+        match self {
+            Self::Small(pack) => {
+                let held = if V::HELD { pack.len() / 2 } else { pack.len() };
+                let at = random.checked_rem(held as u64)?;
+                let (_, name, value) = packed::<V>(pack).nth(at as usize)?;
+                Some((name, value))
+            }
+            Self::Large(dict) => {
+                let name = dict.fair_random(random)?;
+                Some((name, dict.peek(name)?.bytes()))
+            }
+        }
+    }
+
     pub(crate) fn iter(self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
         let (small, large) = match self {
             Self::Small(pack) => (Some(packed::<V>(pack)), None),
@@ -259,6 +274,11 @@ impl<V: Cell> Table<V> {
     /// Every entry once, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.view().iter()
+    }
+
+    /// Some entry, picked by `random`.
+    pub fn random(&self, random: u64) -> Option<(&[u8], &[u8])> {
+        self.view().random(random)
     }
 
     /// Visits about `count` entries from `cursor` and returns the next cursor,
@@ -406,6 +426,17 @@ impl Set {
                 Self::Strings(_) => None,
             })
             .collect()
+    }
+
+    /// Some member, picked by `random`.
+    pub fn random(&self, random: u64) -> Option<Member<'_>> {
+        match self {
+            Self::Integers(set) => {
+                let at = random.checked_rem(set.len() as u64)?;
+                set.get(at as usize).map(|n| Member::Integer(Digits::of(n)))
+            }
+            Self::Strings(table) => table.random(random).map(|(m, _)| Member::Bytes(m)),
+        }
     }
 
     /// The members of `from` that are in all of `others`, or else in none of
@@ -678,6 +709,12 @@ impl SortedSet {
     /// Members from the lowest score to the highest.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&[u8], f64)> {
         self.range(0, self.len())
+    }
+
+    /// Some member, picked by `random`.
+    pub fn random(&self, random: u64) -> Option<(&[u8], f64)> {
+        let at = random.checked_rem(self.len() as u64)?;
+        self.range(at as usize, 1).next()
     }
 
     /// `take` members after the first `skip`, lowest score first.

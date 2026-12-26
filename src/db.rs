@@ -1,6 +1,7 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
 use crate::footprint::Samples;
+use crate::time::UnixMillis;
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -77,9 +78,9 @@ pub struct FullHash {
 #[derive(Clone)]
 struct Expiries {
     /// Absolute times in ms, only for fields that have one.
-    times: HashMap<Bytes, u64>,
+    times: HashMap<Bytes, UnixMillis>,
     /// No field expires before this, so that reads can skip looking.
-    earliest: u64,
+    earliest: UnixMillis,
 }
 
 impl Hash {
@@ -170,13 +171,18 @@ impl Hash {
         self.view().iter()
     }
 
+    /// Some field and its value, picked by `random`.
+    pub fn random(&self, random: u64) -> Option<(&[u8], &[u8])> {
+        self.view().random(random)
+    }
+
     /// When the field expires, if it does.
-    pub fn expiry(&self, field: &[u8]) -> Option<u64> {
+    pub fn expiry(&self, field: &[u8]) -> Option<UnixMillis> {
         self.expiries()?.times.get(field).copied()
     }
 
     /// Sets the expiry of an existing field.
-    pub fn expire_at(&mut self, field: &[u8], at: u64) {
+    pub fn expire_at(&mut self, field: &[u8], at: UnixMillis) {
         if self.contains_key(field) {
             if let Self::Small(pack) = self {
                 *self = Self::Full(Box::new(FullHash {
@@ -228,14 +234,14 @@ impl Hash {
 
     /// Removes the fields whose time has passed, returning them.
     pub fn take_expired(&mut self, now: u64) -> Vec<Bytes> {
-        let Some(expiries) = self.expiries().filter(|e| now >= e.earliest) else {
+        let Some(expiries) = self.expiries().filter(|e| e.earliest.is_due(now)) else {
             return Vec::new();
         };
 
         let due: Vec<Bytes> = expiries
             .times
             .iter()
-            .filter(|&(_, &at)| at <= now)
+            .filter(|&(_, &at)| at.is_due(now))
             .map(|(field, _)| field.clone())
             .collect();
 
@@ -246,7 +252,12 @@ impl Hash {
         if let Self::Full(full) = self
             && let Some(expiries) = &mut full.expiries
         {
-            expiries.earliest = expiries.times.values().copied().min().unwrap_or(0);
+            expiries.earliest = expiries
+                .times
+                .values()
+                .copied()
+                .min()
+                .unwrap_or(expiries.earliest);
         }
 
         due
@@ -446,7 +457,7 @@ pub struct Db {
     /// Randomness for sampling.
     pub rng: Rng,
     /// Absolute expiry in ms, only for keys that have one.
-    pub expires: Keyspace<u64>,
+    pub expires: Keyspace<UnixMillis>,
     expire_cursor: u64,
     /// Hashes that may have fields with an expiry. Stale names are dropped when
     /// they are next looked at.
@@ -470,7 +481,7 @@ impl Db {
 
     /// Whether `key` has an expiry at or before `now`.
     pub fn is_expired(&self, key: &[u8], now: u64) -> bool {
-        self.expires.peek(key).is_some_and(|&at| at <= now)
+        self.expires.peek(key).is_some_and(|at| at.is_due(now))
     }
 
     /// Deletes `key`, returning what it held.
@@ -516,7 +527,7 @@ impl Db {
                 self.expire_cursor = self.expires.scan(self.expire_cursor, |k, &at| {
                     seen += 1;
 
-                    if at <= now {
+                    if at.is_due(now) {
                         due.push(k.to_vec());
                     }
                 });

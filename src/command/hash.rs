@@ -1,8 +1,8 @@
 use super::keys::ExpireIf;
-use super::string::time_option;
+use super::string::{ExpiryChange, time_option};
 use super::table::HashCmd;
 use super::{
-    Context, Error, Result, ScanArgs, TimeBase, TimeUnit, bulks, float_sum, is_loggable,
+    Context, Error, Pick, Result, ScanArgs, TimeBase, TimeUnit, UnixMillis, bulks, float_sum,
     parse_float, parse_int, parse_term, sample, typed, typed_or_insert,
 };
 use crate::db::Bytes;
@@ -44,10 +44,7 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
         return Err(Error::Other("ERR invalid expire time, must be >= 0"));
     }
 
-    let at = at
-        .checked_mul(unit.millis() as i64)
-        .and_then(|t| t.checked_add(base.millis(ctx.now) as i64))
-        .ok_or(Error::NotInteger)? as u64;
+    let at = UnixMillis::resolve(at, unit, base, ctx.now).ok_or(Error::NotInteger)?;
     let start = rest
         .iter()
         .position(|a| a.eq_ignore_ascii_case(b"FIELDS"))
@@ -65,7 +62,7 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
 
         if !condition.allows(hash.expiry(field), at) {
             0
-        } else if at <= now {
+        } else if at.is_due(now) {
             hash.remove(field);
             gone.push(field.clone());
             2
@@ -99,7 +96,7 @@ fn ttl(ctx: &mut Context, key: &Bytes, rest: &[Bytes], unit: TimeUnit, base: Tim
         match hash.as_ref().filter(|h| h.contains_key(field)) {
             None => -2,
             Some(h) => h.expiry(field).map_or(-1, |at| {
-                (at.saturating_sub(from).saturating_add(unit / 2) / unit) as i64
+                (at.get().saturating_sub(from).saturating_add(unit / 2) / unit) as i64
             }),
         }
     }))
@@ -140,15 +137,12 @@ fn split_fields(rest: &[Bytes]) -> std::result::Result<(&[Bytes], &[Bytes]), Err
 }
 
 /// The absolute time of `EX`, `PX`, `EXAT` or `PXAT` with its value.
-fn time(ctx: &Context, name: &[u8], value: &[u8]) -> std::result::Result<u64, Error> {
+fn time(ctx: &Context, name: &[u8], value: &[u8]) -> std::result::Result<UnixMillis, Error> {
     let (unit, base) = time_option(name).ok_or(Error::Syntax)?;
-    let invalid = Error::Other("ERR invalid expire time");
-    let value = u64::try_from(parse_int(value)?).map_err(|_| invalid)?;
 
-    value
-        .checked_mul(unit.millis())
-        .and_then(|t| t.checked_add(base.millis(ctx.now)))
-        .filter(|&t| is_loggable(t))
+    Some(parse_int(value)?)
+        .filter(|&t| t >= 0)
+        .and_then(|t| UnixMillis::resolve(t, unit, base, ctx.now))
         .ok_or(Error::Other("ERR invalid expire time"))
 }
 
@@ -215,7 +209,7 @@ fn set_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
         }
     }
 
-    let gone: Vec<Bytes> = if at.is_some_and(|at| at <= now) {
+    let gone: Vec<Bytes> = if at.is_some_and(|at| at.is_due(now)) {
         names.iter().filter(|f| hash.remove(f)).cloned().collect()
     } else {
         Vec::new()
@@ -243,11 +237,11 @@ fn set_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
 fn get_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
     let (options, fields) = split_fields(rest)?;
     let fields = field_list(fields)?;
-    // `None` leaves the expiry, `Some(None)` removes it.
+    // `None` leaves the expiry as it is.
     let change = match options {
         [] => None,
-        [word] if word.eq_ignore_ascii_case(b"PERSIST") => Some(None),
-        [name, value] => Some(Some(time(ctx, name, value)?)),
+        [word] if word.eq_ignore_ascii_case(b"PERSIST") => Some(ExpiryChange::Remove),
+        [name, value] => Some(ExpiryChange::Set(time(ctx, name, value)?)),
         _ => return Err(Error::Syntax),
     };
     let now = ctx.now;
@@ -266,13 +260,13 @@ fn get_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
 
             match change {
                 None => {}
-                Some(None) => {
+                Some(ExpiryChange::Remove) => {
                     if hash.persist(field) {
                         touched.push(field.clone());
                     }
                 }
-                Some(Some(at)) => {
-                    if at <= now {
+                Some(ExpiryChange::Set(at)) => {
+                    if at.is_due(now) {
                         hash.remove(field);
                     } else {
                         hash.expire_at(field, at);
@@ -288,11 +282,11 @@ fn get_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
 
     if !touched.is_empty() {
         match change {
-            Some(Some(at)) if at <= now => {
+            Some(ExpiryChange::Set(at)) if at.is_due(now) => {
                 ctx.remove_if_empty(key);
                 ctx.log.hdel(key, touched);
             }
-            Some(Some(at)) => {
+            Some(ExpiryChange::Set(at)) => {
                 ctx.db.watch_fields(key);
                 ctx.log.hexpire_at(key, at, &touched);
             }
@@ -305,30 +299,38 @@ fn get_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
 
 /// `HRANDFIELD key [count [WITHVALUES]]`
 fn random_field(ctx: &mut Context, key: &Bytes, options: &[Bytes]) -> Result {
-    let (count, with_values) = match options {
-        [] => (None, false),
-        [n] => (Some(parse_int(n)?), false),
-        [n, word] if word.eq_ignore_ascii_case(b"WITHVALUES") => (Some(parse_int(n)?), true),
+    let (pick, with_values) = match options {
+        [] => (Pick::One, false),
+        [n] => (Pick::parse(Some(n))?, false),
+        [n, word] if word.eq_ignore_ascii_case(b"WITHVALUES") => (Pick::parse(Some(n))?, true),
         _ => return Err(Error::Syntax),
     };
     let seed = ctx.db.rng.draw();
-    let hash = typed!(ctx, key, Hash);
-    let entries: Vec<(&[u8], &[u8])> = hash.iter().flat_map(|h| h.iter()).collect();
-    let picked = sample(entries.len(), count.unwrap_or(1), seed)?;
+    let picked = match typed!(ctx, key, Hash) {
+        Some(hash) => sample(
+            hash.len(),
+            pick,
+            seed,
+            |r| hash.random(r),
+            |(field, _)| field,
+            || hash.iter(),
+        ),
+        None => Vec::new(),
+    };
 
-    if count.is_none() {
+    if pick == Pick::One {
         return Ok(picked
             .first()
-            .map_or(Reply::Null, |&i| Reply::Bulk(entries[i].0.to_vec())));
+            .map_or(Reply::Null, |(field, _)| Reply::Bulk(field.to_vec())));
     }
 
     let mut items = Vec::new();
 
-    for i in picked {
-        items.push(Reply::Bulk(entries[i].0.to_vec()));
+    for (field, value) in picked {
+        items.push(Reply::Bulk(field.to_vec()));
 
         if with_values {
-            items.push(Reply::Bulk(entries[i].1.to_vec()));
+            items.push(Reply::Bulk(value.to_vec()));
         }
     }
 

@@ -1,5 +1,5 @@
 use super::table::KeyCmd;
-use super::{Context, Error, Result, TimeBase, TimeUnit, parse_int};
+use super::{Context, Error, Result, TimeBase, TimeUnit, UnixMillis, parse_int};
 use crate::db::{Bytes, Type};
 use crate::glob;
 use crate::resp::Reply;
@@ -74,7 +74,7 @@ fn expire_time(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
 
     let at = ctx.db.expires.peek(key.as_slice());
     Ok(Reply::Int(at.map_or(-1, |&at| {
-        (at.saturating_add(unit / 2) / unit) as i64
+        (at.get().saturating_add(unit / 2) / unit) as i64
     })))
 }
 
@@ -337,7 +337,7 @@ impl ExpireIf {
     }
 
     /// No expiry counts as later than any time.
-    pub(super) fn allows(&self, old: Option<u64>, new: u64) -> bool {
+    pub(super) fn allows(&self, old: Option<UnixMillis>, new: UnixMillis) -> bool {
         !(self.missing && old.is_some()
             || self.present && old.is_none()
             || self.later && old.is_none_or(|old| new <= old)
@@ -351,24 +351,20 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
         return Err(Error::Arity);
     };
 
-    let at = parse_int(time)?
-        .checked_mul(unit.millis() as i64)
-        .and_then(|t| t.checked_add(base.millis(ctx.now) as i64))
-        .ok_or(Error::NotInteger)?;
+    let at = UnixMillis::resolve(parse_int(time)?, unit, base, ctx.now).ok_or(Error::NotInteger)?;
     let condition = ExpireIf::parse(options)?;
 
     if ctx.value(key).is_none() {
         return Ok(Reply::Int(0));
     }
 
-    let at = at.max(0) as u64;
     let old = ctx.db.expires.peek(key.as_slice()).copied();
 
     if !condition.allows(old, at) {
         return Ok(Reply::Int(0));
     }
 
-    if at <= ctx.now {
+    if at.is_due(ctx.now) {
         ctx.db.remove(key);
         ctx.log.del(key);
     } else {
@@ -395,7 +391,7 @@ fn ttl(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
 
     Ok(Reply::Int(
         ctx.db.expires.peek(key.as_slice()).map_or(-1, |&at| {
-            (at.saturating_sub(ctx.now).saturating_add(unit / 2) / unit) as i64
+            (at.get().saturating_sub(ctx.now).saturating_add(unit / 2) / unit) as i64
         }),
     ))
 }

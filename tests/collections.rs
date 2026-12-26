@@ -10,6 +10,11 @@ use mq_kv::eviction::Rng;
 use mq_kv::list::{List, Side};
 use mq_kv::pack::Pack;
 use mq_kv::text::{Field, Str};
+use mq_kv::time::UnixMillis;
+
+fn at_ms(ms: u64) -> UnixMillis {
+    UnixMillis::saturating(ms)
+}
 
 struct Random(Rng);
 
@@ -167,7 +172,7 @@ fn a_hash_and_a_set_agree_with_a_map() {
     runs(1500, |random, steps| {
         let names = [5, 100, 400][random.below(3)];
         let (mut hash, mut set) = (Hash::default(), Set::default());
-        let mut model = BTreeMap::<Vec<u8>, (Vec<u8>, Option<u64>)>::new();
+        let mut model = BTreeMap::<Vec<u8>, (Vec<u8>, Option<UnixMillis>)>::new();
 
         for step in 0..steps {
             let (name, value) = (random.name(names), random.item());
@@ -179,10 +184,10 @@ fn a_hash_and_a_set_agree_with_a_map() {
                     assert_eq!(set.remove(&name), there);
                 }
                 1 => {
-                    hash.expire_at(&name, step as u64);
+                    hash.expire_at(&name, at_ms(step as u64));
 
                     if let Some((_, at)) = model.get_mut(&name) {
-                        *at = Some(step as u64);
+                        *at = Some(at_ms(step as u64));
                     }
                 }
                 _ => {
@@ -392,7 +397,7 @@ fn a_text_agrees_with_a_vec_as_it_changes_form() {
 fn a_hash_agrees_with_a_map_as_fields_come_to_expire() {
     runs(200, |random, steps| {
         let mut hash = Hash::default();
-        let mut model = std::collections::HashMap::<Vec<u8>, (Vec<u8>, Option<u64>)>::new();
+        let mut model = std::collections::HashMap::<Vec<u8>, (Vec<u8>, Option<UnixMillis>)>::new();
 
         for _ in 0..steps {
             let (field, value) = (vec![b'a' + random.below(12) as u8], random.item());
@@ -400,10 +405,10 @@ fn a_hash_agrees_with_a_map_as_fields_come_to_expire() {
             match random.below(7) {
                 0 => assert_eq!(hash.remove(&field), model.remove(&field).is_some()),
                 1 => {
-                    hash.expire_at(&field, 10);
+                    hash.expire_at(&field, at_ms(10));
 
                     if let Some(held) = model.get_mut(&field) {
-                        held.1 = Some(10);
+                        held.1 = Some(at_ms(10));
                     }
                 }
                 2 => {

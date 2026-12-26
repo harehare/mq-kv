@@ -1,5 +1,6 @@
 //! A memory: short notes, searched by words and ranked by how much they matter.
 
+use crate::time::UnixMillis;
 use std::collections::{BTreeMap, HashMap};
 
 /// Past this, the least valuable note is forgotten.
@@ -26,14 +27,14 @@ pub struct Entry {
     pub used: u64,
     /// Times it has been recalled.
     pub hits: u32,
-    /// 0 means never.
-    pub expires: u64,
+    /// `None` means never.
+    pub expires: Option<UnixMillis>,
 }
 
 impl Entry {
     /// Whether it has not expired at `now`.
     pub fn is_live(&self, now: u64) -> bool {
-        self.expires == 0 || self.expires > now
+        self.expires.is_none_or(|at| !at.is_due(now))
     }
 
     /// What the note is worth, apart from any query.

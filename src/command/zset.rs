@@ -1,7 +1,7 @@
 use super::table::ZSetCmd;
 use super::{
-    Blocks, Context, Error, MultiPop, Result, ScanArgs, block_timeout, parse_float, parse_int,
-    range, sample, scan_page, typed, typed_or_insert,
+    Blocks, Context, Error, MultiPop, Pick, Result, ScanArgs, block_timeout, parse_float,
+    parse_int, range, sample, scan_page, typed, typed_or_insert,
 };
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -238,27 +238,35 @@ fn pop_many(ctx: &mut Context, wanted: MultiPop) -> Result {
 
 /// `ZRANDMEMBER key [count [WITHSCORES]]`
 fn random_member(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
-    let (count, with_scores) = match options {
-        [] => (None, false),
-        [n] => (Some(parse_int(n)?), false),
-        [n, word] if word.eq_ignore_ascii_case(b"WITHSCORES") => (Some(parse_int(n)?), true),
+    let (pick, with_scores) = match options {
+        [] => (Pick::One, false),
+        [n] => (Pick::parse(Some(n))?, false),
+        [n, word] if word.eq_ignore_ascii_case(b"WITHSCORES") => (Pick::parse(Some(n))?, true),
         _ => return Err(Error::Syntax),
     };
     let seed = ctx.db.rng.draw();
-    let set = typed!(ctx, key, ZSet);
-    let members: Vec<(&[u8], f64)> = set.iter().flat_map(|z| z.iter()).collect();
-    let picked = sample(members.len(), count.unwrap_or(1), seed)?;
+    let picked = match typed!(ctx, key, ZSet) {
+        Some(set) => sample(
+            set.len(),
+            pick,
+            seed,
+            |r| set.random(r),
+            |(member, _)| member,
+            || set.iter(),
+        ),
+        None => Vec::new(),
+    };
 
-    if count.is_none() {
+    if pick == Pick::One {
         return Ok(picked
             .first()
-            .map_or(Reply::Null, |&i| Reply::Bulk(members[i].0.to_vec())));
+            .map_or(Reply::Null, |(member, _)| Reply::Bulk(member.to_vec())));
     }
 
     let mut items = Vec::new();
 
-    for i in picked {
-        member_reply(&mut items, members[i].0, members[i].1, with_scores);
+    for (member, score) in picked {
+        member_reply(&mut items, member, score, with_scores);
     }
 
     Ok(Reply::Array(items))
