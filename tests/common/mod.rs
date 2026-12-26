@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use mq_kv::server::{Config, Store};
@@ -21,19 +21,36 @@ pub fn starting() -> MutexGuard<'static, ()> {
     STARTING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// An address no other server gets. Below the ports that systems give to outgoing
-/// connections: one of those could take it before its server does, or while its
-/// server is down.
+/// How many ports each run of a test file has to itself.
+const PORTS: u16 = 100;
+
+/// The first of the ports that are this run's. Below those that systems give to
+/// outgoing connections: one of those could take it before its server does, or
+/// while its server is down.
+///
+/// Listening on the first claims the rest: without that, another run could be
+/// given the port of a server that is down, or about to start.
+fn claimed() -> u16 {
+    static CLAIM: OnceLock<TcpListener> = OnceLock::new();
+    let claim = CLAIM.get_or_init(|| {
+        (10_000..30_000)
+            .step_by(PORTS.into())
+            .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+            .expect("no ports are left")
+    });
+    claim.local_addr().unwrap().port()
+}
+
+/// An address no other server gets.
 pub fn free_addr() -> SocketAddr {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    // Runs at the same time start apart.
-    let base = 10_000 + (std::process::id() % 200) as u16 * 100;
+    static NEXT: AtomicU16 = AtomicU16::new(1);
     let _alone = starting();
 
     loop {
-        let port = base + NEXT.fetch_add(1, Ordering::Relaxed);
+        let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(nth < PORTS, "one run needs more ports");
 
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", claimed() + nth)) {
             return listener.local_addr().unwrap();
         }
     }

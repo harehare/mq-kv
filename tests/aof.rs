@@ -19,6 +19,9 @@ fn temp(name: &str) -> std::path::PathBuf {
 }
 
 fn load(path: &Path) -> std::io::Result<Db> {
+    // A process being started has a copy of every open file for a moment, and
+    // with it the lock of a log that was closed meanwhile.
+    let _alone = common::starting();
     let mut dbs = Databases::default();
     Aof::open(path, Fsync::No, &mut dbs)?;
     Ok(std::mem::take(&mut dbs[DbIndex::FIRST]))
@@ -138,6 +141,8 @@ fn acknowledged_writes_survive_a_kill() {
 }
 
 fn aof_of(db: &mut Databases, path: &Path) -> Aof {
+    // As in `load`.
+    let _alone = common::starting();
     Aof::open(path, Fsync::No, db).unwrap()
 }
 
