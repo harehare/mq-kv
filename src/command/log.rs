@@ -4,6 +4,7 @@
 use super::Side;
 use super::table::GroupVerb;
 use crate::db::Bytes;
+use crate::recall::NoteId;
 use crate::resp::Args;
 use crate::stream::StreamId;
 use crate::time::UnixMillis;
@@ -358,15 +359,15 @@ impl Log {
     }
 
     /// `MEM.DEL key id`
-    pub fn mem_del(&mut self, key: &[u8], id: u64) {
-        self.push(|| args([b"MEM.DEL", key, &number(id)]));
+    pub fn mem_del(&mut self, key: &[u8], id: NoteId) {
+        self.push(|| args([b"MEM.DEL", key, &number(id.0)]));
     }
 
     /// `MEM.TOUCH key at id...`
-    pub fn mem_touch(&mut self, key: &[u8], at: u64, ids: impl IntoIterator<Item = u64>) {
+    pub fn mem_touch(&mut self, key: &[u8], at: u64, ids: impl IntoIterator<Item = NoteId>) {
         self.push(|| {
             let mut command = args([b"MEM.TOUCH", key, &number(at)]);
-            command.extend(ids.into_iter().map(number));
+            command.extend(ids.into_iter().map(|id| number(id.0)));
             command
         });
     }

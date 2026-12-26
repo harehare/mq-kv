@@ -309,6 +309,28 @@ pub(crate) fn sample<T: Copy, N: Hash + Eq, I: Iterator<Item = T>>(
     picked
 }
 
+/// What `TTL`, `EXPIRETIME` and their kind reply.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TimeReply {
+    /// There is no such key or field.
+    Missing,
+    /// It never expires.
+    Never,
+    /// The time left, or when it expires, in ms.
+    Millis(u64),
+}
+
+impl TimeReply {
+    /// In whole `unit`s, to the nearest: -2 and -1 stand for the other cases.
+    pub(crate) fn number(self, unit: TimeUnit) -> i64 {
+        match self {
+            Self::Missing => -2,
+            Self::Never => -1,
+            Self::Millis(ms) => (ms.saturating_add(unit.millis() / 2) / unit.millis()) as i64,
+        }
+    }
+}
+
 /// An array reply of strings.
 pub fn bulks<T: AsRef<[u8]>>(items: impl IntoIterator<Item = T>) -> Reply {
     let bulk = |item: T| Reply::Bulk(item.as_ref().to_vec());

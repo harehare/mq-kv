@@ -16,7 +16,7 @@ use crate::command::table::{self, Category, Command};
 use crate::db::{Bytes, Db};
 use crate::replication::SNAPSHOT_END;
 use crate::resp::{self, Args};
-use crate::slot::key_slot;
+use crate::slot::Slot;
 
 /// Bytes made at a time. A slot is never split, so a large one makes for more.
 const CHUNK: usize = 256 * 1024;
@@ -41,18 +41,38 @@ impl FileCopies {
     }
 }
 
+/// Which of the files being written want more.
+struct FilesDue {
+    /// The rewritten AOF.
+    rewrite: bool,
+    backup: bool,
+}
+
 /// How far a copy has got.
-#[derive(Default)]
 pub(super) struct Copying {
-    /// All slots before this one have been sent.
-    next: u16,
+    /// All slots before this one have been sent, `None` once all have.
+    next: Option<Slot>,
     /// Keys of later slots already sent, because a command tied them to others.
     early: HashSet<Bytes>,
 }
 
+impl Default for Copying {
+    fn default() -> Self {
+        Self {
+            next: Some(Slot::FIRST),
+            early: HashSet::new(),
+        }
+    }
+}
+
 impl Copying {
+    /// Whether the slot of `key` has been sent.
+    fn has_passed(&self, key: &[u8]) -> bool {
+        self.next.is_none_or(|next| Slot::of(key) < next)
+    }
+
     fn has(&self, key: &[u8]) -> bool {
-        key_slot(key) < self.next || self.early.contains(key)
+        self.has_passed(key) || self.early.contains(key)
     }
 
     /// Passes on what `commands`, just run, changed.
@@ -115,7 +135,10 @@ impl Copying {
             }
 
             // Later commands of these find them sent.
-            let later = spec.keys(command).filter(|key| key_slot(key) >= self.next);
+            let next = self.next;
+            let later = spec
+                .keys(command)
+                .filter(|key| next.is_some_and(|next| Slot::of(key) >= next));
             self.early.extend(later.map(<[u8]>::to_vec));
         }
     }
@@ -125,7 +148,7 @@ impl Copying {
         let target = out.len() + CHUNK;
 
         while out.len() < target {
-            let Some(slot) = db.dict.next_used(self.next) else {
+            let Some(slot) = self.next.and_then(|next| db.dict.next_used(next)) else {
                 return false;
             };
 
@@ -136,7 +159,7 @@ impl Copying {
             }
 
             // There are fewer slots than a `u16` can count.
-            self.next = slot + 1;
+            self.next = slot.next();
         }
 
         true
@@ -237,23 +260,23 @@ impl Store {
         }
     }
 
-    /// Whether the files being written are ready for more: the AOF, the backup.
-    fn files_due(&self) -> (bool, bool) {
+    /// Whether the files being written are ready for more.
+    fn files_due(&self) -> FilesDue {
         let waiting = self.aof.as_ref().map_or(0, Aof::rewrite_waiting);
-        (
-            self.file_copies.rewrite.is_some() && waiting < FILE_AHEAD,
-            self.file_copies.backup.is_some() && self.backups.waiting() < FILE_AHEAD,
-        )
+        FilesDue {
+            rewrite: self.file_copies.rewrite.is_some() && waiting < FILE_AHEAD,
+            backup: self.file_copies.backup.is_some() && self.backups.waiting() < FILE_AHEAD,
+        }
     }
 
     pub(super) fn has_file_copies_due(&self) -> bool {
-        let (rewrite, backup) = self.files_due();
-        rewrite || backup
+        let due = self.files_due();
+        due.rewrite || due.backup
     }
 
     /// Makes some more of the copies that go to files.
     pub(super) fn copy_more_to_files(&mut self) {
-        let (rewrite, backup) = self.files_due();
+        let FilesDue { rewrite, backup } = self.files_due();
 
         if !rewrite && !backup {
             return;

@@ -2,8 +2,8 @@ use super::keys::ExpireIf;
 use super::string::{ExpiryChange, time_option};
 use super::table::HashCmd;
 use super::{
-    Context, Error, Pick, Result, ScanArgs, TimeBase, TimeUnit, UnixMillis, bulks, float_sum,
-    parse_float, parse_int, parse_term, sample, typed, typed_or_insert,
+    Context, Error, Pick, Result, ScanArgs, TimeBase, TimeReply, TimeUnit, UnixMillis, bulks,
+    float_sum, parse_float, parse_int, parse_term, sample, typed, typed_or_insert,
 };
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -89,16 +89,17 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
 /// Per field: -2 no such field, -1 no expiry, or the time left or the time.
 fn ttl(ctx: &mut Context, key: &Bytes, rest: &[Bytes], unit: TimeUnit, base: TimeBase) -> Result {
     let fields = field_list(rest)?;
-    let (unit, from) = (unit.millis(), base.millis(ctx.now));
+    let from = base.millis(ctx.now);
     let hash = typed!(ctx, key, Hash);
 
     Ok(each(fields, |field| {
-        match hash.as_ref().filter(|h| h.contains_key(field)) {
-            None => -2,
-            Some(h) => h.expiry(field).map_or(-1, |at| {
-                (at.get().saturating_sub(from).saturating_add(unit / 2) / unit) as i64
+        let reply = match hash.as_ref().filter(|h| h.contains_key(field)) {
+            None => TimeReply::Missing,
+            Some(h) => h.expiry(field).map_or(TimeReply::Never, |at| {
+                TimeReply::Millis(at.get().saturating_sub(from))
             }),
-        }
+        };
+        reply.number(unit)
     }))
 }
 

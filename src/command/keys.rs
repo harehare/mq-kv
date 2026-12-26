@@ -1,5 +1,5 @@
 use super::table::KeyCmd;
-use super::{Context, Error, Result, TimeBase, TimeUnit, UnixMillis, parse_int};
+use super::{Context, Error, Result, TimeBase, TimeReply, TimeUnit, UnixMillis, parse_int};
 use crate::db::{Bytes, Type, Value};
 use crate::glob;
 use crate::resp::Reply;
@@ -61,22 +61,20 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
 }
 
 fn expire_time(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
-    let unit = unit.millis();
-
     let [_, key] = args else {
         return Err(Error::Arity);
     };
 
     ctx.expire_if_due(key);
 
-    if ctx.db.value(key).is_none() {
-        return Ok(Reply::Int(-2));
-    }
+    let reply = if ctx.db.value(key).is_none() {
+        TimeReply::Missing
+    } else {
+        let at = ctx.db.expires.peek(key.as_slice());
+        at.map_or(TimeReply::Never, |at| TimeReply::Millis(at.get()))
+    };
 
-    let at = ctx.db.expires.peek(key.as_slice());
-    Ok(Reply::Int(at.map_or(-1, |&at| {
-        (at.get().saturating_add(unit / 2) / unit) as i64
-    })))
+    Ok(Reply::Int(reply.number(unit)))
 }
 
 fn random_key(ctx: &mut Context) -> Reply {
@@ -377,23 +375,22 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
     Ok(Reply::Int(1))
 }
 
-/// -2 for a missing key, -1 for no expiry.
+/// The time left before the key expires.
 fn ttl(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
-    let unit = unit.millis();
-
     let [_, key] = args else {
         return Err(Error::Arity);
     };
 
     ctx.expire_if_due(key);
 
-    if ctx.db.value(key).is_none() {
-        return Ok(Reply::Int(-2));
-    }
+    let reply = if ctx.db.value(key).is_none() {
+        TimeReply::Missing
+    } else {
+        let at = ctx.db.expires.peek(key.as_slice());
+        at.map_or(TimeReply::Never, |at| {
+            TimeReply::Millis(at.get().saturating_sub(ctx.now))
+        })
+    };
 
-    Ok(Reply::Int(
-        ctx.db.expires.peek(key.as_slice()).map_or(-1, |&at| {
-            (at.get().saturating_sub(ctx.now).saturating_add(unit / 2) / unit) as i64
-        }),
-    ))
+    Ok(Reply::Int(reply.number(unit)))
 }

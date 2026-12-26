@@ -4,7 +4,7 @@
 use super::table::MemoryCmd;
 use super::{Context, Error, Result, typed};
 use crate::db::{Bytes, Value};
-use crate::recall::{Entry, MAX_ENTRIES, MAX_TEXT, Memory, tokens};
+use crate::recall::{Entry, MAX_ENTRIES, MAX_TEXT, Memory, NoteId, tokens};
 use crate::resp::Reply;
 use crate::time::UnixMillis;
 
@@ -15,6 +15,10 @@ const DEFAULT_IMPORTANCE: u8 = 5;
 
 fn text(arg: &[u8]) -> std::result::Result<String, Error> {
     String::from_utf8(arg.to_vec()).map_err(|_| Error::Other("ERR memory commands take UTF-8"))
+}
+
+fn note_id(arg: &[u8]) -> std::result::Result<NoteId, Error> {
+    number(arg).map(NoteId)
 }
 
 fn number(arg: &[u8]) -> std::result::Result<u64, Error> {
@@ -54,11 +58,11 @@ fn open<'a>(ctx: &'a mut Context, key: &Bytes) -> std::result::Result<&'a mut Me
     }
 }
 
-fn restore_command(key: &[u8], id: u64, e: &Entry) -> Vec<Bytes> {
+fn restore_command(key: &[u8], id: NoteId, e: &Entry) -> Vec<Bytes> {
     let mut command = vec![b"MEM.RESTORE".to_vec(), key.to_vec()];
     command.extend(
         [
-            id,
+            id.0,
             e.created,
             e.used,
             u64::from(e.hits),
@@ -155,7 +159,7 @@ fn add(ctx: &mut Context, key: &Bytes, body: &[u8], options: &[Bytes]) -> Result
         ctx.log.mem_del(key, old);
     }
 
-    Ok(Reply::count(id))
+    Ok(Reply::count(id.0))
 }
 
 /// `MEM.SEARCH key query [BUDGET tokens] [LIMIT n] [TAG tag] [WITHIDS]`
@@ -184,7 +188,7 @@ fn search(ctx: &mut Context, key: &Bytes, query: &[u8], options: &[Bytes]) -> Re
     }
 
     let now = ctx.now;
-    let mut found: Vec<(u64, String)> = Vec::new();
+    let mut found: Vec<(NoteId, String)> = Vec::new();
 
     if let Some(memory) = typed!(ctx, key, Memory) {
         let mut spent = 0;
@@ -223,7 +227,7 @@ fn search(ctx: &mut Context, key: &Bytes, query: &[u8], options: &[Bytes]) -> Re
             found
                 .into_iter()
                 .map(|(id, body)| {
-                    Reply::Array(vec![Reply::count(id), Reply::Bulk(body.into_bytes())])
+                    Reply::Array(vec![Reply::count(id.0), Reply::Bulk(body.into_bytes())])
                 })
                 .collect(),
         ));
@@ -244,7 +248,7 @@ pub(super) fn execute(ctx: &mut Context, command: MemoryCmd, args: &[Bytes]) -> 
         (C::Add, [_, key, body, options @ ..]) => add(ctx, key, body, options),
         (C::Search, [_, key, query, options @ ..]) => search(ctx, key, query, options),
         (C::Get, [_, key, id]) => {
-            let (id, now) = (number(id)?, ctx.now);
+            let (id, now) = (note_id(id)?, ctx.now);
             Ok(typed!(ctx, key, Memory)
                 .and_then(|m| m.get(id))
                 .filter(|e| e.is_live(now))
@@ -259,7 +263,7 @@ pub(super) fn execute(ctx: &mut Context, command: MemoryCmd, args: &[Bytes]) -> 
         (C::Del, [_, key, ids @ ..]) => {
             let ids = ids
                 .iter()
-                .map(|i| number(i))
+                .map(|i| note_id(i))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let removed = typed!(ctx, key, Memory)
                 .map_or(0, |m| ids.iter().filter(|&&id| m.remove(id)).count());
@@ -285,7 +289,7 @@ pub(super) fn execute(ctx: &mut Context, command: MemoryCmd, args: &[Bytes]) -> 
                 tags @ ..,
             ],
         ) => {
-            let id = number(id)?;
+            let id = note_id(id)?;
             let entry = Entry {
                 created: number(created)?,
                 used: number(used)?,
@@ -316,7 +320,7 @@ pub(super) fn execute(ctx: &mut Context, command: MemoryCmd, args: &[Bytes]) -> 
 
             if let Some(memory) = typed!(ctx, key, Memory) {
                 for id in ids {
-                    memory.touch(number(id)?, at);
+                    memory.touch(note_id(id)?, at);
                 }
 
                 ctx.record(args);
@@ -325,7 +329,7 @@ pub(super) fn execute(ctx: &mut Context, command: MemoryCmd, args: &[Bytes]) -> 
             Ok(Reply::ok())
         }
         (C::Seq, [_, key, next_id]) => {
-            let next_id = number(next_id)?;
+            let next_id = note_id(next_id)?;
 
             if let Some(memory) = typed!(ctx, key, Memory) {
                 memory.reserve_ids(next_id);

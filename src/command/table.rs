@@ -180,6 +180,19 @@ pub struct Spec {
     pub blocks: Option<Blocks>,
 }
 
+/// Where a command's keys are among its arguments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyPositions {
+    /// The first one, 0 if there is no fixed one.
+    pub first: i64,
+    /// The last one, counting from the end if negative.
+    pub last: i64,
+    /// How far apart they are.
+    pub step: i64,
+    /// Whether it takes reading the arguments to know them all.
+    pub movable: bool,
+}
+
 impl Spec {
     /// Whether `count` arguments, the name included, are acceptable.
     pub fn accepts(&self, count: usize) -> bool {
@@ -197,10 +210,9 @@ impl Spec {
         self.arity.into()
     }
 
-    /// Where the first and last keys are and how far apart, as `COMMAND` gives
-    /// them, and whether that takes reading the arguments to know.
-    pub fn key_positions(&self) -> (i64, i64, i64, bool) {
-        match self.keys {
+    /// Where its keys are, as `COMMAND` gives it.
+    pub fn key_positions(&self) -> KeyPositions {
+        let (first, last, step, movable) = match self.keys {
             Keys::None => (0, 0, 0, false),
             Keys::First => (1, 1, 1, false),
             Keys::Second => (2, 2, 1, false),
@@ -211,6 +223,12 @@ impl Spec {
             Keys::Pairs => (1, -1, 2, false),
             Keys::Stored | Keys::Sorted | Keys::Radius(_) => (1, 1, 1, true),
             Keys::Counted(_) | Keys::CountedPairs | Keys::Streams => (0, 0, 0, true),
+        };
+        KeyPositions {
+            first,
+            last,
+            step,
+            movable,
         }
     }
 

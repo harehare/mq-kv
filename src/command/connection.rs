@@ -1,11 +1,12 @@
 //! What client libraries send while connecting.
 
+use super::table::KeyPositions;
 use super::table::{self, Category, ConnectionCmd, Spec};
 use super::{Error, Result};
 use crate::db::Bytes;
 use crate::glob;
 use crate::resp::Reply;
-use crate::slot::key_slot;
+use crate::slot::Slot;
 
 /// Runs one command of this group.
 pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
@@ -27,7 +28,7 @@ pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
         ConnectionCmd::Command => introspect(args),
         ConnectionCmd::Cluster => match args {
             [_, sub, key] if sub.eq_ignore_ascii_case(b"KEYSLOT") => {
-                Ok(Reply::Int(key_slot(key).into()))
+                Ok(Reply::Int(Slot::of(key).get().into()))
             }
             _ => Err(Error::Other("ERR only CLUSTER KEYSLOT key is supported")),
         },
@@ -43,7 +44,12 @@ fn text(s: &str) -> Reply {
 
 /// What `COMMAND` says about one command, in Valkey's order.
 fn info(spec: &Spec) -> Reply {
-    let (first, last, step, movable) = spec.key_positions();
+    let KeyPositions {
+        first,
+        last,
+        step,
+        movable,
+    } = spec.key_positions();
     let (flag, category) = match spec.category {
         Category::Read => (Some("readonly"), "@read"),
         Category::Write => (Some("write"), "@write"),

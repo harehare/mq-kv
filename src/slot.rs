@@ -36,14 +36,43 @@ fn crc16(data: &[u8]) -> u16 {
     })
 }
 
-/// Only a non-empty `{tag}` is hashed, if the key has one.
-pub fn key_slot(key: &[u8]) -> u16 {
-    let tag = key.iter().position(|&b| b == b'{').and_then(|open| {
-        let rest = &key[open + 1..];
-        let close = rest.iter().position(|&b| b == b'}')?;
-        (close > 0).then(|| &rest[..close])
-    });
-    crc16(tag.unwrap_or(key)) % SLOTS as u16
+/// The number of a hash slot, always under `SLOTS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Slot(u16);
+
+impl Slot {
+    /// Slot 0.
+    pub const FIRST: Self = Self(0);
+
+    /// The slot of `key`. Only a non-empty `{tag}` is hashed, if it has one.
+    pub fn of(key: &[u8]) -> Self {
+        let tag = key.iter().position(|&b| b == b'{').and_then(|open| {
+            let rest = &key[open + 1..];
+            let close = rest.iter().position(|&b| b == b'}')?;
+            (close > 0).then(|| &rest[..close])
+        });
+        Self(crc16(tag.unwrap_or(key)) % SLOTS as u16)
+    }
+
+    /// The slot numbered `n`, wrapping past the last one.
+    pub fn wrapping(n: u64) -> Self {
+        Self((n % SLOTS as u64) as u16)
+    }
+
+    /// The slot after this one, if it is not the last.
+    pub fn next(self) -> Option<Self> {
+        (usize::from(self.0) + 1 < SLOTS).then(|| Self(self.0 + 1))
+    }
+
+    /// Its number.
+    pub fn get(self) -> u16 {
+        self.0
+    }
+
+    /// Where it is in a table of all slots.
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
 }
 
 #[cfg(test)]
@@ -53,9 +82,9 @@ mod tests {
     #[test]
     fn matches_the_cluster_specification() {
         assert_eq!(crc16(b"123456789"), 0x31c3);
-        assert_eq!(key_slot(b"foo"), 12182);
-        assert_eq!(key_slot(b"{user1000}.following"), key_slot(b"user1000"));
-        assert_eq!(key_slot(b"foo{{bar}}zap"), key_slot(b"{bar"));
-        assert_eq!(key_slot(b"foo{}{bar}"), crc16(b"foo{}{bar}") % 16384);
+        assert_eq!(Slot::of(b"foo").get(), 12182);
+        assert_eq!(Slot::of(b"{user1000}.following"), Slot::of(b"user1000"));
+        assert_eq!(Slot::of(b"foo{{bar}}zap"), Slot::of(b"{bar"));
+        assert_eq!(Slot::of(b"foo{}{bar}").get(), crc16(b"foo{}{bar}") % 16384);
     }
 }

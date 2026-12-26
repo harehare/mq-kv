@@ -12,6 +12,16 @@ const HALF_LIFE_DAYS: f64 = 30.0;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
 
+/// The id of a note, so that it is not taken for a time or a count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NoteId(pub u64);
+
+impl std::fmt::Display for NoteId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// One remembered note.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -94,12 +104,12 @@ pub fn tokens(text: &str) -> usize {
 /// The notes under one key, with a search index.
 #[derive(Clone, Default)]
 pub struct Memory {
-    entries: BTreeMap<u64, Entry>,
+    entries: BTreeMap<NoteId, Entry>,
     /// term -> id -> occurrences.
-    index: HashMap<String, HashMap<u64, u32>>,
-    lengths: HashMap<u64, usize>,
+    index: HashMap<String, HashMap<NoteId, u32>>,
+    lengths: HashMap<NoteId, usize>,
     total_length: usize,
-    next_id: u64,
+    next_id: NoteId,
 }
 
 impl Memory {
@@ -114,27 +124,27 @@ impl Memory {
     }
 
     /// The id the next note gets.
-    pub fn next_id(&self) -> u64 {
-        self.next_id.max(1)
+    pub fn next_id(&self) -> NoteId {
+        self.next_id.max(NoteId(1))
     }
 
     /// Ids are never handed out twice, so a stale id cannot name a new note.
-    pub fn reserve_ids(&mut self, next_id: u64) {
+    pub fn reserve_ids(&mut self, next_id: NoteId) {
         self.next_id = self.next_id.max(next_id);
     }
 
     /// Every note with its id.
-    pub fn entries(&self) -> impl Iterator<Item = (u64, &Entry)> {
+    pub fn entries(&self) -> impl Iterator<Item = (NoteId, &Entry)> {
         self.entries.iter().map(|(&id, e)| (id, e))
     }
 
     /// The note with `id`.
-    pub fn get(&self, id: u64) -> Option<&Entry> {
+    pub fn get(&self, id: NoteId) -> Option<&Entry> {
         self.entries.get(&id)
     }
 
     /// Adds or replaces the note with `id`.
-    pub fn insert(&mut self, id: u64, entry: Entry) {
+    pub fn insert(&mut self, id: NoteId, entry: Entry) {
         self.remove(id);
         let terms = terms(&entry.text, true);
         self.total_length += terms.len();
@@ -145,11 +155,11 @@ impl Memory {
         }
 
         self.entries.insert(id, entry);
-        self.reserve_ids(id.saturating_add(1));
+        self.reserve_ids(NoteId(id.0.saturating_add(1)));
     }
 
     /// Forgets a note; false if there was none.
-    pub fn remove(&mut self, id: u64) -> bool {
+    pub fn remove(&mut self, id: NoteId) -> bool {
         let Some(entry) = self.entries.remove(&id) else {
             return false;
         };
@@ -169,7 +179,7 @@ impl Memory {
     }
 
     /// Records that a note was recalled at `at`.
-    pub fn touch(&mut self, id: u64, at: u64) {
+    pub fn touch(&mut self, id: NoteId, at: u64) {
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.used = at;
             entry.hits = entry.hits.saturating_add(1);
@@ -178,7 +188,7 @@ impl Memory {
 
     /// Forgets the notes expired at `now`.
     pub fn purge(&mut self, now: u64) {
-        let dead: Vec<u64> = self
+        let dead: Vec<NoteId> = self
             .entries()
             .filter(|(_, e)| !e.is_live(now))
             .map(|(id, _)| id)
@@ -189,7 +199,7 @@ impl Memory {
     }
 
     /// The note to forget first, other than `keep`.
-    pub fn weakest(&self, now: u64, keep: u64) -> Option<u64> {
+    pub fn weakest(&self, now: u64, keep: NoteId) -> Option<NoteId> {
         self.entries()
             .filter(|&(id, _)| id != keep)
             .min_by(|a, b| a.1.weight(now).total_cmp(&b.1.weight(now)))
@@ -198,19 +208,19 @@ impl Memory {
 
     /// Live notes, best first. An empty query ranks all of them by weight;
     /// otherwise a note must hold at least half of the query's terms.
-    pub fn search(&self, query: &str, now: u64) -> Vec<(u64, &Entry)> {
+    pub fn search(&self, query: &str, now: u64) -> Vec<(NoteId, &Entry)> {
         let mut wanted = terms(query, false);
         wanted.sort_unstable();
         wanted.dedup();
 
-        let mut ranked: Vec<(f64, u64, &Entry)> = if query.trim().is_empty() {
+        let mut ranked: Vec<(f64, NoteId, &Entry)> = if query.trim().is_empty() {
             self.entries()
                 .map(|(id, e)| (e.weight(now), id, e))
                 .collect()
         } else {
             let count = self.len() as f64;
             let average = self.total_length as f64 / count.max(1.0);
-            let mut scores: HashMap<u64, (f64, usize)> = HashMap::new();
+            let mut scores: HashMap<NoteId, (f64, usize)> = HashMap::new();
 
             for term in &wanted {
                 let Some(ids) = self.index.get(term) else {
