@@ -673,8 +673,8 @@ commands! {
         MemoryOf = "MEMORY": read(-2).keys(Keys::Second),
     }
     Sort(SortCmd) {
-        Sort = "SORT": write(-2).keys(Keys::Sorted).grows(),
-        SortRo = "SORT_RO": read(-2),
+        Sort = "SORT": write(-2).keys(Keys::Sorted).grows().dangerous(),
+        SortRo = "SORT_RO": read(-2).dangerous(),
     }
     Markdown(MarkdownCmd) {
         Set = "MD.SET": write(3).grows(),
