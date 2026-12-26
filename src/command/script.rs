@@ -8,12 +8,13 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
-use mq_lang::{DefaultEngine, HostFnResult, HostFunctionError, RuntimeValue, Shared};
+use mq_lang::{HostFnResult, HostFunctionError, RuntimeValue, Shared};
 
 use super::table::{self, StringCmd};
 use super::{Context, Error, Log, Result, parse_int};
 use crate::db::{Bytes, Db};
 use crate::resp::Reply;
+use crate::sandbox::Sandbox;
 
 /// A script holds up every client, so it gets little time.
 const TIMEOUT: Duration = Duration::from_millis(100);
@@ -57,7 +58,7 @@ struct Running {
 
 thread_local! {
     static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
-    static ENGINE: RefCell<Option<(DefaultEngine, usize)>> = const { RefCell::new(None) };
+    static ENGINE: RefCell<Option<(Sandbox, usize)>> = const { RefCell::new(None) };
 }
 
 fn value_of(reply: Reply) -> HostFnResult {
@@ -127,9 +128,9 @@ fn call(name: &str, command: StringCmd, values: &[RuntimeValue]) -> HostFnResult
     })
 }
 
-fn new_engine() -> DefaultEngine {
-    let mut engine = DefaultEngine::default();
-    engine.load_builtin_module();
+fn new_engine() -> Sandbox {
+    let mut mq = Sandbox::new();
+    let engine = &mut mq.engine;
     engine.set_timeout(TIMEOUT);
     engine.set_max_call_stack_depth(CALL_DEPTH);
     // Typed arguments let the piped value stand in for the key.
@@ -142,7 +143,7 @@ fn new_engine() -> DefaultEngine {
     engine.register_fn("kv_incr", |key: RuntimeValue| {
         call("INCR", StringCmd::Incr, &[key])
     });
-    engine
+    mq
 }
 
 fn array(items: &[Bytes]) -> RuntimeValue {
@@ -185,13 +186,14 @@ fn evaluate(script: &str, keys: &[Bytes], argv: &[Bytes]) -> std::result::Result
     ENGINE.with_borrow_mut(|slot| {
         if slot
             .as_ref()
-            .is_some_and(|(_, runs)| *runs >= RUNS_PER_ENGINE)
+            .is_some_and(|(mq, runs)| *runs >= RUNS_PER_ENGINE || mq.has_printed())
         {
             *slot = None;
         }
 
-        let (engine, runs) = slot.get_or_insert_with(|| (new_engine(), 0));
+        let (mq, runs) = slot.get_or_insert_with(|| (new_engine(), 0));
         *runs += 1;
+        let engine = &mut mq.engine;
         engine
             .define_value("KEYS", array(keys))
             .and_then(|()| engine.define_value("ARGV", array(argv)))

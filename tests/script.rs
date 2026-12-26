@@ -78,3 +78,40 @@ fn a_failure_keeps_the_data_and_earlier_writes() {
         Reply::Bulk(b"v".to_vec())
     );
 }
+
+#[test]
+fn a_program_reaches_nothing_outside_the_server() {
+    let dir = std::env::temp_dir().join(format!("mq-kv-module-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("outside.mq"), r#"def found(): "read";"#).unwrap();
+    let path = dir.join("outside").display().to_string();
+    let mut s = Session::new();
+
+    for code in [
+        format!(r#"include "{path}" | found()"#),
+        format!(r#"import "{path}" | outside::found()"#),
+        "$HOME".to_string(),
+        r#"env("HOME")"#.to_string(),
+        "input()".to_string(),
+    ] {
+        let reply = s.eval(&code, &[]);
+        assert!(
+            matches!(reply, Reply::Error(_) | Reply::Null),
+            "{code}: {reply:?}"
+        );
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // What mq brings with it can still be used.
+    assert_eq!(
+        s.eval(
+            r#"import "json" | json::json_parse("{\"id\": 7}")["id"]"#,
+            &[]
+        ),
+        Reply::Int(7)
+    );
+    // Printing goes nowhere, and does not stop the next script.
+    s.eval(r#"print("x") | stderr("y")"#, &[]);
+    assert_eq!(s.eval("1", &[]), Reply::Int(1));
+}

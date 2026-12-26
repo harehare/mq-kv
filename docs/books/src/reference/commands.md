@@ -54,6 +54,10 @@ MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 coun
 - The writes are logged and replicated, not the script.
 - mq numbers are 64-bit floats, so `to_number` rounds integers above 2^53.
 
+A script, like an `MD.QUERY` program, reaches nothing outside the server: it can
+import only the modules bundled with mq (`import "json" | json::json_parse(...)`),
+sees no files or environment variables, `input` fails and `print` is discarded.
+
 ## Dump and restore
 
 `DUMP` gives a value in a format of `mq-kv`'s own, which `RESTORE` takes. It is not

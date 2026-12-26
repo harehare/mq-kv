@@ -1,13 +1,14 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
-use mq_lang::{CompiledProgram, DefaultEngine, parse_markdown_input};
+use mq_lang::{CompiledProgram, parse_markdown_input};
 
 use super::table::MarkdownCmd;
 use super::{Context, Error, Result, typed};
 use crate::db::{Bytes, Value};
 use crate::markdown::{Document, MAX_DOCUMENT};
 use crate::resp::Reply;
+use crate::sandbox::Sandbox;
 
 /// A query holds up every client, so it gets little time.
 const QUERY_TIMEOUT: Duration = Duration::from_millis(100);
@@ -104,21 +105,18 @@ pub(super) fn execute(ctx: &mut Context, command: MarkdownCmd, args: &[Bytes]) -
 }
 
 struct Engine {
-    engine: DefaultEngine,
+    mq: Sandbox,
     compiled: Vec<(String, CompiledProgram)>,
     compiles: usize,
 }
 
 impl Engine {
-    /// Files, environment variables, the network and processes are all denied
-    /// by the engine's default.
     fn new() -> Self {
-        let mut engine = DefaultEngine::default();
-        engine.load_builtin_module();
-        engine.set_timeout(QUERY_TIMEOUT);
-        engine.set_max_call_stack_depth(QUERY_DEPTH);
+        let mut mq = Sandbox::new();
+        mq.engine.set_timeout(QUERY_TIMEOUT);
+        mq.engine.set_max_call_stack_depth(QUERY_DEPTH);
         Self {
-            engine,
+            mq,
             compiled: Vec::new(),
             compiles: 0,
         }
@@ -129,7 +127,7 @@ impl Engine {
             Some(at) => at,
             None => {
                 self.compiles += 1;
-                let compiled = self.engine.compile(program).map_err(|e| e.to_string())?;
+                let compiled = self.mq.engine.compile(program).map_err(|e| e.to_string())?;
                 self.compiled.push((program.to_string(), compiled));
                 self.compiled.len() - 1
             }
@@ -137,6 +135,7 @@ impl Engine {
 
         let input = parse_markdown_input(source).map_err(|e| e.to_string())?;
         let output = self
+            .mq
             .engine
             .eval_compiled(&self.compiled[at].1, input.into_iter())
             .map_err(|e| e.to_string())?;
@@ -170,7 +169,7 @@ fn query(source: &str, program: &str) -> Reply {
 
         if slot
             .as_ref()
-            .is_some_and(|e| e.compiles >= COMPILES_PER_ENGINE)
+            .is_some_and(|e| e.compiles >= COMPILES_PER_ENGINE || e.mq.has_printed())
         {
             *slot = None;
         }

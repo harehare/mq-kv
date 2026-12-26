@@ -6,7 +6,7 @@ description = "An in-memory key-value store for Markdown, prompts, and agent mem
 license = "MIT"
 
 [dependencies]
-mq-lang = "0.12.0"
+mq-lang = { version = "0.12.0", features = ["mock-io"] }
 mq-markdown = "0.12.0"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
 aws-lc-rs = "1"
