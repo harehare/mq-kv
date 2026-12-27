@@ -410,7 +410,7 @@ impl Value {
             Self::List(l) => l.len(),
             Self::Set(s) => s.len(),
             Self::ZSet(z) => z.len(),
-            Self::Stream(s) => s.log.len(),
+            Self::Stream(s) => s.parts(),
             // It takes a copy to know their size.
             Self::Markdown(_) | Self::Memory(_) => return false,
         };

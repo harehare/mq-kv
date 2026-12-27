@@ -216,17 +216,27 @@ impl Stream {
         let slot = size_of::<(StreamId, Node)>() * 11 / 6;
         let nodes = self.log.nodes.values().map(|n| slot + n.heap_size());
         let groups = self.groups.iter().map(|(name, group)| {
-            let pending = size_of::<(StreamId, Pending)>() + size_of::<StreamId>();
+            // Each has the name of its consumer to itself.
+            let pending = group.pending.values().map(|p| {
+                size_of::<(StreamId, Pending)>() + size_of::<StreamId>() + p.consumer.capacity()
+            });
             let consumers = group
                 .consumers
                 .keys()
                 .map(|c| size_of::<(Bytes, Consumer)>() + c.capacity());
             size_of::<(Bytes, Group)>()
                 + name.capacity()
-                + group.pending.len() * pending
+                + samples.total(group.pending.len(), pending)
                 + consumers.sum::<usize>()
         });
         samples.total(self.log.nodes.len(), nodes) + groups.sum::<usize>()
+    }
+
+    /// How many things it is made of, which tells how long a copy takes.
+    pub fn parts(&self) -> usize {
+        let groups = self.groups.values();
+        let held = groups.map(|group| 1 + group.pending.len() + group.consumers.len());
+        self.log.len() + held.sum::<usize>()
     }
 
     /// A group to change, with the entries it reads.
