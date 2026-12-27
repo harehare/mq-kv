@@ -49,7 +49,7 @@ fn no_one_hears_of_a_write_until_a_replica_has_it() {
     // Pipelined: all run at once, and are answered in order.
     writer.send("SET k v");
     writer.send("PING");
-    admin.until("CLIENT LIST", |v| v.contains("cmd=PING"));
+    admin.until("CLIENT LIST", |v| v.contains("cmd=ping"));
     // Another key can be read, the written one cannot.
     assert_eq!(reader.run("GET other"), "$-1");
     reader.send("GET k");

@@ -202,6 +202,7 @@ impl Store {
             };
 
             let reply = reply.unwrap_or(Reply::Null);
+            self.stats.count_error(&reply);
             // Every command runs, but past the limit the large replies are not
             // kept.
             let bytes = reply.payload();

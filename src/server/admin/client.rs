@@ -10,11 +10,12 @@ use crate::server::session::Replies;
 use mio::Token;
 
 impl Store {
-    fn describe(&self, id: ClientId, session: &Session, now: u64) -> String {
+    pub(in crate::server) fn describe(&self, id: ClientId, session: &Session, now: u64) -> String {
         format!(
-            "id={} addr={} name={} user={} db={} age={} idle={} sub={} psub={} cmd={}{}\n",
+            "id={} addr={} laddr={} name={} user={} db={} age={} idle={} sub={} psub={} cmd={}{}\n",
             id.number(),
             session.addr,
+            session.local,
             session.name,
             session.user.as_deref().unwrap_or("(none)"),
             session.db,
@@ -22,7 +23,7 @@ impl Store {
             now.saturating_sub(session.active) / 1000,
             session.subscriptions.channels.len(),
             session.subscriptions.patterns.len(),
-            session.last_command,
+            session.last_command.to_lowercase(),
             if self.replicas.contains_key(&id) {
                 " flags=S"
             } else {
@@ -75,6 +76,14 @@ impl Store {
             (b"NO-EVICT", [switch])
                 if switch.eq_ignore_ascii_case(b"ON") || switch.eq_ignore_ascii_case(b"OFF") =>
             {
+                Reply::ok()
+            }
+            (b"NO-TOUCH", [switch]) if switch.eq_ignore_ascii_case(b"ON") => {
+                self.unseen.insert(id);
+                Reply::ok()
+            }
+            (b"NO-TOUCH", [switch]) if switch.eq_ignore_ascii_case(b"OFF") => {
+                self.unseen.remove(&id);
                 Reply::ok()
             }
             (b"UNBLOCK", [target, how @ ..]) if how.len() <= 1 => {

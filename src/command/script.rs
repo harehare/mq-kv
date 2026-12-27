@@ -14,7 +14,7 @@ use mq_lang::{HostFnResult, HostFunctionError, RuntimeValue, Shared};
 
 use super::table::{self, Category, Command, Spec};
 use super::{Context, Error, Log, Result, parse_int};
-use crate::acl::Acl;
+use crate::acl::{Acl, Denial};
 use crate::db::{Bytes, Db};
 use crate::resp::Reply;
 use crate::sandbox::Sandbox;
@@ -44,9 +44,19 @@ pub struct Gate {
 }
 
 impl Gate {
-    fn check(&self, spec: &Spec, args: &[Bytes]) -> std::result::Result<(), String> {
+    /// `denied` is set if it was the user's rules that refused it.
+    fn check(
+        &self,
+        spec: &Spec,
+        args: &[Bytes],
+        denied: &mut Option<Denial>,
+    ) -> std::result::Result<(), String> {
         if let Some((acl, name)) = &self.user {
-            acl.check(name, spec, args)?;
+            acl.check(name, spec, args).map_err(|denial| {
+                let message = denial.message.clone();
+                *denied = Some(denial);
+                message
+            })?;
         }
 
         let refused = match spec.category {
@@ -79,6 +89,8 @@ pub struct Call {
     pub reply: Reply,
     /// Where in the log its changes are.
     pub logged: std::ops::Range<usize>,
+    /// Why it did not run, if the user may not run it.
+    pub denied: Option<Denial>,
 }
 
 /// What the running script works on. mq host functions cannot borrow from
@@ -183,10 +195,22 @@ fn call(values: Vec<RuntimeValue>) -> HostFnResult {
         let Some(running) = running.as_mut() else {
             return refuse("no script is running");
         };
-        running
-            .gate
-            .check(&spec, &args)
-            .map_err(HostFunctionError::new)?;
+        let mut denied = None;
+
+        if let Err(why) = running.gate.check(&spec, &args, &mut denied) {
+            if denied.is_some() {
+                let from = running.log.commands().len();
+                running.calls.push(Call {
+                    spec,
+                    args,
+                    reply: Reply::Null,
+                    logged: from..from,
+                    denied,
+                });
+            }
+
+            return refuse(&why);
+        }
 
         if !spec
             .keys(&args)
@@ -211,6 +235,7 @@ fn call(values: Vec<RuntimeValue>) -> HostFnResult {
             args,
             reply,
             logged,
+            denied: None,
         });
         value
     })

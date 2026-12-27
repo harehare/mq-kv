@@ -89,7 +89,7 @@ fn becoming_a_replica_ends_the_wait() {
     let (mut waiter, mut admin) = (Client::new(addr), Client::new(addr));
     waiter.send("WAIT 1 0");
     // Waits until the server has the wait, which `CLIENT LIST` shows.
-    admin.until("CLIENT LIST", |v| v.contains("cmd=WAIT"));
+    admin.until("CLIENT LIST", |v| v.contains("cmd=wait"));
     assert_eq!(admin.run("REPLICAOF 127.0.0.1 1"), "+OK");
     assert!(waiter.read().starts_with("-UNBLOCKED"));
 }

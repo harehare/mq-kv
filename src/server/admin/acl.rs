@@ -1,10 +1,28 @@
 //! `ACL`.
 
 use super::{ClientId, Store, bulk, error, subcommand, text};
-use crate::acl::Acl;
-use crate::command::table;
+use crate::acl::{Acl, Reason, User};
+use crate::command::table::{self, Category, GROUPS, Group};
+use crate::command::wrong_arity;
 use crate::db::Bytes;
 use crate::resp::Reply;
+
+const HELP: [&str; 14] = [
+    "ACL CAT [<category>]",
+    "ACL DELUSER <username> [<username> ...]",
+    "ACL DRYRUN <username> <command> [<arg> ...]",
+    "ACL GENPASS [<bits>]",
+    "ACL GETUSER <username>",
+    "ACL LIST",
+    "ACL LOAD",
+    "ACL LOG [<count> | RESET]",
+    "ACL SAVE",
+    "ACL SETUSER <username> <rule> [<rule> ...]",
+    "ACL USERS",
+    "ACL WHOAMI",
+    "ACL HELP",
+    "Categories are written as +@<category> and -@<category>.",
+];
 
 impl Store {
     /// `ACL`
@@ -21,22 +39,19 @@ impl Store {
             ),
             (b"USERS", []) => Reply::Array(self.acl.names().map(bulk).collect()),
             (b"LIST", []) => Reply::Array(self.acl.to_file().lines().map(bulk).collect()),
-            (b"CAT", []) => Reply::Array(
-                [
-                    "read",
-                    "write",
-                    "admin",
-                    "pubsub",
-                    "connection",
-                    "dangerous",
-                ]
-                .map(bulk)
-                .into(),
-            ),
-            (b"GETUSER", [name]) => match self.acl.user(name) {
-                Some(user) => Reply::Array(user.describe().into_iter().map(bulk).collect()),
-                None => Reply::NullArray,
+            (b"CAT", []) => Reply::Array(GROUPS.iter().map(|g| bulk(g.name)).collect()),
+            (b"CAT", [name]) => match Group::named(name) {
+                Some(group) => {
+                    let names = group.commands().map(|n| bulk(n.to_lowercase()));
+                    Reply::Array(names.collect())
+                }
+                None => error(format!("ERR Unknown category '{name}'")),
             },
+            (b"HELP", []) => Reply::Array(HELP.map(bulk).into()),
+            (b"GETUSER", [name]) => self.acl.user(name).map_or(Reply::Null, user_reply),
+            (b"DRYRUN", [name, _, ..]) => self.try_out(name, &args[3..]),
+            (b"GENPASS", bits) if bits.len() <= 1 => new_password(bits.first()),
+            (b"LOG", rest) => self.denials_command(rest),
             (b"SETUSER", [name, rules @ ..]) => match self.acl.set_user(name, rules) {
                 Ok(()) => {
                     self.drop_revoked();
@@ -49,6 +64,41 @@ impl Store {
             (b"LOAD", []) => self.load_acl(),
             _ => error("ERR unknown ACL subcommand or wrong number of arguments"),
         }
+    }
+
+    /// `ACL DRYRUN user command [argument...]`
+    fn try_out(&self, name: &str, args: &[Bytes]) -> Reply {
+        let Some(user) = self.acl.user(name) else {
+            return error(format!("ERR User '{name}' not found"));
+        };
+
+        let Some(spec) = table::classify(args) else {
+            return error(format!("ERR Command '{}' not found", text(&args[0])));
+        };
+
+        if !spec.accepts(args.len()) {
+            return wrong_arity(&spec);
+        }
+
+        if spec.category == Category::Connection {
+            return Reply::ok();
+        }
+
+        let Err(denial) = Acl::check_rules(name, user, &spec, args) else {
+            return Reply::ok();
+        };
+        // Says which, as it is not told to the user itself.
+        let what = match denial.reason {
+            Reason::Key => "key",
+            Reason::Channel => "channel",
+            Reason::Auth | Reason::Command => {
+                return bulk(denial.message.trim_start_matches("NOPERM "));
+            }
+        };
+        let object = text(&denial.object);
+        bulk(format!(
+            "User {name} has no permissions to access the '{object}' {what}"
+        ))
     }
 
     fn delete_users(&mut self, names: &[String]) -> Reply {
@@ -137,6 +187,60 @@ impl Store {
             }
         }
     }
+}
+
+/// A user as `ACL GETUSER` shows it.
+fn user_reply(user: &User) -> Reply {
+    let bulks = |items: Vec<String>| items.into_iter().map(bulk).collect();
+    let mut commands = user.command_rules();
+
+    // Valkey says so, too, when what is allowed starts from nothing.
+    if !commands.first().is_some_and(|rule| rule.ends_with("@all")) {
+        commands.insert(0, "-@all".into());
+    }
+
+    Reply::Map(vec![
+        bulk("flags"),
+        Reply::Set(user.flags().into_iter().map(bulk).collect()),
+        bulk("passwords"),
+        Reply::Array(bulks(user.passwords().cloned().collect())),
+        bulk("commands"),
+        bulk(commands.join(" ")),
+        bulk("keys"),
+        bulk(user.key_rules().join(" ")),
+        bulk("channels"),
+        bulk(user.channel_rules().join(" ")),
+        bulk("selectors"),
+        Reply::Array(Vec::new()),
+    ])
+}
+
+/// `ACL GENPASS [bits]`, in hexadecimal.
+fn new_password(bits: Option<&String>) -> Reply {
+    const MAX_BITS: usize = 4096;
+    let bits = match bits.map(|bits| bits.parse::<i64>()) {
+        None => 256,
+        Some(Ok(bits)) => usize::try_from(bits).unwrap_or(0),
+        Some(Err(_)) => return error("ERR value is not an integer or out of range"),
+    };
+
+    if bits == 0 || bits > MAX_BITS {
+        return error(format!(
+            "ERR ACL GENPASS argument must be the number of bits for the output password, a \
+             positive number up to {MAX_BITS}"
+        ));
+    }
+
+    let digits = bits.div_ceil(4);
+    let mut random = vec![0; digits.div_ceil(2)];
+
+    if aws_lc_rs::rand::fill(&mut random).is_err() {
+        return error("ERR no randomness to be had");
+    }
+
+    let mut password: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    password.truncate(digits);
+    bulk(password)
 }
 
 fn no_acl_file() -> Reply {

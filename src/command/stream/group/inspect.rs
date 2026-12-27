@@ -1,11 +1,11 @@
 //! `XPENDING` and `XINFO`, which only look.
 
-use super::super::{End, at_least_zero, entry_reply, id_reply, parse_bound};
+use super::super::{End, at_least_zero, entries_reply, entry_reply, id_reply, parse_bound};
 use super::{no_group, with_group};
-use crate::command::{Context, Error, Result, parse_int, typed};
+use crate::command::{Context, Error, ReplySize, Result, parse_int, typed};
 use crate::db::Bytes;
 use crate::resp::Reply;
-use crate::stream::{Fields, StreamId};
+use crate::stream::{EntryLog, Fields, Group, StreamId};
 
 /// `XPENDING key group [[IDLE ms] start end count [consumer]]`
 pub(in crate::command::stream) fn pending(
@@ -100,9 +100,56 @@ fn known(n: Option<u64>) -> Reply {
     n.map_or(Reply::Null, Reply::count)
 }
 
+/// How many entries `FULL` shows, unless told.
+const FULL: usize = 10;
+
+/// A group with its consumers and up to `count` of the entries they have.
+fn group_reply(log: &EntryLog, name: &Bytes, group: &Group, count: usize) -> Reply {
+    let pending = group.pending().iter().take(count).map(|(id, pending)| {
+        Reply::Array(vec![
+            id_reply(*id),
+            Reply::Bulk(pending.consumer.clone()),
+            Reply::count(pending.delivered_at),
+            Reply::count(pending.deliveries),
+        ])
+    });
+    let consumers = group.consumers().iter().map(|(name, consumer)| {
+        let held = consumer.pending().iter().take(count);
+        let held = held.filter_map(|id| Some((id, group.pending().get(id)?)));
+        let held = held.map(|(id, pending)| {
+            Reply::Array(vec![
+                id_reply(*id),
+                Reply::count(pending.delivered_at),
+                Reply::count(pending.deliveries),
+            ])
+        });
+        let active = consumer.active_at.map_or(Reply::Int(-1), Reply::count);
+        let fields = [
+            field("name", Reply::Bulk(name.clone())),
+            field("seen-time", Reply::count(consumer.seen_at)),
+            field("active-time", active),
+            field("pel-count", Reply::count(consumer.pending().len() as u64)),
+            field("pending", Reply::Array(held.collect())),
+        ];
+        Reply::Map(fields.into_iter().flatten().collect())
+    });
+    let fields = [
+        field("name", Reply::Bulk(name.clone())),
+        field("last-delivered-id", id_reply(group.last_delivered)),
+        field("entries-read", known(group.entries_read)),
+        field("lag", log.lag(group).map_or(Reply::Null, Reply::Int)),
+        field("pel-count", Reply::count(group.pending().len() as u64)),
+        field("pending", Reply::Array(pending.collect())),
+        field("consumers", Reply::Array(consumers.collect())),
+    ];
+    Reply::Map(fields.into_iter().flatten().collect())
+}
+
 /// What one `XINFO` asks about.
 enum Query<'a> {
     Stream,
+    /// The stream with its groups and consumers, and so many entries of each.
+    Full(usize),
     Groups,
     Consumers(&'a [u8]),
 }
@@ -111,6 +158,18 @@ impl<'a> Query<'a> {
     fn parse(subcommand: &[u8], rest: &'a [Bytes]) -> std::result::Result<Self, Error> {
         match (subcommand.to_ascii_uppercase().as_slice(), rest) {
             (b"STREAM", []) => Ok(Self::Stream),
+            (b"STREAM", [full, options @ ..]) if full.eq_ignore_ascii_case(b"FULL") => {
+                match options {
+                    [] => Ok(Self::Full(FULL)),
+                    [word, n] if word.eq_ignore_ascii_case(b"COUNT") => {
+                        Ok(Self::Full(match parse_int(n)? {
+                            0 => usize::MAX,
+                            n => usize::try_from(n).unwrap_or(FULL),
+                        }))
+                    }
+                    _ => Err(Error::Syntax),
+                }
+            }
             (b"GROUPS", []) => Ok(Self::Groups),
             (b"CONSUMERS", [group]) => Ok(Self::Consumers(group)),
             _ => Err(Error::Syntax),
@@ -154,6 +213,27 @@ pub(in crate::command::stream) fn info(
             ];
             Ok(Reply::Map(fields.into_iter().flatten().collect()))
         }
+        Query::Full(count) => {
+            let entries = log.range(StreamId::MIN, StreamId::MAX).take(count);
+            let first = log.range(StreamId::MIN, StreamId::MAX).next();
+            let groups = stream.groups.iter();
+            let groups = groups.map(|(name, group)| group_reply(log, name, group, count));
+            let fields = [
+                field("length", Reply::count(log.len() as u64)),
+                field("last-generated-id", id_reply(log.last_id())),
+                field("max-deleted-entry-id", id_reply(log.max_deleted())),
+                field("entries-added", Reply::count(log.added())),
+                field(
+                    "recorded-first-entry-id",
+                    id_reply(first.map_or(StreamId::MIN, |(id, _)| id)),
+                ),
+                field("entries", entries_reply(entries)),
+                field("groups", Reply::Array(groups.collect())),
+            ];
+            let reply = Reply::Map(fields.into_iter().flatten().collect());
+            ReplySize::default().add(reply.payload())?;
+            Ok(reply)
+        }
         Query::Groups => {
             let groups = stream.groups.iter().map(|(name, group)| {
                 let fields = [
@@ -162,7 +242,7 @@ pub(in crate::command::stream) fn info(
                     field("pending", Reply::count(group.pending().len() as u64)),
                     field("last-delivered-id", id_reply(group.last_delivered)),
                     field("entries-read", known(group.entries_read)),
-                    field("lag", known(log.lag(group))),
+                    field("lag", log.lag(group).map_or(Reply::Null, Reply::Int)),
                 ];
                 Reply::Map(fields.into_iter().flatten().collect())
             });

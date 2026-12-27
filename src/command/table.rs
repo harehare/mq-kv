@@ -447,8 +447,9 @@ commands! {
         Latency = "LATENCY": admin(-2),
         Monitor = "MONITOR": admin(1),
         Save = "SAVE": admin(1),
-        Bgsave = "BGSAVE": admin(1),
+        Bgsave = "BGSAVE": admin(-1),
         Lastsave = "LASTSAVE": admin(1),
+        Module = "MODULE": admin(-2),
         Bgrewriteaof = "BGREWRITEAOF": admin(1),
         Replicaof = "REPLICAOF": admin(3),
         Slaveof = "SLAVEOF": admin(3),
@@ -636,7 +637,7 @@ commands! {
         Zcount = "ZCOUNT": read(4),
         Zrange = "ZRANGE": read(-4),
         Zrangebyscore = "ZRANGEBYSCORE": read(-4),
-        Zrank = "ZRANK": read(3),
+        Zrank = "ZRANK": read(-3),
         Zincrby = "ZINCRBY": write(4).grows(),
         Zpopmin = "ZPOPMIN": write(-2),
         Zpopmax = "ZPOPMAX": write(-2),
@@ -649,7 +650,7 @@ commands! {
         Zinterstore = "ZINTERSTORE": write(-4).keys(Keys::Stored).grows(),
         Zdiffstore = "ZDIFFSTORE": write(-4).keys(Keys::Stored).grows(),
         Zrevrange = "ZREVRANGE": read(-4),
-        Zrevrank = "ZREVRANK": read(3),
+        Zrevrank = "ZREVRANK": read(-3),
         Zremrangebyrank = "ZREMRANGEBYRANK": write(4),
         Zremrangebyscore = "ZREMRANGEBYSCORE": write(4),
         Bzpopmin = "BZPOPMIN": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last),
@@ -739,6 +740,76 @@ const MAX_NAME: usize = {
     }
 
     longest
+};
+
+/// Commands that `ACL` can allow or refuse together, as `@name`.
+#[derive(Debug)]
+pub struct Group {
+    /// Without the `@`.
+    pub name: &'static str,
+    holds: fn(&Spec) -> bool,
+}
+
+impl PartialEq for Group {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Group {
+    /// Finds a group by name, in any case.
+    pub fn named(name: &str) -> Option<&'static Self> {
+        GROUPS.iter().find(|g| g.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether a command is in it.
+    pub fn holds(&self, spec: &Spec) -> bool {
+        (self.holds)(spec)
+    }
+
+    /// The names of its commands.
+    pub fn commands(&self) -> impl Iterator<Item = &'static str> {
+        COMMANDS.iter().filter(|c| self.holds(c)).map(|c| c.name)
+    }
+}
+
+/// Every group but `@all`.
+pub static GROUPS: &[Group] = {
+    const fn group(name: &'static str, holds: fn(&Spec) -> bool) -> Group {
+        Group { name, holds }
+    }
+
+    &[
+        group("read", |c| c.category == Category::Read),
+        group("write", |c| c.category == Category::Write),
+        group("admin", |c| c.category == Category::Admin),
+        group("pubsub", |c| c.category == Category::PubSub),
+        group("connection", |c| c.category == Category::Connection),
+        group("dangerous", |c| c.dangerous),
+        group("blocking", |c| c.blocks.is_some()),
+        group("keyspace", |c| matches!(c.command, Command::Keys(_))),
+        group("string", |c| matches!(c.command, Command::String(_))),
+        group("hash", |c| matches!(c.command, Command::Hash(_))),
+        group("list", |c| {
+            matches!(c.command, Command::List(_) | Command::Sort(_))
+        }),
+        group("set", |c| {
+            matches!(c.command, Command::Set(_) | Command::Sort(_))
+        }),
+        group("sortedset", |c| {
+            matches!(c.command, Command::ZSet(_) | Command::Sort(_))
+        }),
+        group("stream", |c| matches!(c.command, Command::Stream(_))),
+        group("bitmap", |c| matches!(c.command, Command::Bitmap(_))),
+        group("hyperloglog", |c| matches!(c.command, Command::Hll(_))),
+        group("geo", |c| matches!(c.command, Command::Geo(_))),
+        group("transaction", |c| {
+            matches!(c.command, Command::Transaction(_))
+        }),
+        group("scripting", |c| matches!(c.command, Command::Script(_))),
+        group("markdown", |c| matches!(c.command, Command::Markdown(_))),
+        group("memory", |c| matches!(c.command, Command::Memory(_))),
+    ]
 };
 
 /// Finds a command by name, in any case.

@@ -5,10 +5,14 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::command::table::{COMMANDS, Command, ConnectionCmd, ServerCmd, Spec};
 use crate::db::DbIndex;
 use crate::db::now_ms;
+use crate::resp::Reply;
 
 /// Arguments and bytes per argument kept in the slow log.
 const MAX_ARGS: usize = 32;
 const MAX_ARG: usize = 128;
+/// Codes of errors counted, and how long one may be: a script can make them up.
+const MAX_CODES: usize = 128;
+const MAX_CODE: usize = 64;
 
 /// What a command was logged for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +77,32 @@ pub struct Latency {
     pub count: u64,
 }
 
+/// How fast a counter goes up.
+#[derive(Default)]
+pub struct Rate {
+    /// When it was looked at last, in ms, and what it was.
+    last: Option<(u64, u64)>,
+    /// Per second, between the last two looks.
+    pub per_second: u64,
+}
+
+impl Rate {
+    /// Looks at the counter, which is at `count`. Looks less than a second apart
+    /// are left out.
+    pub fn look(&mut self, now: u64, count: u64) {
+        let Some((at, before)) = self.last else {
+            self.last = Some((now, count));
+            return;
+        };
+        let elapsed = now.saturating_sub(at);
+
+        if elapsed >= 1000 {
+            self.per_second = count.saturating_sub(before).saturating_mul(1000) / elapsed;
+            self.last = Some((now, count));
+        }
+    }
+}
+
 /// Counters for `INFO`.
 #[derive(Default)]
 pub struct Stats {
@@ -86,6 +116,14 @@ pub struct Stats {
     pub sync_full: u64,
     /// Replicas given only what they had missed.
     pub sync_partial: u64,
+    /// The most memory in use when looked at.
+    pub peak_memory: usize,
+    /// Commands run per second, lately.
+    pub rate: Rate,
+    /// Errors replied.
+    pub errors: u64,
+    /// The same, by the code that they start with.
+    pub errors_by_code: BTreeMap<String, u64>,
     /// Commands processed.
     pub commands: u64,
     /// Keys evicted.
@@ -179,6 +217,21 @@ impl Stats {
         }
     }
 
+    /// Counts a reply if it is an error.
+    pub fn count_error(&mut self, reply: &Reply) {
+        let Reply::Error(message) = reply else {
+            return;
+        };
+        self.errors += 1;
+        let code = message.split(' ').next().unwrap_or_default();
+
+        if let Some(count) = self.errors_by_code.get_mut(code) {
+            *count += 1;
+        } else if code.len() <= MAX_CODE && self.errors_by_code.len() < MAX_CODES {
+            self.errors_by_code.insert(code.into(), 1);
+        }
+    }
+
     /// Counts one call of a command.
     pub fn count(&mut self, spec: &Spec, micros: u64) {
         self.commands += 1;
@@ -235,6 +288,8 @@ impl Stats {
         self.rejected = 0;
         self.commands = 0;
         self.evicted = 0;
+        self.errors = 0;
+        self.errors_by_code.clear();
         self.per_command.fill((0, 0));
     }
 }

@@ -404,13 +404,14 @@ impl Server {
             self.next_token += 1;
             let token = Token(self.next_token);
             let id = ClientId::from(token);
+            let local = socket.local_addr().map_or(String::new(), |a| a.to_string());
             let mut stream = Transport::new(socket, store.config.tls.as_ref())?;
             stream.register(self.poll.registry(), token)?;
             self.connections.insert(token, Connection::new(id, stream));
             let user = store.acl.anonymous().map(String::from);
             store
                 .sessions
-                .insert(id, Session::new(addr.to_string(), user));
+                .insert(id, Session::new(addr.to_string(), local, user));
         }
     }
 

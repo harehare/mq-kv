@@ -61,6 +61,27 @@ fn score_reply(score: f64) -> Reply {
     Reply::Bulk(format_score(score).into_bytes())
 }
 
+/// The option of `ZRANK` and `ZREVRANK`.
+fn with_score(option: &[Bytes]) -> std::result::Result<bool, Error> {
+    match option.first() {
+        None => Ok(false),
+        Some(word) if word.eq_ignore_ascii_case(b"WITHSCORE") => Ok(true),
+        Some(_) => Err(Error::Syntax),
+    }
+}
+
+fn rank_reply(found: Option<(usize, f64)>, with_score: bool) -> Reply {
+    match (found, with_score) {
+        (None, false) => Reply::Null,
+        (None, true) => Reply::NullArray,
+        (Some((rank, _)), false) => Reply::count(rank),
+        (Some((rank, score)), true) => Reply::Array(vec![
+            Reply::count(rank),
+            Reply::Double(format_score(score).into_bytes()),
+        ]),
+    }
+}
+
 /// A score limit: `1.5`, `(1.5`, `-inf` or `+inf`.
 fn bound(arg: &[u8]) -> std::result::Result<Bound<f64>, Error> {
     let invalid = |_| Error::Other("ERR min or max is not a float");
@@ -358,9 +379,12 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
             .and_then(|z| z.score(member))
             .map_or(Reply::Null, score_reply)),
         (C::Zcard, [_, key]) => Ok(Reply::count(typed!(ctx, key, ZSet).map_or(0, |z| z.len()))),
-        (C::Zrank, [_, key, member]) => Ok(typed!(ctx, key, ZSet)
-            .and_then(|z| z.rank(member))
-            .map_or(Reply::Null, Reply::count)),
+        (C::Zrank, [_, key, member, option @ ..]) if option.len() <= 1 => {
+            let with_score = with_score(option)?;
+            let found =
+                typed!(ctx, key, ZSet).and_then(|z| Some((z.rank(member)?, z.score(member)?)));
+            Ok(rank_reply(found, with_score))
+        }
         (C::Zrange, [_, key, start, stop, options @ ..]) => ranged(ctx, key, start, stop, options),
         (C::Zrevrangebyscore, [_, key, max, min, options @ ..]) => {
             let mut all = vec![b"BYSCORE".to_vec(), b"REV".to_vec()];
@@ -393,9 +417,12 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
 
             Ok(Reply::Array(items))
         }
-        (C::Zrevrank, [_, key, member]) => Ok(typed!(ctx, key, ZSet)
-            .and_then(|z| Some(z.len() - 1 - z.rank(member)?))
-            .map_or(Reply::Null, Reply::count)),
+        (C::Zrevrank, [_, key, member, option @ ..]) if option.len() <= 1 => {
+            let with_score = with_score(option)?;
+            let found = typed!(ctx, key, ZSet)
+                .and_then(|z| Some((z.len() - 1 - z.rank(member)?, z.score(member)?)));
+            Ok(rank_reply(found, with_score))
+        }
         (C::Zremrangebyrank, [_, key, start, stop]) => {
             let (start, stop) = (parse_int(start)?, parse_int(stop)?);
             let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {

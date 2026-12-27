@@ -108,6 +108,8 @@ pub(super) enum Replies {
 /// State of one connection.
 pub(super) struct Session {
     pub addr: String,
+    /// The address it connected to.
+    pub local: String,
     /// The database it has selected.
     pub db: DbIndex,
     pub name: String,
@@ -134,10 +136,11 @@ impl Session {
         self.watch.keys.iter().any(|(d, k)| *d == db && k == key)
     }
 
-    pub fn new(addr: String, user: Option<String>) -> Self {
+    pub fn new(addr: String, local: String, user: Option<String>) -> Self {
         let now = now_ms();
         Self {
             addr,
+            local,
             db: DbIndex::FIRST,
             name: String::new(),
             user,

@@ -563,6 +563,8 @@ pub struct Db {
     field_cursor: u64,
     /// Keys removed because their time passed.
     pub expired: u64,
+    /// Whether what runs now does not count as a use of the keys.
+    pub unseen: bool,
 }
 
 impl Db {

@@ -6,6 +6,12 @@ use crate::db::now_ms;
 use crate::resp::Reply;
 
 impl Store {
+    /// When the data was last known to be saved, in ms: at the start, before any
+    /// backup.
+    pub(super) fn last_saved(&self) -> u64 {
+        self.backups.last_saved().max(self.stats.started)
+    }
+
     /// `SAVE`: the only one that keeps clients waiting.
     pub(super) fn save(&mut self) -> Reply {
         match self.backups.save(&self.dbs, now_ms()) {

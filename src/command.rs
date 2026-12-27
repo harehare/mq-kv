@@ -140,7 +140,11 @@ impl<'a> Context<'a> {
     pub fn value(&mut self, key: &[u8]) -> Option<&mut Value> {
         self.expire_if_due(key);
         let object = self.db.dict.get_mut(key)?;
-        object.access.touch(self.now, &mut self.db.rng);
+
+        if !self.db.unseen {
+            object.access.touch(self.now, &mut self.db.rng);
+        }
+
         Some(&mut object.value)
     }
 

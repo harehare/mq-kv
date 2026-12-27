@@ -425,3 +425,83 @@ fn memory_is_accounted_for() {
     assert!(stats.contains("keys.count :1 "), "{stats}");
     assert!(stats.contains("dataset.bytes :"), "{stats}");
 }
+
+#[test]
+fn refusals_are_logged() {
+    let addr = start(Config::default);
+    let (mut admin, mut bot) = (Client::new(addr), Client::new(addr));
+    admin.run("ACL SETUSER bot on >pw ~bot:* +@string +@scripting +@transaction");
+    assert!(bot.run("AUTH bot wrong").starts_with("-WRONGPASS"));
+    bot.run("AUTH bot pw");
+    assert_eq!(bot.run("SET bot:1 v"), "+OK");
+    assert!(bot.run("GET other").starts_with("-NOPERM"));
+    assert!(bot.run("GET other").starts_with("-NOPERM"));
+    assert!(bot.run("HGET bot:1 f").starts_with("-NOPERM"));
+    // Also what a script tries.
+    let script = r#"MQ.EVAL kv_call("SADD",["bot:1","x"]) 1 bot:1"#;
+    assert!(bot.run(script).starts_with('-'));
+
+    let log = admin.run("ACL LOG");
+    for part in [
+        "[count :1 reason auth context toplevel object auth username bot ",
+        "[count :2 reason key context toplevel object other username bot ",
+        "[count :1 reason command context toplevel object hget username bot ",
+        "[count :1 reason command context script object sadd username bot ",
+    ] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+
+    assert_eq!(admin.run("ACL LOG 1").matches("reason").count(), 1);
+    assert_eq!(admin.run("ACL LOG RESET"), "+OK");
+    assert_eq!(admin.run("ACL LOG"), "[]");
+    let errors = admin.run("INFO errorstats clients");
+    assert!(errors.contains("errorstat_NOPERM:count=3"), "{errors}");
+    assert!(errors.contains("# Clients"), "{errors}");
+
+    // However many different things are tried, only so many are kept.
+    for n in 0..300 {
+        bot.run(&format!("GET k{n}"));
+    }
+
+    assert_eq!(admin.run("ACL LOG 1000").matches("reason").count(), 128);
+}
+
+#[test]
+fn users_are_shown_and_tried_out() {
+    let addr = start(Config::default);
+    let mut admin = Client::new(addr);
+    // SHA-256 of "pw".
+    let hash = "30c952fab122c3f9759f02a6d95c3758b246b4fee239957b2d4fee46e26170c4";
+    admin.run("ACL SETUSER bot >pw ~bot:* +@string -set");
+    let user = admin.run("ACL GETUSER bot");
+    assert!(user.contains(&format!("passwords [{hash}] ")), "{user}");
+    assert!(
+        user.contains("commands -@all +@string -set keys ~bot:* "),
+        "{user}"
+    );
+    // Also while the user is off.
+    assert_eq!(admin.run("ACL DRYRUN bot GET bot:1"), "+OK");
+    assert!(admin.run("ACL DRYRUN bot SET bot:1 v").contains("'set'"));
+    assert!(
+        admin
+            .run("ACL DRYRUN bot GET other")
+            .contains("'other' key")
+    );
+    assert_eq!(admin.run(&format!("ACL SETUSER bot !{hash}")), "+OK");
+    assert!(admin.run("ACL GETUSER bot").contains("passwords [] "));
+    assert_eq!(admin.run("ACL GENPASS 9").len(), 3);
+    assert_ne!(admin.run("ACL GENPASS"), admin.run("ACL GENPASS"));
+}
+
+#[test]
+fn uses_can_be_kept_from_counting() {
+    let addr = start(Config::default);
+    let (mut quiet, mut other) = (Client::new(addr), Client::new(addr));
+    other.run("SET k v");
+    assert_eq!(quiet.run("CLIENT NO-TOUCH ON"), "+OK");
+    std::thread::sleep(Duration::from_millis(2100));
+    quiet.run("GET k");
+    assert_ne!(quiet.run("OBJECT IDLETIME k"), ":0");
+    other.run("GET k");
+    assert_eq!(quiet.run("OBJECT IDLETIME k"), ":0");
+}

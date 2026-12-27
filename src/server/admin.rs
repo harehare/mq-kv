@@ -48,7 +48,10 @@ impl Store {
             ServerCmd::Client => self.client(id, args),
             ServerCmd::Acl => self.acl_command(id, args),
             ServerCmd::Config => self.config_command(args),
-            ServerCmd::Info => bulk(self.info(args.get(1).map(|a| text(a)))),
+            ServerCmd::Info => {
+                let sections: Vec<String> = args[1..].iter().map(|a| text(a)).collect();
+                bulk(self.info(&sections))
+            }
             ServerCmd::Time => {
                 let now = now_ms();
                 Reply::Array(vec![
@@ -64,8 +67,15 @@ impl Store {
                 Reply::ok()
             }
             ServerCmd::Save => self.save(),
-            ServerCmd::Bgsave => self.background_save(),
-            ServerCmd::Lastsave => Reply::count(self.backups.last_saved() / 1000),
+            // One is never put off, so `SCHEDULE` changes nothing.
+            ServerCmd::Bgsave => match args.get(1) {
+                Some(word) if !word.eq_ignore_ascii_case(b"SCHEDULE") => error("ERR syntax error"),
+                _ => self.background_save(),
+            },
+            ServerCmd::Lastsave => Reply::count(self.last_saved() / 1000),
+            // There are none, which tools ask about.
+            ServerCmd::Module if args[1].eq_ignore_ascii_case(b"LIST") => Reply::Array(Vec::new()),
+            ServerCmd::Module => error("ERR modules are not supported"),
             ServerCmd::Bgrewriteaof => self.rewrite(),
             ServerCmd::Role => self.role(),
             ServerCmd::Replicaof | ServerCmd::Slaveof => self.replicaof(args),

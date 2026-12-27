@@ -20,6 +20,8 @@ enum Kind {
 enum Test {
     Ids(BTreeSet<i64>),
     Addr(Bytes),
+    /// The server's end.
+    Local(Bytes),
     User(Bytes),
     Name(Bytes),
     Kind(Kind),
@@ -109,6 +111,7 @@ impl Filter {
 
             let test = match name {
                 b"ADDR" => Test::Addr(value.clone()),
+                b"LADDR" => Test::Local(value.clone()),
                 b"NAME" => Test::Name(value.clone()),
                 b"TYPE" => Test::Kind(Kind::parse(value)?),
                 b"USER" => {
@@ -158,6 +161,7 @@ impl Store {
         match test {
             Test::Ids(ids) => i64::try_from(id.number()).is_ok_and(|id| ids.contains(&id)),
             Test::Addr(addr) => session.addr.as_bytes() == addr,
+            Test::Local(addr) => session.local.as_bytes() == addr,
             Test::Name(name) => session.name.as_bytes() == name,
             Test::User(user) => session.user.as_ref().is_some_and(|u| u.as_bytes() == user),
             Test::Kind(kind) => self.kind(id, session) == *kind,

@@ -4,9 +4,11 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::denials::Origin;
 use super::replica::join_address;
 use super::session::Replies;
 use super::{ClientId, Store, resp3};
+use crate::acl::{Denial, Reason};
 use crate::command;
 use crate::command::script::{self, Gate};
 use crate::command::table::{
@@ -76,7 +78,9 @@ impl Store {
     pub(super) fn execute(&mut self, id: ClientId, mut args: Args) -> io::Result<Option<Reply>> {
         let Some(spec) = table::classify(&args) else {
             self.fail_transaction(id);
-            return Ok(Some(command::unknown(&args[0])));
+            let unknown = command::unknown(&args[0]);
+            self.stats.count_error(&unknown);
+            return Ok(Some(unknown));
         };
 
         let now = self.clock.now_ms();
@@ -129,6 +133,11 @@ impl Store {
         };
 
         self.stats.count(&spec, micros);
+
+        if let Some(reply) = &reply {
+            self.stats.count_error(reply);
+        }
+
         self.note_outliers(id, &spec, &args, reply.as_ref(), micros);
         Ok(reply)
     }
@@ -167,7 +176,8 @@ impl Store {
                 [_, password] => {
                     if self.acl.anonymous().is_some() {
                         return Err(error(
-                            "ERR AUTH <password> called without any password configured",
+                            "ERR AUTH <password> called without any password configured for the \
+                             default user. Are you sure your configuration is correct?",
                         ));
                     }
 
@@ -192,6 +202,12 @@ impl Store {
             let user = String::from_utf8_lossy(&user).into_owned();
 
             if !self.acl.authenticate(&user, &password) {
+                let denial = Denial {
+                    reason: Reason::Auth,
+                    object: if hello { b"hello" } else { &b"auth"[..] }.to_vec(),
+                    message: String::new(),
+                };
+                self.note_denial(id, user.as_bytes(), &denial, Origin::Client);
                 return Err(error(
                     "WRONGPASS invalid username-password pair or user is disabled.",
                 ));
@@ -219,16 +235,25 @@ impl Store {
 
     /// Whether the client's user may run this, here.
     pub(super) fn check_access(
-        &self,
+        &mut self,
         id: ClientId,
         spec: &Spec,
         args: &[Bytes],
     ) -> Result<(), Reply> {
         if spec.category != Category::Connection || spec.command.is_watch() {
             let user = self.sessions.get(&id).and_then(|s| s.user.as_deref());
-            self.acl
-                .check(user.unwrap_or_default(), spec, args)
-                .map_err(Reply::Error)?;
+            let user = user.unwrap_or_default();
+
+            if let Err(denial) = self.acl.check(user, spec, args) {
+                let user = user.to_string();
+                let origin = if self.in_exec {
+                    Origin::Transaction
+                } else {
+                    Origin::Client
+                };
+                self.note_denial(id, user.as_bytes(), &denial, origin);
+                return Err(Reply::Error(denial.message));
+            }
         }
 
         // What a primary cut off from its group holds may be out of date.
@@ -383,7 +408,7 @@ impl Store {
         let gate = Gate {
             reads_refused: refusal(Category::Read),
             writes_refused: refusal(Category::Write),
-            user: Some((self.acl.only(&user), user)),
+            user: Some((self.acl.only(&user), user.clone())),
             // A replica takes whatever its primary holds.
             max_memory: self.config.max_memory.filter(|_| !self.is_replica()),
         };
@@ -396,6 +421,11 @@ impl Store {
 
         // What it ran is told of as if the client had run it.
         for call in calls {
+            if let Some(denial) = &call.denied {
+                self.note_denial(id, user.as_bytes(), denial, Origin::Script);
+                continue;
+            }
+
             self.notify_logged(
                 db,
                 call.spec.command,
@@ -422,6 +452,10 @@ impl Store {
         let now = self.clock.now_ms();
         self.log.set_enabled(self.logging());
         let from = self.log.commands().len();
+        // Asked first, as nearly always no one wants it.
+        let unseen =
+            !self.unseen.is_empty() && self.running.is_some_and(|id| self.unseen.contains(&id));
+        self.dbs[db].unseen = unseen;
         let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, command, args);
         self.notify(db, command, args, &reply, from);
         self.drain_log();
@@ -515,6 +549,7 @@ impl Store {
         }
 
         self.tracking.stop(id);
+        self.unseen.remove(&id);
 
         Reply::Simple("RESET")
     }

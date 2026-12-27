@@ -9,6 +9,7 @@ mod backlog;
 mod blocking;
 mod clock;
 mod copy;
+mod denials;
 mod dispatch;
 mod election;
 mod event_loop;
@@ -27,7 +28,7 @@ mod transaction;
 mod wait;
 
 use crate::position::{HistoryId, Offset};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -231,6 +232,9 @@ pub struct Store {
     pings: quorum::Pings,
     pauses: pause::Pauses,
     tracking: tracking::Tracking,
+    denials: denials::Denials,
+    /// Those whose use of a key does not count, by `CLIENT NO-TOUCH`.
+    unseen: HashSet<ClientId>,
     /// Whose command is running.
     running: Option<ClientId>,
     failover: Option<failover::Failover>,
@@ -295,6 +299,8 @@ impl Store {
             pings: Default::default(),
             pauses: Default::default(),
             tracking: Default::default(),
+            denials: Default::default(),
+            unseen: HashSet::new(),
             running: None,
             failover: None,
             port: None,
@@ -489,6 +495,7 @@ impl Store {
         self.replicas.remove(&id);
         self.drop_postponed(id);
         self.tracking.stop(id);
+        self.unseen.remove(&id);
     }
 
     /// Removes some of what has expired in one database.
@@ -548,6 +555,8 @@ impl Store {
     /// Periodic work, about every 100 ms.
     fn cron(&mut self) -> io::Result<()> {
         let now = now_ms();
+        self.stats.rate.look(now, self.stats.commands);
+        self.stats.peak_memory = self.stats.peak_memory.max(self.used_memory());
 
         if !self.is_replica() && !self.is_paused() {
             for db in DbIndex::all() {

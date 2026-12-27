@@ -7,15 +7,38 @@ use std::fmt::Write;
 
 use aws_lc_rs::digest::{SHA256, digest};
 
-use crate::command::table::{self, Category, Channels, Spec};
+use crate::command::table::{self, Category, Channels, Group, Spec};
 use crate::glob::matches;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
     All,
-    Category(Category),
-    Dangerous,
+    Group(&'static Group),
     Command(&'static str),
+}
+
+/// What someone was refused for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reason {
+    /// The password, or the user.
+    Auth,
+    /// They may not run the command.
+    Command,
+    /// They may not use the key.
+    Key,
+    /// They may not use the channel.
+    Channel,
+}
+
+/// Why someone may not do something.
+#[derive(Debug, Clone)]
+pub struct Denial {
+    /// The kind of rule.
+    pub reason: Reason,
+    /// The command, key or channel.
+    pub object: Vec<u8>,
+    /// What to reply, its code first.
+    pub message: String,
 }
 
 /// An account: whether it may log in, its passwords and what it may do.
@@ -48,15 +71,10 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 fn target(name: &str) -> Option<Target> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "@all" => Target::All,
-        "@read" => Target::Category(Category::Read),
-        "@write" => Target::Category(Category::Write),
-        "@admin" => Target::Category(Category::Admin),
-        "@pubsub" => Target::Category(Category::PubSub),
-        "@connection" => Target::Category(Category::Connection),
-        "@dangerous" => Target::Dangerous,
-        other => Target::Command(table::lookup(other.as_bytes())?.name),
+    Some(match name.strip_prefix('@') {
+        Some(group) if group.eq_ignore_ascii_case("all") => Target::All,
+        Some(group) => Target::Group(Group::named(group)?),
+        None => Target::Command(table::lookup(name.as_bytes())?.name),
     })
 }
 
@@ -93,13 +111,19 @@ impl User {
                     "<" => {
                         self.passwords.remove(&hash(rest.as_bytes()));
                     }
-                    "#" => {
+                    "#" | "!" => {
                         if rest.len() != 64 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
                             return Err(invalid());
                         }
 
-                        self.nopass = false;
-                        self.passwords.insert(rest.to_ascii_lowercase());
+                        let hash = rest.to_ascii_lowercase();
+
+                        if kind == "#" {
+                            self.nopass = false;
+                            self.passwords.insert(hash);
+                        } else {
+                            self.passwords.remove(&hash);
+                        }
                     }
                     "~" => {
                         if rest == "*" {
@@ -143,8 +167,7 @@ impl User {
             .rev()
             .find(|(_, target)| match target {
                 Target::All => true,
-                Target::Category(c) => *c == spec.category,
-                Target::Dangerous => spec.dangerous,
+                Target::Group(group) => group.holds(spec),
                 Target::Command(name) => *name == spec.name,
             })
             .is_some_and(|&(allow, _)| allow)
@@ -158,46 +181,70 @@ impl User {
         self.keys.iter().any(|p| p == "*")
     }
 
-    fn allows_channels(&self, spec: &Spec, args: &[Vec<u8>]) -> bool {
-        let names = args.get(1..).unwrap_or_default();
+    /// The first channel of a command that is not allowed.
+    fn refused_channel<'a>(&self, spec: &Spec, args: &'a [Vec<u8>]) -> Option<&'a Vec<u8>> {
+        let mut names = args.get(1..).unwrap_or_default().iter();
         let covered = |name: &[u8]| self.channels.iter().any(|p| matches(p.as_bytes(), name));
 
         match spec.channels {
-            Channels::None => true,
-            Channels::First => names.first().is_none_or(|n| covered(n)),
-            Channels::All => names.iter().all(|n| covered(n)),
+            Channels::None => None,
+            Channels::First => names.next().filter(|n| !covered(n)),
+            Channels::All => names.find(|n| !covered(n)),
             // A pattern could reach anywhere, so it must be granted as written.
-            Channels::Patterns => names.iter().all(|n| {
-                self.channels
+            Channels::Patterns => names.find(|n| {
+                !self
+                    .channels
                     .iter()
                     .any(|p| p == "*" || p.as_bytes() == n.as_slice())
             }),
         }
     }
 
-    /// The rules that recreate this user.
-    pub fn describe(&self) -> Vec<String> {
-        let mut out = vec![if self.enabled { "on" } else { "off" }.to_string()];
+    /// `on` or `off`, and whether any password will do.
+    pub fn flags(&self) -> Vec<&'static str> {
+        let mut out = vec![if self.enabled { "on" } else { "off" }];
+        out.extend(self.nopass.then_some("nopass"));
+        out
+    }
 
-        if self.nopass {
-            out.push("nopass".into());
-        }
+    /// The hashes of its passwords.
+    pub fn passwords(&self) -> impl Iterator<Item = &String> {
+        self.passwords.iter()
+    }
 
-        out.extend(self.passwords.iter().map(|p| format!("#{p}")));
-        out.extend(self.keys.iter().map(|k| format!("~{k}")));
-        out.extend(self.channels.iter().map(|c| format!("&{c}")));
-        out.extend(self.rules.iter().map(|(allow, target)| {
+    /// Its keys, as rules.
+    pub fn key_rules(&self) -> Vec<String> {
+        self.keys.iter().map(|k| format!("~{k}")).collect()
+    }
+
+    /// Its channels, as rules.
+    pub fn channel_rules(&self) -> Vec<String> {
+        self.channels.iter().map(|c| format!("&{c}")).collect()
+    }
+
+    /// Its commands, as rules.
+    pub fn command_rules(&self) -> Vec<String> {
+        let rules = self.rules.iter().map(|(allow, target)| {
             let sign = if *allow { '+' } else { '-' };
 
             let name = match target {
                 Target::All => "@all".into(),
-                Target::Category(c) => format!("@{c:?}").to_lowercase(),
-                Target::Dangerous => "@dangerous".into(),
+                Target::Group(group) => format!("@{}", group.name),
                 Target::Command(name) => name.to_lowercase(),
             };
 
             format!("{sign}{name}")
-        }));
+        });
+        rules.collect()
+    }
+
+    /// The rules that recreate this user.
+    pub fn describe(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.flags().into_iter().map(String::from).collect();
+        out.extend(self.passwords.iter().map(|p| format!("#{p}")));
+        out.extend(self.key_rules());
+        out.extend(self.channel_rules());
+        out.extend(self.command_rules());
         out
     }
 }
@@ -294,32 +341,68 @@ impl Acl {
         user.nopass || user.passwords.iter().any(|p| same(p, &given))
     }
 
-    /// Whether `name` may run `args`, or the error to reply with.
-    pub fn check(&self, name: &str, spec: &Spec, args: &[Vec<u8>]) -> Result<(), String> {
+    /// Whether `name` may run `args`, or why not.
+    pub fn check(&self, name: &str, spec: &Spec, args: &[Vec<u8>]) -> Result<(), Denial> {
+        let denied = |reason, object: &[u8], message: String| {
+            Err(Denial {
+                reason,
+                object: object.to_vec(),
+                message,
+            })
+        };
         let Some(user) = self.users.get(name).filter(|u| u.enabled) else {
-            return Err("NOAUTH Authentication required.".into());
+            let command = spec.name.to_lowercase();
+            let message = "NOAUTH Authentication required.".into();
+            return denied(Reason::Auth, command.as_bytes(), message);
+        };
+
+        Self::check_rules(name, user, spec, args)
+    }
+
+    /// Like `check`, whether or not the user may log in.
+    pub fn check_rules(
+        name: &str,
+        user: &User,
+        spec: &Spec,
+        args: &[Vec<u8>],
+    ) -> Result<(), Denial> {
+        let denied = |reason, object: &[u8], message: String| {
+            Err(Denial {
+                reason,
+                object: object.to_vec(),
+                message,
+            })
         };
 
         if !user.allows_command(spec) {
-            return Err(format!(
-                "NOPERM User {name} has no permissions to run the '{}' command",
-                spec.name.to_lowercase()
-            ));
+            let command = spec.name.to_lowercase();
+            let message =
+                format!("NOPERM User {name} has no permissions to run the '{command}' command");
+            return denied(Reason::Command, command.as_bytes(), message);
         }
 
         // Its patterns name keys that cannot be told before it runs.
         let sorts = matches!(spec.command, Command::Sort(_));
 
         if sorts && !user.allows_every_key() && sort_reaches_further(args) {
-            return Err("NOPERM BY and GET of SORT need access to all keys".into());
+            let message = "NOPERM BY and GET of SORT need access to all keys".into();
+            return denied(Reason::Key, b"*", message);
         }
 
-        if !spec.keys(args).all(|k| user.allows_key(k)) {
-            return Err("NOPERM No permissions to access a key".into());
+        if let Some(key) = spec.keys(args).find(|k| !user.allows_key(k)) {
+            return denied(
+                Reason::Key,
+                key,
+                "NOPERM No permissions to access a key".into(),
+            );
         }
 
-        if !user.allows_channels(spec, args) {
-            return Err("NOPERM No permissions to access a channel".into());
+        if let Some(channel) = user.refused_channel(spec, args) {
+            return denied(
+                Reason::Channel,
+                channel,
+                "NOPERM No permissions to access a channel".into(),
+            );
         }
 
         Ok(())

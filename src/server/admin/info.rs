@@ -7,14 +7,42 @@ use crate::aof::Aof;
 use crate::db::now_ms;
 use crate::resp::Reply;
 
+/// A number of bytes, short enough to read.
+fn human(bytes: usize) -> String {
+    const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
+    let mut n = bytes as f64;
+    let mut name = "B";
+
+    for unit in UNITS {
+        if n < 1024.0 {
+            break;
+        }
+
+        n /= 1024.0;
+        name = unit;
+    }
+
+    if name == "B" {
+        format!("{bytes}B")
+    } else {
+        format!("{n:.2}{name}")
+    }
+}
+
 impl Store {
     fn server_info(&self) -> String {
+        let uptime = now_ms().saturating_sub(self.stats.started) / 1000;
         format!(
             "redis_version:7.2.0\r\nmq_kv_version:{}\r\nredis_mode:standalone\r\n\
-             process_id:{}\r\nuptime_in_seconds:{}\r\n",
+             os:{} {}\r\narch_bits:{}\r\nprocess_id:{}\r\ntcp_port:{}\r\n\
+             uptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\n",
             env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            usize::BITS,
             std::process::id(),
-            now_ms().saturating_sub(self.stats.started) / 1000
+            self.port.unwrap_or(0),
+            uptime / 86_400
         )
     }
 
@@ -33,10 +61,18 @@ impl Store {
     }
 
     fn memory_info(&self) -> String {
-        format!(
-            "used_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\n",
+        let (used, max) = (
             self.used_memory(),
             self.config.max_memory.map_or(0, |n| n.get()),
+        );
+        let peak = self.stats.peak_memory.max(used);
+        format!(
+            "used_memory:{used}\r\nused_memory_human:{}\r\nused_memory_peak:{peak}\r\n\
+             used_memory_peak_human:{}\r\nmaxmemory:{max}\r\nmaxmemory_human:{}\r\n\
+             maxmemory_policy:{}\r\n",
+            human(used),
+            human(peak),
+            human(max),
             self.config.policy.name()
         )
     }
@@ -44,9 +80,10 @@ impl Store {
     /// `MEMORY STATS`: what is known here, under the names Valkey has for it.
     pub(in crate::server) fn memory_stats(&self) -> Reply {
         let keys: usize = self.dbs.iter().map(|(_, db)| db.dict.len()).sum();
-        let data = self.used_memory();
+        let (all, data) = (crate::memory::used(), self.used_memory());
+        let peak = self.stats.peak_memory.max(data);
         let parts = [
-            ("total.allocated", crate::memory::used()),
+            ("total.allocated", all),
             (
                 "replication.backlog",
                 self.backlog.as_ref().map_or(0, |b| b.size()),
@@ -63,21 +100,30 @@ impl Store {
             ("keys.count", keys),
             ("keys.bytes-per-key", data.checked_div(keys).unwrap_or(0)),
             ("dataset.bytes", data),
+            ("peak.allocated", peak),
         ];
-        let fields = parts.into_iter();
-        Reply::Map(
-            fields
-                .flat_map(|(name, n)| [Reply::Bulk(name.into()), Reply::count(n as u64)])
-                .collect(),
-        )
+        let share = |n: usize, of: usize| n as f64 * 100.0 / of.max(1) as f64;
+        let shares = [
+            ("dataset.percentage", share(data, all)),
+            ("peak.percentage", share(data, peak)),
+        ];
+        let numbers = parts.map(|(name, n)| [Reply::Bulk(name.into()), Reply::count(n as u64)]);
+        let shares = shares.map(|(name, n)| {
+            [
+                Reply::Bulk(name.into()),
+                Reply::Double(n.to_string().into()),
+            ]
+        });
+        let fields = numbers.into_iter().chain(shares);
+        Reply::Map(fields.flatten().collect())
     }
 
     fn persistence_info(&self) -> String {
         let mut out = format!(
-            "aof_enabled:{}\r\nrdb_last_save_time:{}\r\nrdb_bgsave_in_progress:{}\r\n\
+            "loading:0\r\naof_enabled:{}\r\nrdb_last_save_time:{}\r\nrdb_bgsave_in_progress:{}\r\n\
              rdb_last_bgsave_status:{}\r\n",
             u8::from(self.aof.is_some()),
-            self.backups.last_saved() / 1000,
+            self.last_saved() / 1000,
             u8::from(self.backups.is_running()),
             if self.backups.last_failed() {
                 "err"
@@ -102,17 +148,26 @@ impl Store {
     fn stats_info(&self) -> String {
         format!(
             "total_connections_received:{}\r\nrejected_connections:{}\r\n\
-             total_commands_processed:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
+             total_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\ntotal_error_replies:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
              sync_full:{}\r\nsync_partial_ok:{}\r\ntracking_total_keys:{}\r\n",
             self.stats.connections,
             self.stats.rejected,
             self.stats.commands,
+            self.stats.rate.per_second,
+            self.stats.errors,
             self.dbs.iter().map(|(_, db)| db.expired).sum::<u64>(),
             self.stats.evicted,
             self.stats.sync_full,
             self.stats.sync_partial,
             self.tracking.keys()
         )
+    }
+
+    fn error_info(&self) -> String {
+        let codes = self.stats.errors_by_code.iter();
+        codes
+            .map(|(code, count)| format!("errorstat_{code}:count={count}\r\n"))
+            .collect()
     }
 
     fn command_info(&self) -> String {
@@ -139,27 +194,33 @@ impl Store {
             .collect()
     }
 
-    /// `section` limits the output; command statistics appear only on request.
-    pub(super) fn info(&self, section: Option<String>) -> String {
+    /// `sections` limit the output; command statistics appear only on request.
+    pub(super) fn info(&self, sections: &[String]) -> String {
         type Section = (&'static str, fn(&Store) -> String);
-        const SECTIONS: [Section; 8] = [
+        const SECTIONS: [Section; 10] = [
             ("Server", Store::server_info),
             ("Clients", Store::clients_info),
             ("Memory", Store::memory_info),
             ("Persistence", Store::persistence_info),
             ("Stats", Store::stats_info),
             ("Replication", Store::replication_info),
+            ("Cluster", |_| "cluster_enabled:0\r\n".into()),
+            ("Errorstats", Store::error_info),
             ("Commandstats", Store::command_info),
             ("Keyspace", Store::keyspace_info),
         ];
-        let wanted = section.map(|s| s.to_ascii_lowercase());
+        let names = |name: &str| {
+            sections
+                .iter()
+                .any(|s| match s.to_ascii_lowercase().as_str() {
+                    "default" => name != "Commandstats",
+                    "all" | "everything" => true,
+                    s => name.eq_ignore_ascii_case(s),
+                })
+        };
         SECTIONS
             .iter()
-            .filter(|(name, _)| match wanted.as_deref() {
-                None | Some("default") => *name != "Commandstats",
-                Some("all" | "everything") => true,
-                Some(s) => name.eq_ignore_ascii_case(s),
-            })
+            .filter(|(name, _)| names(name) || (sections.is_empty() && *name != "Commandstats"))
             .map(|(name, body)| format!("# {name}\r\n{}\r\n", body(self)))
             .collect()
     }

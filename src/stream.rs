@@ -479,16 +479,23 @@ impl EntryLog {
     }
 
     /// How many entries a group has yet to be given, if that can be told.
-    pub fn lag(&self, group: &Group) -> Option<u64> {
+    ///
+    /// Below 0 if the group was said to have read more than there ever was.
+    pub fn lag(&self, group: &Group) -> Option<i64> {
         if self.added == 0 {
             return Some(0);
         }
 
         let read = match group.entries_read {
-            Some(read) if !self.deleted_from(group.last_delivered) => read,
-            _ => self.entries_up_to(group.last_delivered)?,
+            Some(_) if self.deleted_from(group.last_delivered) => None,
+            // It has read nothing of what is left.
+            Some(_) if self.is_empty() || group.last_delivered < self.first_id() => {
+                return i64::try_from(self.len).ok();
+            }
+            read => read,
         };
-        Some(self.added.saturating_sub(read))
+        let read = read.or_else(|| self.entries_up_to(group.last_delivered))?;
+        Some(self.added.wrapping_sub(read) as i64)
     }
 
     /// Records that `group` has now been given entries up to `id`.
