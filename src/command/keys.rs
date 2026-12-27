@@ -43,8 +43,10 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         KeyCmd::Pexpiretime => expire_time(ctx, args, TimeUnit::Millis),
         KeyCmd::Randomkey => Ok(random_key(ctx)),
         KeyCmd::Copy => copy(ctx, args),
-        // These take another database: see `databases`.
-        KeyCmd::Move | KeyCmd::Swapdb => Err(Error::Other("ERR command is not allowed here")),
+        // These take another database, see `databases`, or another server.
+        KeyCmd::Move | KeyCmd::Swapdb | KeyCmd::Migrate => {
+            Err(Error::Other("ERR command is not allowed here"))
+        }
         KeyCmd::Dump => super::dump::dump(ctx, args),
         KeyCmd::Restore => super::dump::restore(ctx, args),
         KeyCmd::Persist => match args {

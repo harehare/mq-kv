@@ -28,6 +28,7 @@ pub mod list;
 pub mod markdown;
 #[allow(unsafe_code)]
 pub mod memory;
+pub mod migrate;
 pub mod pack;
 pub mod position;
 #[allow(unsafe_code)]

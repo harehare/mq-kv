@@ -6,6 +6,7 @@
 | Change settings | `CONFIG SET`; lasts until restart, and paths cannot be changed |
 | Limit memory | `--maxmemory` with `--maxmemory-policy` |
 | Limit connections | `--maxclients`, `--timeout` |
+| Move keys to another mq-kv | `MIGRATE host port "" db timeout KEYS key...`; other clients wait meanwhile, so move some at a time |
 
 Eviction policies: `noeviction`, `allkeys-lru`, `allkeys-lfu`, `allkeys-random`,
 `volatile-lru`, `volatile-lfu`, `volatile-random` and `volatile-ttl`.

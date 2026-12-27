@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::command::table::{COMMANDS, Command, ConnectionCmd, ServerCmd, Spec};
+use crate::command::table::{COMMANDS, Command, ConnectionCmd, KeyCmd, ServerCmd, Spec};
 use crate::db::DbIndex;
 use crate::db::now_ms;
 use crate::resp::Reply;
@@ -144,6 +144,12 @@ fn secret_from(command: Command, args: &[Vec<u8>]) -> usize {
             if args.iter().any(|a| a.eq_ignore_ascii_case(b"requirepass")) =>
         {
             2
+        }
+        Command::Keys(KeyCmd::Migrate) => {
+            let mut options = args.iter().skip(6);
+            let auth = options
+                .position(|a| a.eq_ignore_ascii_case(b"AUTH") || a.eq_ignore_ascii_case(b"AUTH2"));
+            auth.map_or(usize::MAX, |at| 6 + at + 1)
         }
         _ => usize::MAX,
     }

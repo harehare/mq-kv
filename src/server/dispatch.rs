@@ -12,9 +12,10 @@ use crate::acl::{Denial, Reason};
 use crate::command;
 use crate::command::script::{self, Gate, Runner};
 use crate::command::table::{
-    self, Category, Command, ConnectionCmd, InspectCmd, ServerCmd, Spec, TransactionCmd,
+    self, Category, Command, ConnectionCmd, InspectCmd, KeyCmd, ServerCmd, Spec, TransactionCmd,
 };
 use crate::db::{Bytes, Databases, Db, DbIndex};
+use crate::migrate::{self, Parcel, Request};
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Entry, LogKind};
 
@@ -404,6 +405,7 @@ impl Store {
                 Reply::Array(vec![Reply::Bulk(b"pong".to_vec()), Reply::Bulk(message)])
             }
             Command::Script(_) => self.run_script(id, args),
+            Command::Keys(KeyCmd::Migrate) => self.migrate(self.db_of(id), args),
             Command::Inspect(InspectCmd::MemoryOf)
                 if args.len() == 2 && args[1].eq_ignore_ascii_case(b"STATS") =>
             {
@@ -474,6 +476,46 @@ impl Store {
 
         self.drain_log();
         reply
+    }
+
+    /// Moves keys to another server. Like in Valkey, everyone waits meanwhile.
+    fn migrate(&mut self, db: DbIndex, args: &[Bytes]) -> Reply {
+        let request = match Request::parse(args) {
+            Ok(request) => request,
+            Err(why) => return error(why),
+        };
+        let run = |store: &mut Self, name: &str, mut keys: Vec<Bytes>| {
+            keys.insert(0, name.as_bytes().to_vec());
+            let spec = table::lookup(&keys[0]).expect("a command");
+            store.run_on_data(db, spec, &keys)
+        };
+        let (from, count) = Request::keys_in(args);
+        let mut parcels = Vec::new();
+
+        for key in &args[from..from + count] {
+            if let Reply::Bulk(payload) = run(self, "DUMP", vec![key.clone()]) {
+                let now = self.clock.now_ms();
+                let ttl = self.dbs[db].expiry(key);
+                parcels.push(Parcel {
+                    key: key.clone(),
+                    payload,
+                    ttl: ttl.map(|at| at.get().saturating_sub(now)),
+                });
+            }
+        }
+
+        if parcels.is_empty() {
+            return Reply::Simple("NOKEY");
+        }
+
+        let (taken, refusal) = migrate::send(&request, &self.config.primary, &parcels);
+
+        // Also after an error: what has arrived must not be in two places.
+        if !request.copy && !taken.is_empty() {
+            run(self, "DEL", taken);
+        }
+
+        refusal.map_or_else(Reply::ok, error)
     }
 
     pub(super) fn run_on_data(&mut self, db: DbIndex, spec: &Spec, args: &[Bytes]) -> Reply {

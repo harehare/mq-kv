@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::hash::Trusted;
+use crate::migrate::Request;
 
 /// What a command does, as access control sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,6 +48,8 @@ pub enum Keys {
     Second,
     /// Every argument after the first.
     AllFromSecond,
+    /// The third argument, or if that is empty, what follows `KEYS`.
+    Migrated,
     /// The first argument, and where `STORE` says.
     Sorted,
     /// The first argument, and where `STORE` or `STOREDIST` says among the
@@ -180,6 +183,7 @@ impl Keys {
             Keys::AllButLast => (1, -2, 1, false),
             Keys::AllFromSecond => (2, -1, 1, false),
             Keys::Pairs => (1, -1, 2, false),
+            Keys::Migrated => (3, 3, 1, true),
             Keys::Stored | Keys::Sorted | Keys::Radius(_) => (1, 1, 1, true),
             Keys::Counted(_) | Keys::CountedPairs | Keys::Streams => (0, 0, 0, true),
         };
@@ -295,6 +299,11 @@ impl Spec {
             Keys::Counted(at) => {
                 skip = at + 1;
                 counted(at)
+            }
+            Keys::Migrated => {
+                let (from, count) = Request::keys_in(args);
+                skip = from;
+                count
             }
             Keys::Stored => {
                 destination = args.get(1);
@@ -566,6 +575,7 @@ commands! {
         Copy = "COPY": write(-3).keys(Keys::Two).grows().lookups(CountsLookups::Counted),
         Dump = "DUMP": read(2),
         Restore = "RESTORE": write(-4).grows().dangerous(),
+        Migrate = "MIGRATE": write(-6).keys(Keys::Migrated).dangerous(),
     }
     String(StringCmd) {
         Get = "GET": read(2).fast(),

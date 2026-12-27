@@ -163,6 +163,11 @@ fn key_specs(keys: Keys, uses: &[&'static str]) -> Vec<Reply> {
             let at = i64::try_from(at).unwrap_or(i64::MAX);
             vec![(Begin::Index(at), Find::Counted(1))]
         }
+        Keys::Migrated => vec![
+            (Begin::Index(3), ONE),
+            // From the end on, as a password may be that word, too.
+            (Begin::Keyword("KEYS", -2), Find::Range(-1, 1, 0)),
+        ],
         Keys::Stored => vec![(first, ONE), (rest, Find::Counted(1))],
         Keys::AllFromSecond => vec![(rest, ONE), (Begin::Index(3), Find::Range(-1, 1, 0))],
         Keys::Sorted => vec![(first, ONE), (Begin::Unknown, Find::Unknown)],

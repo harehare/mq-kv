@@ -152,6 +152,7 @@ RANDOMKEY # Picks a key at random.
 COPY source destination [DB destination-db:integer] [REPLACE] # Copies a value to another key. # RO access; OW update
 DUMP key # Tells a value in the form that RESTORE takes. # RO access
 RESTORE key ttl:integer serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds:integer | FREQ frequency:integer] # Creates a key from what DUMP told. # OW update
+MIGRATE host:string port:integer <key | ""> destination-db:integer timeout:integer [COPY] [REPLACE] [AUTH password | AUTH2 {username password}] [KEYS key...] # Moves keys to another server. # RW access delete
 
 # Strings
 GET key # Tells the string. # RO access

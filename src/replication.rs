@@ -78,10 +78,11 @@ pub struct Link {
     pub acks: Sender<Option<Ack>>,
 }
 
-trait Stream: Read + Write {}
+/// A connection, with or without TLS.
+pub(crate) trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
-fn connect(
+pub(crate) fn connect(
     host: &str,
     port: u16,
     credentials: &Credentials,
