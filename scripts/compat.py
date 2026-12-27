@@ -943,6 +943,9 @@ ACL DRYRUN quick HGETALL a
 ACL SETUSER quick reset -@fast +@slow
 ACL DRYRUN quick HGET a b
 ACL DRYRUN quick HGETALL a
+ACL SETUSER quick reset +@all -@admin
+ACL DRYRUN quick CLIENT NO-EVICT on
+ACL DRYRUN quick CLIENT NO-TOUCH on
 ACL DELUSER quick
 CONFIG GET maxmemory-samples
 CONFIG SET maxmemory-samples 0

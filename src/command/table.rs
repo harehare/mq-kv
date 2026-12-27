@@ -931,7 +931,7 @@ impl Spec {
 
         match spec.command {
             Command::Server(ServerCmd::Client)
-                if ["LIST", "KILL", "PAUSE", "UNPAUSE", "UNBLOCK"]
+                if ["LIST", "KILL", "PAUSE", "UNPAUSE", "UNBLOCK", "NO-EVICT"]
                     .into_iter()
                     .any(is) =>
             {
