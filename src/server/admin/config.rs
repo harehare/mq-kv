@@ -10,6 +10,7 @@ use crate::db::{Bytes, Lookups};
 use crate::eviction::Policy;
 use crate::glob::matches;
 use crate::resp::Reply;
+use crate::server::hotkeys::Settings;
 use crate::server::notify;
 use crate::stats::LogKind;
 
@@ -65,6 +66,15 @@ impl Store {
             ("timeout", seconds(c.idle_timeout)),
             ("slowlog-log-slower-than", micros(c.slower_than)),
             ("slowlog-max-len", c.slowlog_max.to_string()),
+            ("hotkeys-top-k", c.hot_keys.top.to_string()),
+            (
+                "hotkeys-sampling-percentage",
+                c.hot_keys.percent.to_string(),
+            ),
+            (
+                "hotkeys-window-seconds",
+                c.hot_keys.window.as_secs().to_string(),
+            ),
             ("commandlog-execution-slower-than", micros(c.slower_than)),
             (
                 "commandlog-slow-execution-max-len",
@@ -206,6 +216,34 @@ impl Store {
                 Box::new(move |s| {
                     s.config.slowlog_max = n;
                     s.stats.log(LogKind::Slow).entries.truncate(n);
+                })
+            }
+            "hotkeys-top-k" => {
+                let top = usize::try_from(number()?).ok().filter(|&n| n <= 1000)?;
+                Box::new(move |s| {
+                    s.set_hot_keys(Settings {
+                        top,
+                        ..s.config.hot_keys
+                    });
+                })
+            }
+            "hotkeys-sampling-percentage" => {
+                let percent = u8::try_from(number()?).ok();
+                let percent = percent.filter(|n| (1..=100).contains(n))?;
+                Box::new(move |s| {
+                    s.set_hot_keys(Settings {
+                        percent,
+                        ..s.config.hot_keys
+                    });
+                })
+            }
+            "hotkeys-window-seconds" => {
+                let seconds = number().filter(|n| (1..=300).contains(n))?;
+                Box::new(move |s| {
+                    s.set_hot_keys(Settings {
+                        window: Duration::from_secs(seconds),
+                        ..s.config.hot_keys
+                    });
                 })
             }
             "commandlog-request-larger-than" => {

@@ -632,6 +632,11 @@ impl Store {
         }
 
         self.mark_all_watched();
+
+        if let Some(hot) = &mut self.hot_keys {
+            hot.clear();
+        }
+
         self.tell_all_trackers();
 
         // As one, so that a crash halfway leaves the old data, and not a part of

@@ -14,6 +14,7 @@ mod dispatch;
 mod election;
 mod event_loop;
 mod failover;
+pub mod hotkeys;
 mod notify;
 mod pause;
 mod pubsub;
@@ -94,6 +95,8 @@ pub struct Config {
     pub slower_than: Option<Duration>,
     /// Slow commands remembered.
     pub slowlog_max: usize,
+    /// What `HOTKEYS` tells of.
+    pub hot_keys: hotkeys::Settings,
     /// Bytes from which a command is logged for what it was sent with; `None`
     /// turns the log off.
     pub request_larger_than: Option<u64>,
@@ -152,6 +155,7 @@ impl Default for Config {
             prefetch_from: 200_000,
             slower_than: Some(Duration::from_millis(10)),
             slowlog_max: 128,
+            hot_keys: hotkeys::Settings::default(),
             request_larger_than: Some(1024 * 1024),
             large_request_max: 128,
             reply_larger_than: Some(1024 * 1024),
@@ -197,6 +201,8 @@ pub struct Store {
     pub aof: Option<Aof>,
     /// Current settings.
     pub config: Config,
+    /// `None` while they are not counted.
+    hot_keys: Option<hotkeys::HotKeys>,
     /// What may have to go next.
     eviction: eviction::Pool,
     /// Users and their rules.
@@ -277,6 +283,7 @@ impl Store {
         Self {
             dbs: Databases::default(),
             aof: None,
+            hot_keys: hotkeys::HotKeys::new(config.hot_keys, None),
             config,
             eviction: eviction::Pool::default(),
             acl,
@@ -555,6 +562,11 @@ impl Store {
     fn cron(&mut self) -> io::Result<()> {
         let now = now_ms();
         self.stats.rate.look(now, self.stats.commands);
+
+        if let Some(hot) = &mut self.hot_keys {
+            hot.turn();
+        }
+
         self.stats.peak_memory = self.stats.peak_memory.max(self.used_memory());
 
         if !self.is_replica() && !self.is_paused() {

@@ -60,6 +60,7 @@ impl Store {
                 ])
             }
             ServerCmd::Slowlog => self.slowlog(args),
+            ServerCmd::Hotkeys => self.hot_keys_command(args),
             ServerCmd::Commandlog => self.commandlog(args),
             ServerCmd::Latency => self.latency(args),
             ServerCmd::Monitor => {

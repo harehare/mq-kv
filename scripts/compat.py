@@ -594,6 +594,20 @@ MULTI
 EXEC FOO
 EXEC XX xs
 DEL xs xz xh
+HOTKEYS GET
+HOTKEYS RESET
+HOTKEYS GET x
+HOTKEYS NOPE
+HOTKEYS
+CONFIG GET hotkeys-top-k
+CONFIG SET hotkeys-top-k 1001
+CONFIG SET hotkeys-top-k -1
+CONFIG SET hotkeys-sampling-percentage 0
+CONFIG SET hotkeys-sampling-percentage 101
+CONFIG SET hotkeys-window-seconds 301
+CONFIG SET hotkeys-top-k 5
+HOTKEYS GET
+CONFIG SET hotkeys-top-k 0
 ACL SETUSER cu off reset ~* +@string -@write +@geo
 ACL DRYRUN cu GET a
 ACL DRYRUN cu SET a 1

@@ -607,3 +607,52 @@ fn connections_are_told_apart_by_state_and_library() {
             .starts_with('-')
     );
 }
+
+#[test]
+fn the_keys_used_most_are_told() {
+    let addr = start(Config::default);
+    let mut client = Client::new(addr);
+    // Off, unless asked for.
+    client.run("GET hot");
+    assert_eq!(client.run("HOTKEYS GET"), "[]");
+    assert!(client.run("CONFIG SET hotkeys-top-k 1001").starts_with('-'));
+    assert!(
+        client
+            .run("CONFIG SET hotkeys-sampling-percentage 0")
+            .starts_with('-')
+    );
+    assert!(
+        client
+            .run("CONFIG SET hotkeys-window-seconds 0")
+            .starts_with('-')
+    );
+    client.run("CONFIG SET hotkeys-sampling-percentage 100 hotkeys-top-k 2");
+    client.run("SELECT 3");
+
+    // Until a whole window of this is over.
+    let mut found = String::new();
+
+    for round in 0..4000 {
+        client.run("GET hot");
+        client.run("SET hot v");
+        client.run(r#"MQ.EVAL kv_call("GET",["warm"]) 1 warm"#);
+        client.run("OBJECT ENCODING watched");
+        client.run(&format!("GET cold{round}"));
+        std::thread::sleep(Duration::from_millis(1));
+        found = client.run("HOTKEYS GET");
+
+        if found.contains("warm") {
+            break;
+        }
+    }
+
+    let (hot, warm) = (found.find("hot db :3 qps"), found.find("warm db :3 qps"));
+    assert!(hot.is_some() && hot < warm, "{found}");
+    assert_eq!(found.matches("qps").count(), 2, "{found}");
+
+    client.run("FLUSHDB");
+    assert_eq!(client.run("HOTKEYS GET"), "[]");
+    client.run("CONFIG SET hotkeys-top-k 0");
+    assert_eq!(client.run("HOTKEYS GET"), "[]");
+    assert_eq!(client.run("HOTKEYS RESET"), "+OK");
+}

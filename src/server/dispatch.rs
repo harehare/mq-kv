@@ -434,6 +434,11 @@ impl Store {
                 call.logged.clone(),
             );
             self.stats.count(&call.spec, 0);
+
+            if let Some(hot) = &mut self.hot_keys {
+                hot.note(db, &call.spec, &call.args, &call.reply);
+            }
+
             self.show_to_monitors(id, &call.spec, &call.args);
             self.tell_changes(call.logged.end);
             self.remember_reads(id, &call.spec, &call.args);
@@ -460,6 +465,11 @@ impl Store {
         let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, spec.command, args);
         // What a replica is told to run does not count.
         self.dbs[db].lookups.counting = false;
+
+        if let Some(hot) = &mut self.hot_keys {
+            hot.note(db, spec, args, &reply);
+        }
+
         self.notify(db, spec.command, args, &reply, from);
         self.drain_log();
         reply

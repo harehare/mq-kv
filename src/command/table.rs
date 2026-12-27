@@ -482,6 +482,7 @@ commands! {
         Info = "INFO": admin(-1),
         Time = "TIME": connection(1),
         Slowlog = "SLOWLOG": admin(-2),
+        Hotkeys = "HOTKEYS": admin(-2),
         Commandlog = "COMMANDLOG": admin(-2),
         Latency = "LATENCY": admin(-2),
         Monitor = "MONITOR": admin(1),
