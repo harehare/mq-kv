@@ -3,7 +3,7 @@
 
 use super::Side;
 use super::keys::CopyArgs;
-use super::table::{Command, GroupVerb, KeyCmd, Spec};
+use super::table::{BitCmd, Command, GeoCmd, GroupVerb, HllCmd, KeyCmd, SetCmd, Spec, ZSetCmd};
 use crate::db::{Bytes, DbIndex};
 use crate::recall::NoteId;
 use crate::resp::Args;
@@ -78,6 +78,37 @@ impl Logged {
                     destination.0 = to;
                 }
             }
+            _ => {}
+        }
+
+        keys
+    }
+}
+
+impl Logged {
+    /// Those of `keys` that may differ after it: not what it only reads.
+    pub(crate) fn changed_keys<'a>(&'a self, spec: &Spec) -> Vec<(DbIndex, &'a [u8])> {
+        let mut keys = self.keys(spec);
+
+        match spec.command {
+            // The source comes first.
+            Command::Keys(KeyCmd::Copy) => {
+                keys.drain(..keys.len().min(1));
+            }
+            // The sources come after, also where `STORE` is an option.
+            Command::Geo(GeoCmd::Georadius | GeoCmd::Georadiusbymember) | Command::Sort(_) => {
+                keys.truncate(1);
+            }
+            Command::Set(SetCmd::Sunionstore | SetCmd::Sinterstore | SetCmd::Sdiffstore)
+            | Command::ZSet(
+                ZSetCmd::Zunionstore
+                | ZSetCmd::Zinterstore
+                | ZSetCmd::Zdiffstore
+                | ZSetCmd::Zrangestore,
+            )
+            | Command::Geo(GeoCmd::Geosearchstore)
+            | Command::Bitmap(BitCmd::Bitop)
+            | Command::Hll(HllCmd::Pfmerge) => keys.truncate(1),
             _ => {}
         }
 

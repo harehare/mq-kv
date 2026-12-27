@@ -58,7 +58,7 @@ impl Blocking {
             return;
         }
 
-        for (db, key) in command.keys(spec) {
+        for (db, key) in command.changed_keys(spec) {
             if self.waiting.contains_key(key) {
                 self.ready.push_back((db, key.to_vec()));
             }

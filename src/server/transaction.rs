@@ -291,7 +291,7 @@ impl Store {
             // Recording that a note was read changes nothing a client can see.
             Command::Memory(MemoryCmd::Touch) => {}
             _ => {
-                for (db, key) in command.keys(spec) {
+                for (db, key) in command.changed_keys(spec) {
                     for id in self.watchers.get(key).into_iter().flatten() {
                         if let Some(session) = self.sessions.get_mut(id)
                             && session.watches(db, key)

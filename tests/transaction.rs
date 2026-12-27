@@ -123,3 +123,39 @@ fn the_log_keeps_a_transaction_whole() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A key that a command only reads is not changed by it.
+#[test]
+fn watch_does_not_mind_a_key_being_copied() {
+    let addr = start(Config::default);
+    let (mut watcher, mut writer) = (Client::new(addr), Client::new(addr));
+
+    for command in [
+        "COPY s d REPLACE",
+        "SUNIONSTORE d s",
+        "SINTERSTORE d s s",
+        "SDIFFSTORE d s none",
+        "ZUNIONSTORE d 1 s",
+        "ZRANGESTORE d z 0 -1",
+        "BITOP NOT d t",
+        "PFMERGE d p",
+        "GEOSEARCHSTORE d g FROMLONLAT 0 0 BYRADIUS 9 km",
+        "GEORADIUS g 0 0 9 km STORE d",
+        "SORT s ALPHA STORE d",
+    ] {
+        writer.run("FLUSHALL");
+        writer.run("SADD s a");
+        writer.run("ZADD z 1 a");
+        writer.run("SET t v");
+        writer.run("PFADD p a");
+        writer.run("GEOADD g 0 0 a");
+
+        for (watched, reply) in [("s z t p g", "[+PONG]"), ("d", "*-1")] {
+            watcher.run(&format!("WATCH {watched}"));
+            assert!(!writer.run(command).starts_with('-'), "{command}");
+            watcher.run("MULTI");
+            watcher.run("PING");
+            assert_eq!(watcher.run("EXEC"), reply, "{command}, {watched}");
+        }
+    }
+}
