@@ -153,3 +153,142 @@ fn renewer() -> impl FnMut(&Object) -> Option<Object> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::*;
+    use crate::db::{Hash, Value};
+    use crate::dict::Dict;
+    use crate::eviction::Access;
+
+    /// What a value is to hold, kept in the plainest way.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Model {
+        Text(Vec<u8>),
+        Fields(BTreeMap<Vec<u8>, Vec<u8>>),
+        Ranked(BTreeMap<Vec<u8>, u32>),
+    }
+
+    fn read(object: &Object) -> Model {
+        match &object.value {
+            Value::Str(s) => Model::Text(s.to_vec()),
+            Value::Hash(h) => {
+                Model::Fields(h.iter().map(|(f, v)| (f.to_vec(), v.to_vec())).collect())
+            }
+            Value::ZSet(z) => {
+                // Goes through the pointers from ranks to members.
+                let all: Vec<_> = z.range(0, z.len()).collect();
+                assert!(all.is_sorted_by(|a, b| (a.1, a.0) < (b.1, b.0)));
+                Model::Ranked(all.iter().map(|(m, s)| (m.to_vec(), *s as u32)).collect())
+            }
+            _ => unreachable!("no other type is put in"),
+        }
+    }
+
+    #[test]
+    fn repacking_between_changes_loses_nothing() {
+        // `cargo miri test` runs some of this as well, which is very slow there.
+        let steps = if cfg!(miri) { 36 } else { 1500 };
+        let mut state = 1_u64;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut dict: Dict<Object> = Dict::new();
+        let mut model: HashMap<Vec<u8>, Model> = HashMap::new();
+        let mut repacked_while_growing = 0;
+
+        for step in 0..steps {
+            // Grows and shrinks in turns, so that tables are resized both ways.
+            let shrinking = step / (steps / 6) % 2 == 1;
+            let key = format!("key:{}", random(steps / 12)).into_bytes();
+            let part = format!("part:{}", random(300)).into_bytes();
+
+            match random(if shrinking { 20 } else { 10 }) {
+                0..=1 => {
+                    let text = vec![b'x'; random(300) as usize];
+                    let value = Value::Str(text.as_slice().into());
+                    let access = Access::new(0);
+                    dict.insert(&key, Object { value, access });
+                    model.insert(key, Model::Text(text));
+                }
+                2..=8 => {
+                    if !model.contains_key(&key) {
+                        let (value, plain) = if random(2) == 0 {
+                            (Value::Hash(Hash::default()), Model::Fields(BTreeMap::new()))
+                        } else {
+                            (
+                                Value::ZSet(Default::default()),
+                                Model::Ranked(BTreeMap::new()),
+                            )
+                        };
+                        let access = Access::new(0);
+                        dict.insert(&key, Object { value, access });
+                        model.insert(key.clone(), plain);
+                    }
+
+                    let object = dict.get_mut(&key).unwrap();
+
+                    match (&mut object.value, model.get_mut(&key).unwrap()) {
+                        // Enough at times to be no longer packed.
+                        (Value::Hash(hash), Model::Fields(fields)) => {
+                            for n in 0..random(60) {
+                                let field = format!("{n}").into_bytes();
+                                hash.insert(&field, &part);
+                                fields.insert(field, part.clone());
+                            }
+                            hash.remove(b"3");
+                            fields.remove(&b"3"[..]);
+                        }
+                        (Value::ZSet(set), Model::Ranked(members)) => {
+                            for n in 0..random(200) {
+                                let member = format!("{n}").into_bytes();
+                                let score = random(50) as u32;
+                                set.insert(&member, score.into());
+                                members.insert(member, score);
+                            }
+                            set.remove(b"3");
+                            members.remove(&b"3"[..]);
+                        }
+                        (Value::Str(text), Model::Text(bytes)) => {
+                            text.edit(|t| t.extend_from_slice(&part));
+                            bytes.extend_from_slice(&part);
+                        }
+                        _ => unreachable!("both were changed alike"),
+                    }
+                }
+                _ => {
+                    let removed = dict.remove(&key).as_ref().map(read);
+                    assert_eq!(removed, model.remove(&key));
+                }
+            }
+
+            if step % 7 == 0 {
+                repacked_while_growing += u32::from(dict.is_rehashing());
+                let mut old = Leftovers::default();
+                dict.repack(renewer(), &mut old);
+
+                // Used while the old allocations are there still, too.
+                if step % 2 == 0 {
+                    drop(old);
+                    dict.rehash_step(3);
+                } else {
+                    dict.rehash_step(3);
+                    drop(old);
+                }
+            }
+
+            if step % (steps / 30) == 0 {
+                assert_eq!(dict.len(), model.len());
+                let held = dict.iter().map(|(k, o)| (k.to_vec(), read(o)));
+                assert_eq!(held.collect::<HashMap<_, _>>(), model);
+            }
+        }
+
+        assert!(cfg!(miri) || repacked_while_growing > 0);
+    }
+}
