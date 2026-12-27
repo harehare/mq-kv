@@ -233,6 +233,11 @@ impl Spec {
         }
     }
 
+    /// Whether any of its arguments may be a key.
+    pub fn takes_keys(&self) -> bool {
+        !matches!(self.keys, Keys::None)
+    }
+
     /// The number of arguments, as `COMMAND` gives it: negative for at least.
     pub fn arity(&self) -> i64 {
         self.arity.into()
@@ -929,9 +934,14 @@ impl Command {
     /// The subcommands it takes, in upper case; empty if it takes none.
     pub fn subcommands(self) -> &'static [&'static str] {
         match self {
-            Self::Connection(ConnectionCmd::Command) => {
-                &["COUNT", "DOCS", "GETKEYS", "INFO", "LIST"]
-            }
+            Self::Connection(ConnectionCmd::Command) => &[
+                "COUNT",
+                "DOCS",
+                "GETKEYS",
+                "GETKEYSANDFLAGS",
+                "INFO",
+                "LIST",
+            ],
             Self::Connection(ConnectionCmd::Cluster) => &["KEYSLOT"],
             Self::Server(ServerCmd::Client) => &[
                 "CACHING",

@@ -851,3 +851,34 @@ fn every_subcommand_listed_is_known() {
         }
     }
 }
+
+#[test]
+fn commands_are_described() {
+    let mut client = Client::new(start(Config::default));
+    let get = client.run("COMMAND DOCS GET nope");
+    assert!(
+        get.starts_with("[get [summary Tells the string. group string"),
+        "{get}"
+    );
+    assert!(get.contains("name key type key"), "{get}");
+    assert!(
+        client
+            .run("COMMAND DOCS md.append")
+            .contains("group markdown")
+    );
+    let config = client.run("COMMAND DOCS config");
+    assert!(
+        config.contains("subcommands [config|get [summary"),
+        "{config}"
+    );
+    assert!(
+        client
+            .run("COMMAND DOCS CONFIG|SET")
+            .starts_with("[config|set [")
+    );
+    assert_eq!(client.run("COMMAND DOCS config|nope"), "[]");
+    assert_eq!(
+        client.run("COMMAND GETKEYSANDFLAGS MEM.ADD notes text"),
+        "[[notes [+RW +insert]]]"
+    );
+}

@@ -2,7 +2,7 @@
 
 use super::table::KeyPositions;
 use super::table::{self, Category, ConnectionCmd, Spec};
-use super::{Error, Result};
+use super::{Error, Result, docs};
 use crate::db::Bytes;
 use crate::glob;
 use crate::resp::Reply;
@@ -90,7 +90,7 @@ fn info(spec: &Spec) -> Reply {
     ])
 }
 
-/// `COMMAND [COUNT | LIST | INFO | GETKEYS | DOCS]`
+/// `COMMAND [COUNT | LIST | INFO | GETKEYS | GETKEYSANDFLAGS | DOCS]`
 fn introspect(args: &[Bytes]) -> Result {
     let Some(sub) = args.get(1) else {
         return Ok(Reply::Array(table::COMMANDS.iter().map(info).collect()));
@@ -135,32 +135,43 @@ fn introspect(args: &[Bytes]) -> Result {
             };
             Ok(Reply::Array(found.iter().map(|n| text(n)).collect()))
         }
-        // There are none to give, which clients take well.
-        (b"DOCS", _) => Ok(Reply::Map(Vec::new())),
-        (b"GETKEYS", command @ [name, ..]) => {
-            let spec = table::lookup(name).ok_or(Error::Other("ERR Invalid command specified"))?;
-
-            if !spec.accepts(command.len()) {
-                return Err(Error::Other(
-                    "ERR Invalid number of arguments specified for command",
-                ));
-            }
-
-            let keys: Vec<Reply> = spec
-                .keys(command)
-                .map(|key| Reply::Bulk(key.to_vec()))
-                .collect();
-
-            if keys.is_empty() {
-                return Err(Error::Other("ERR The command has no key arguments"));
-            }
-
-            Ok(Reply::Array(keys))
+        (b"DOCS", names) => Ok(docs::reply(names)),
+        (b"GETKEYS", command @ [_, ..]) => {
+            let keys = keys_in(command)?.into_iter();
+            Ok(Reply::Array(
+                keys.map(|(key, _)| Reply::Bulk(key.to_vec())).collect(),
+            ))
+        }
+        (b"GETKEYSANDFLAGS", command @ [_, ..]) => {
+            let keys = keys_in(command)?.into_iter().map(|(key, uses)| {
+                let uses = uses.split_whitespace().map(Reply::Simple).collect();
+                Reply::Array(vec![Reply::Bulk(key.to_vec()), Reply::Set(uses)])
+            });
+            Ok(Reply::Array(keys.collect()))
         }
         _ => Err(Error::Other(
             "ERR unknown COMMAND subcommand or wrong number of arguments",
         )),
     }
+}
+
+/// The keys in a command, which is not run, and how it would use them.
+fn keys_in(command: &[Bytes]) -> std::result::Result<Vec<(&[u8], &'static str)>, Error> {
+    let spec = table::lookup(&command[0]).ok_or(Error::Other("ERR Invalid command specified"))?;
+
+    if !spec.accepts(command.len()) {
+        return Err(Error::Other(
+            "ERR Invalid number of arguments specified for command",
+        ));
+    }
+
+    let keys = docs::keys_used(spec, command);
+
+    if keys.is_empty() {
+        return Err(Error::Other("ERR The command has no key arguments"));
+    }
+
+    Ok(keys)
 }
 
 /// The server switches the protocol and fills in `proto`.

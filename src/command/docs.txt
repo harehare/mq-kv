@@ -1,0 +1,379 @@
+# What `COMMAND DOCS` tells of each command, a line each: its syntax, what it does
+# and, if it takes keys, how it uses them: the first, the second and so on, with
+# the last for all that follow.
+#
+# `[a]` may be left out, `<a | b>` is a choice, `{a b}` belongs together and
+# `a...` may be repeated. Words in capitals are sent as they are. `name:type`
+# gives a type that does not follow from the name.
+
+# Connection
+PING [message] # Replies PONG, or the message it is given.
+ECHO message # Replies the message.
+HELLO [protover:integer [AUTH username password] [SETNAME clientname]] # Switches the protocol, and may log in and name the connection.
+AUTH [username] password # Logs in.
+QUIT # Closes the connection.
+RESET # Returns the connection to how it was when it was opened.
+SELECT index:integer # Changes the database of the connection.
+COMMAND # Describes every command.
+COMMAND COUNT # Counts the commands.
+COMMAND DOCS [command-name]... # Tells what commands do and what they take.
+COMMAND GETKEYS command [arg]... # Finds the keys in a command.
+COMMAND GETKEYSANDFLAGS command [arg]... # Finds the keys in a command, and how it uses them.
+COMMAND INFO [command-name]... # Describes some of the commands, or all.
+COMMAND LIST [FILTERBY <MODULE module-name | ACLCAT category | PATTERN pattern>] # Lists the names of commands.
+CLUSTER # Answers what clients made for clusters ask.
+CLUSTER KEYSLOT key:string # Computes the hash slot of a key.
+ASKING # Only of use in a cluster, which this is not.
+READONLY # Does nothing, as a replica may always be read.
+READWRITE # Does nothing, as a replica may always be read.
+
+# Server
+CLIENT # Manages connections.
+CLIENT CACHING <YES | NO> # Says whether the next command's keys are to be tracked.
+CLIENT CAPA capability... # Says what the client is capable of.
+CLIENT GETNAME # Tells the name of the connection.
+CLIENT GETREDIR # Tells which connection hears of changed keys.
+CLIENT ID # Tells the number of the connection.
+CLIENT INFO # Describes the connection.
+CLIENT KILL <ip:port | {<ID client-id:integer... | TYPE <NORMAL | MASTER | PRIMARY | SLAVE | REPLICA | PUBSUB> | USER username | ADDR ip:port | LADDR ip:port | SKIPME <YES | NO> | MAXAGE maxage:integer>}...> # Closes the connections that match every filter.
+CLIENT LIST [TYPE <NORMAL | MASTER | REPLICA | PUBSUB>] [ID client-id:integer...] [USER username] [ADDR ip:port] [LADDR ip:port] [SKIPME <YES | NO>] [MAXAGE maxage:integer] [NAME name] [IDLE idle:integer] [FLAGS flags] [LIB-NAME lib-name] [LIB-VER lib-ver] [DB db:integer] [CAPA capa] [IP ip] # Describes the connections that match every filter, each of which may start with NOT-.
+CLIENT NO-EVICT <ON | OFF> # Is taken for the sake of clients; no connection is closed to save memory.
+CLIENT NO-TOUCH <ON | OFF> # Says whether reading keys counts as using them.
+CLIENT PAUSE timeout:integer [WRITE | ALL] # Holds up the commands of clients for a while.
+CLIENT REPLY <ON | OFF | SKIP> # Turns the replies to the connection on or off.
+CLIENT SETINFO <LIB-NAME libname | LIB-VER libver> # Tells the server which library the client uses.
+CLIENT SETNAME connection-name # Names the connection.
+CLIENT TRACKING <ON | OFF> [REDIRECT client-id:integer] [PREFIX prefix]... [BCAST] [OPTIN] [OPTOUT] [NOLOOP] # Has the server tell of keys that change after they were read.
+CLIENT TRACKINGINFO # Tells how the connection tracks keys.
+CLIENT UNBLOCK client-id:integer [TIMEOUT | ERROR] # Ends the waiting of another connection.
+CLIENT UNPAUSE # Ends CLIENT PAUSE.
+ACL # Manages users and what they may do.
+ACL CAT [category] # Lists the categories of commands, or the commands in one.
+ACL DELUSER username... # Deletes users and closes their connections.
+ACL DRYRUN username command [arg]... # Tells whether a user could run a command.
+ACL GENPASS [bits:integer] # Makes up a password.
+ACL GETUSER username # Tells the rules of a user.
+ACL HELP # Lists the subcommands.
+ACL LIST # Lists the users with their rules, as in the ACL file.
+ACL LOAD # Reads the users from the ACL file.
+ACL LOG [count:integer | RESET] # Tells what was refused lately, or forgets it.
+ACL SAVE # Writes the users to the ACL file.
+ACL SETUSER username [rule]... # Creates a user, or changes its rules.
+ACL USERS # Lists the names of the users.
+ACL WHOAMI # Tells the user of the connection.
+CONFIG # Manages the settings.
+CONFIG GET parameter... # Tells the settings that match the patterns.
+CONFIG RESETSTAT # Starts the statistics over.
+CONFIG SET {parameter value}... # Changes settings, all of them or none.
+INFO [section]... # Tells about the server and its statistics.
+TIME # Tells the server's time.
+SLOWLOG # Manages the log of slow commands.
+SLOWLOG GET [count:integer] # Tells the latest slow commands.
+SLOWLOG LEN # Counts the slow commands kept.
+SLOWLOG RESET # Forgets the slow commands.
+HOTKEYS # Tells which keys are used most.
+HOTKEYS GET # Tells the keys used most in the last window, and how often a second.
+HOTKEYS HELP # Lists the subcommands.
+HOTKEYS RESET # Starts counting over.
+COMMANDLOG # Manages the logs of commands that were slow or large.
+COMMANDLOG GET count:integer <SLOW | LARGE-REQUEST | LARGE-REPLY> # Tells the latest commands in a log.
+COMMANDLOG LEN <SLOW | LARGE-REQUEST | LARGE-REPLY> # Counts the commands in a log.
+COMMANDLOG RESET <SLOW | LARGE-REQUEST | LARGE-REPLY> # Empties a log.
+LATENCY # Tells what held up the server.
+LATENCY HISTORY event # Tells the latest delays of one kind.
+LATENCY LATEST # Tells the latest and the longest delay of each kind.
+LATENCY RESET [event]... # Forgets the delays, of some kinds or of all.
+MONITOR # Shows every command that the server runs.
+SAVE # Writes a snapshot, while everyone waits.
+BGSAVE [SCHEDULE | CANCEL] # Writes a snapshot in the background.
+LASTSAVE # Tells when a snapshot was last written.
+MODULE # Is there for the sake of clients; there are no modules.
+MODULE LIST # Lists no modules.
+BGREWRITEAOF # Rewrites the append-only file in the background.
+REPLICAOF <host port:integer | NO ONE> # Makes the server a replica of another, or a primary.
+SLAVEOF <host port:integer | NO ONE> # Is the old name of REPLICAOF.
+FAILOVER [TO host port:integer [FORCE]] [ABORT] [TIMEOUT milliseconds:integer] # Hands over to a replica.
+SHUTDOWN [[NOSAVE | SAVE] [NOW] [FORCE] | ABORT] # Stops the server.
+ROLE # Tells whether the server is a primary or a replica, and of whom.
+SYNC [term:integer [member [history offset:integer [port:integer [FAILOVER | FORCE]]]]] # Is how a replica asks for the data; not for clients.
+VOTE term:integer candidate data-term:integer offset:integer <SOUNDING | VOTE> # Is how a server asks another to elect it; not for clients.
+LEADER term:integer address # Is how a primary tells others that it was elected; not for clients.
+WAIT numreplicas:integer timeout:integer # Waits until replicas have what the connection wrote.
+WAITAOF numlocal:integer numreplicas:integer timeout:integer # Waits until what the connection wrote is on disk.
+
+# Pub/Sub
+SUBSCRIBE channel... # Listens to channels.
+UNSUBSCRIBE [channel]... # Stops listening to channels, or to all.
+PSUBSCRIBE pattern... # Listens to every channel that matches a pattern.
+PUNSUBSCRIBE [pattern]... # Stops listening to patterns, or to all.
+PUBLISH channel message # Sends a message to a channel.
+PUBSUB # Tells about channels.
+PUBSUB CHANNELS [pattern] # Lists the channels that someone listens to.
+PUBSUB NUMPAT # Counts the patterns that someone listens to.
+PUBSUB NUMSUB [channel]... # Counts who listens to each channel.
+PUBSUB SHARDCHANNELS [pattern] # Lists the shard channels that someone listens to.
+PUBSUB SHARDNUMSUB [shardchannel]... # Counts who listens to each shard channel.
+SSUBSCRIBE shardchannel... # Listens to shard channels.
+SUNSUBSCRIBE [shardchannel]... # Stops listening to shard channels, or to all.
+SPUBLISH shardchannel message # Sends a message to a shard channel.
+
+# Transactions
+MULTI # Starts a transaction: what follows is queued.
+EXEC [IFEQ key value | IFNE key value | NX nonexisting-key | XX existing-key]... # Runs what was queued, if every condition holds. # RO access
+DISCARD # Drops what was queued.
+WATCH key... # Has the next EXEC do nothing if one of the keys changes before. # RO
+UNWATCH # Forgets the watched keys.
+
+# Keys
+DEL key... # Deletes keys. # RM delete
+UNLINK key... # Deletes keys. # RM delete
+EXISTS key... # Counts how many of the keys exist. # RO
+TOUCH key... # Marks keys as used, and counts those that exist. # RO
+TYPE key # Tells the type of a value. # RO
+DBSIZE # Counts the keys of the database.
+FLUSHDB [ASYNC | SYNC] # Deletes every key of the database.
+MOVE key db:integer [REPLACE] # Moves a key to another database. # RW access update
+SWAPDB index1:integer index2:integer # Swaps two databases.
+FLUSHALL [ASYNC | SYNC] # Deletes every key of every database.
+KEYS pattern # Lists the keys that match a pattern, while everyone waits.
+SCAN cursor:integer [MATCH pattern] [COUNT count:integer] [TYPE type] # Lists keys a few at a time.
+RENAME key newkey # Renames a key, in place of any that has the new name. # RW access delete; OW update
+RENAMENX key newkey # Renames a key, unless the new name is taken. # RW access delete; OW insert
+EXPIRE key seconds:integer [NX | [XX] [GT | LT]] # Sets how many seconds a key has left. # RW update
+PEXPIRE key milliseconds:integer [NX | [XX] [GT | LT]] # Sets how many milliseconds a key has left. # RW update
+EXPIREAT key unix-time-seconds [NX | [XX] [GT | LT]] # Sets the time, in seconds, at which a key expires. # RW update
+PEXPIREAT key unix-time-milliseconds [NX | [XX] [GT | LT]] # Sets the time, in milliseconds, at which a key expires. # RW update
+PERSIST key # Lets a key live for ever. # RW update
+TTL key # Tells how many seconds a key has left. # RO access
+PTTL key # Tells how many milliseconds a key has left. # RO access
+EXPIRETIME key # Tells the time, in seconds, at which a key expires. # RO access
+PEXPIRETIME key # Tells the time, in milliseconds, at which a key expires. # RO access
+RANDOMKEY # Picks a key at random.
+COPY source destination [DB destination-db:integer] [REPLACE] # Copies a value to another key. # RO access; OW update
+DUMP key # Tells a value in the form that RESTORE takes. # RO access
+RESTORE key ttl:integer serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds:integer | FREQ frequency:integer] # Creates a key from what DUMP told. # OW update
+
+# Strings
+GET key # Tells the string. # RO access
+SET key value [NX | XX | IFEQ comparison-value | IFNE comparison-not-equal] [GET] [EX seconds:integer | PX milliseconds:integer | EXAT unix-time-seconds | PXAT unix-time-milliseconds | KEEPTTL] # Sets the string, whatever the key held before. # OW update
+SETNX key value # Sets the string, unless the key exists. # OW insert
+SETEX key seconds:integer value # Sets the string and how many seconds it has left. # OW update
+PSETEX key milliseconds:integer value # Sets the string and how many milliseconds it has left. # OW update
+GETSET key value # Sets the string, and tells the one before. # RW access update
+GETDEL key # Tells the string and deletes it. # RW access delete
+GETRANGE key start:integer end:integer # Tells a part of the string. # RO access
+SETRANGE key offset:integer value # Overwrites a part of the string. # RW update
+MGET key... # Tells the strings of several keys. # RO access
+MSET {key value}... # Sets several strings at once. # OW update
+INCR key # Adds one to a number. # RW access update
+DECR key # Takes one from a number. # RW access update
+INCRBY key increment:integer # Adds to a number. # RW access update
+DECRBY key decrement:integer # Takes from a number. # RW access update
+APPEND key value # Adds to the end of the string. # RW insert
+STRLEN key # Tells how long the string is. # RO
+MSETNX {key value}... # Sets several strings, unless one of the keys exists. # OW insert
+MSETEX numkeys:integer {key value}... [NX | XX] [EX seconds:integer | PX milliseconds:integer | EXAT unix-time-seconds | PXAT unix-time-milliseconds | KEEPTTL] # Sets several strings and when they expire. # OW update
+SUBSTR key start:integer end:integer # Is the old name of GETRANGE. # RO access
+GETEX key [EX seconds:integer | PX milliseconds:integer | EXAT unix-time-seconds | PXAT unix-time-milliseconds | PERSIST] # Tells the string, and may change when it expires. # RW access update
+LCS key1 key2 [LEN | IDX] [MINMATCHLEN min-match-len:integer] [WITHMATCHLEN] # Finds the longest common subsequence of two strings. # RO access
+DELEX key {<IFEQ | IFNE> value} # Deletes the key if its string is, or is not, the given one. # RM delete
+INCREX key [NX | XX] [EX ex:integer | PX px:integer | EXAT unix-time-seconds | PXAT unix-time-milliseconds | PERSIST] [ENX] [BYINT integer:integer | BYFLOAT float:double] [LBOUND lowerbound] [UBOUND upperbound] [SATURATE] # Adds to a number within bounds, and may set when it expires. # RW access update
+DELIFEQ key value # Deletes the key if its string is the given one. # RM delete
+INCRBYFLOAT key increment:double # Adds a number that may have a fraction. # RW access update
+
+# Hashes
+HSET key {field value}... # Sets fields. # RW update
+HSETNX key field value # Sets a field, unless it exists. # RW insert
+HMSET key {field value}... # Is the old name of HSET. # RW update
+HGETDEL key {FIELDS numfields:integer field...} # Tells the values of fields and deletes them. # RW access delete
+HGET key field # Tells the value of a field. # RO access
+HMGET key field... # Tells the values of several fields. # RO access
+HDEL key field... # Deletes fields. # RW delete
+HGETALL key # Tells every field and its value. # RO access
+HLEN key # Counts the fields. # RO
+HSTRLEN key field # Tells how long the value of a field is. # RO
+HEXISTS key field # Tells whether a field exists. # RO
+HKEYS key # Lists the fields. # RO access
+HVALS key # Lists the values. # RO access
+HINCRBY key field increment:integer # Adds to the number in a field. # RW access update
+HSCAN key cursor:integer [MATCH pattern] [COUNT count:integer] [NOVALUES] # Lists fields a few at a time. # RO access
+HRANDFIELD key [count:integer [WITHVALUES]] # Picks fields at random. # RO access
+HEXPIRE key seconds:integer [NX | [XX] [GT | LT]] {FIELDS numfields:integer field...} # Sets how many seconds fields have left. # RW update
+HPEXPIRE key milliseconds:integer [NX | [XX] [GT | LT]] {FIELDS numfields:integer field...} # Sets how many milliseconds fields have left. # RW update
+HEXPIREAT key unix-time-seconds [NX | [XX] [GT | LT]] {FIELDS numfields:integer field...} # Sets the time, in seconds, at which fields expire. # RW update
+HPEXPIREAT key unix-time-milliseconds [NX | [XX] [GT | LT]] {FIELDS numfields:integer field...} # Sets the time, in milliseconds, at which fields expire. # RW update
+HTTL key {FIELDS numfields:integer field...} # Tells how many seconds fields have left. # RO access
+HPTTL key {FIELDS numfields:integer field...} # Tells how many milliseconds fields have left. # RO access
+HEXPIRETIME key {FIELDS numfields:integer field...} # Tells the time, in seconds, at which fields expire. # RO access
+HPEXPIRETIME key {FIELDS numfields:integer field...} # Tells the time, in milliseconds, at which fields expire. # RO access
+HPERSIST key {FIELDS numfields:integer field...} # Lets fields live for ever. # RW update
+HSETEX key [NX | XX] [FNX | FXX] [EX seconds:integer | PX milliseconds:integer | EXAT unix-time-seconds | PXAT unix-time-milliseconds | KEEPTTL] {FIELDS numfields:integer {field value}...} # Sets fields and when they expire. # RW insert
+HGETEX key [EX seconds:integer | PX milliseconds:integer | EXAT unix-time-seconds | PXAT unix-time-milliseconds | PERSIST] {FIELDS numfields:integer field...} # Tells the values of fields, and may change when they expire. # RW access update
+HINCRBYFLOAT key field increment:double # Adds a number that may have a fraction to a field. # RW access update
+
+# Lists
+LPUSH key element... # Adds elements at the head. # RW insert
+RPUSH key element... # Adds elements at the tail. # RW insert
+LPOP key [count:integer] # Takes elements from the head. # RW access delete
+RPOP key [count:integer] # Takes elements from the tail. # RW access delete
+LLEN key # Counts the elements. # RO
+LPOS key element [RANK rank:integer] [COUNT num-matches:integer] [MAXLEN len:integer] # Finds where an element is. # RO access
+LRANGE key start:integer stop:integer # Tells a range of the elements. # RO access
+LINDEX key index:integer # Tells the element at a position. # RO access
+LSET key index:integer element # Replaces the element at a position. # RW update
+LREM key count:integer element # Removes elements that equal the given one. # RW delete
+LTRIM key start:integer stop:integer # Keeps only a range of the elements. # RW delete
+LPUSHX key element... # Adds elements at the head, if the list exists. # RW insert
+RPUSHX key element... # Adds elements at the tail, if the list exists. # RW insert
+LINSERT key <BEFORE | AFTER> pivot element # Adds an element before or after another. # RW insert
+LMOVE source destination <LEFT | RIGHT> <LEFT | RIGHT> # Moves an element from one list to another. # RW access delete; RW insert
+RPOPLPUSH source destination # Moves the last element of a list to the head of another. # RW access delete; RW insert
+BLPOP key... timeout:double # Takes an element from the head of the first list that has one, or waits. # RW access delete
+BRPOP key... timeout:double # Takes an element from the tail of the first list that has one, or waits. # RW access delete
+BLMOVE source destination <LEFT | RIGHT> <LEFT | RIGHT> timeout:double # Moves an element from one list to another, or waits for one. # RW access delete; RW insert
+BRPOPLPUSH source destination timeout:double # Moves the last element of a list to the head of another, or waits for one. # RW access delete; RW insert
+LMPOP numkeys:integer key... <LEFT | RIGHT> [COUNT count:integer] # Takes elements from the first list that has any. # RW access delete
+BLMPOP timeout:double numkeys:integer key... <LEFT | RIGHT> [COUNT count:integer] # Takes elements from the first list that has any, or waits. # RW access delete
+
+# Geo
+GEOADD key [NX | XX] [CH] {longitude:double latitude:double member}... # Adds places. # RW update
+GEOPOS key [member]... # Tells the longitude and latitude of places. # RO access
+GEOHASH key [member]... # Tells the geohashes of places. # RO access
+GEODIST key member1 member2 [M | KM | FT | MI] # Tells how far two places are apart. # RO access
+GEORADIUS key longitude:double latitude:double radius:double <M | KM | FT | MI> [WITHCOORD] [WITHDIST] [WITHHASH] [{COUNT count:integer} [ANY]] [ASC | DESC] [STORE key | STOREDIST key] # Finds the places around a point, and may store them. # RO access; OW update; OW update
+GEORADIUS_RO key longitude:double latitude:double radius:double <M | KM | FT | MI> [WITHCOORD] [WITHDIST] [WITHHASH] [{COUNT count:integer} [ANY]] [ASC | DESC] # Finds the places around a point. # RO access
+GEORADIUSBYMEMBER key member radius:double <M | KM | FT | MI> [WITHCOORD] [WITHDIST] [WITHHASH] [{COUNT count:integer} [ANY]] [ASC | DESC] [STORE key | STOREDIST key] # Finds the places around another, and may store them. # RO access; OW update; OW update
+GEORADIUSBYMEMBER_RO key member radius:double <M | KM | FT | MI> [WITHCOORD] [WITHDIST] [WITHHASH] [{COUNT count:integer} [ANY]] [ASC | DESC] # Finds the places around another. # RO access
+GEOSEARCH key [FROMMEMBER member | FROMLONLAT longitude:double latitude:double] <{BYRADIUS radius:double} <M | KM | FT | MI> | {BYBOX width:double} height:double <M | KM | FT | MI> | {BYPOLYGON num-vertices:integer} {longitude:double latitude:double}...> [ASC | DESC] [{COUNT count:integer} [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH] # Finds the places within a circle, a box or a polygon. # RO access
+GEOSEARCHSTORE destination source [FROMMEMBER member | FROMLONLAT longitude:double latitude:double] <{BYRADIUS radius:double} <M | KM | FT | MI> | {BYBOX width:double} height:double <M | KM | FT | MI> | {BYPOLYGON num-vertices:integer} {longitude:double latitude:double}...> [ASC | DESC] [{COUNT count:integer} [ANY]] [STOREDIST] # Stores the places within a circle, a box or a polygon. # OW update; RO access
+
+# HyperLogLog
+PFADD key [element]... # Counts elements in. # RW insert
+PFCOUNT key... # Estimates how many different elements were counted in. # RO access
+PFMERGE destkey [sourcekey]... # Merges counts into one. # RW access insert; RO access
+
+# Sets
+SADD key member... # Adds members. # RW insert
+SREM key member... # Removes members. # RW delete
+SPOP key [count:integer] # Takes members at random. # RW access delete
+SMEMBERS key # Lists the members. # RO access
+SISMEMBER key member [XX] # Tells whether something is a member. # RO
+SCARD key # Counts the members. # RO
+SINTER key... # Tells the members that all the sets have. # RO access
+SUNION key... # Tells the members that any of the sets has. # RO access
+SDIFF key... # Tells the members of the first set that no other has. # RO access
+SSCAN key cursor:integer [MATCH pattern] [COUNT count:integer] # Lists members a few at a time. # RO access
+SRANDMEMBER key [count:integer] # Picks members at random. # RO access
+SINTERCARD numkeys:integer key... [LIMIT limit:integer] # Counts the members that all the sets have. # RO access
+SMISMEMBER key member... # Tells of several whether they are members. # RO access
+SMOVE source destination member # Moves a member from one set to another. # RW access delete; RW insert
+SINTERSTORE destination key... # Stores the members that all the sets have. # OW update; RO access
+SUNIONSTORE destination key... # Stores the members that any of the sets has. # OW update; RO access
+SDIFFSTORE destination key... # Stores the members of the first set that no other has. # OW update; RO access
+
+# Sorted sets
+ZADD key [NX | [XX] [GT | LT]] [CH] [INCR] {score:double member}... # Adds members, or changes their scores. # RW update
+ZREM key member... # Removes members. # RW delete
+ZSCORE key member # Tells the score of a member. # RO access
+ZMSCORE key member... # Tells the scores of several members. # RO access
+ZCARD key # Counts the members. # RO
+ZCOUNT key min:double max:double # Counts the members with scores in a range. # RO access
+ZRANGE key start stop [BYSCORE | BYLEX] [REV] [LIMIT offset:integer count:integer] [WITHSCORES] [XX] # Tells the members in a range of ranks, scores or names. # RO access
+ZRANGEBYSCORE key min:double max:double [WITHSCORES] [XX] [LIMIT offset:integer count:integer] # Tells the members with scores in a range. # RO access
+ZRANK key member [WITHSCORE] # Tells the rank of a member, the lowest score first. # RO access
+ZINCRBY key increment:double member # Adds to the score of a member. # RW access update
+ZPOPMIN key [count:integer] # Takes the members with the lowest scores. # RW access delete
+ZPOPMAX key [count:integer] # Takes the members with the highest scores. # RW access delete
+ZSCAN key cursor:integer [MATCH pattern] [COUNT count:integer] [NOSCORES] # Lists members a few at a time. # RO access
+ZREVRANGEBYSCORE key max:double min:double [WITHSCORES] [XX] [LIMIT offset:integer count:integer] # Tells the members with scores in a range, the highest first. # RO access
+ZUNION numkeys:integer key... [WEIGHTS weight:double...] [AGGREGATE <SUM | MIN | MAX>] [WITHSCORES] # Tells the members that any of the sorted sets has. # RO access
+ZINTER numkeys:integer key... [WEIGHTS weight:double...] [AGGREGATE <SUM | MIN | MAX>] [WITHSCORES] # Tells the members that all the sorted sets have. # RO access
+ZDIFF numkeys:integer key... [WITHSCORES] # Tells the members of the first sorted set that no other has. # RO access
+ZUNIONSTORE destination numkeys:integer key... [WEIGHTS weight:double...] [AGGREGATE <SUM | MIN | MAX>] # Stores the members that any of the sorted sets has. # OW update; RO access
+ZINTERSTORE destination numkeys:integer key... [WEIGHTS weight:double...] [AGGREGATE <SUM | MIN | MAX>] # Stores the members that all the sorted sets have. # OW update; RO access
+ZDIFFSTORE destination numkeys:integer key... # Stores the members of the first sorted set that no other has. # OW update; RO access
+ZREVRANGE key start:integer stop:integer [WITHSCORES] [XX] # Tells the members in a range of ranks, the highest score first. # RO access
+ZREVRANK key member [WITHSCORE] # Tells the rank of a member, the highest score first. # RO access
+ZREMRANGEBYRANK key start:integer stop:integer # Removes the members in a range of ranks. # RW delete
+ZREMRANGEBYSCORE key min:double max:double # Removes the members with scores in a range. # RW delete
+BZPOPMIN key... timeout:double # Takes the member with the lowest score, or waits for one. # RW access delete
+BZPOPMAX key... timeout:double # Takes the member with the highest score, or waits for one. # RW access delete
+ZMPOP numkeys:integer key... <MIN | MAX> [COUNT count:integer] # Takes members from the first sorted set that has any. # RW access delete
+BZMPOP timeout:double numkeys:integer key... <MIN | MAX> [COUNT count:integer] # Takes members from the first sorted set that has any, or waits. # RW access delete
+ZRANDMEMBER key [count:integer [WITHSCORES]] # Picks members at random. # RO access
+ZRANGESTORE dst src min max [BYSCORE | BYLEX] [REV] [LIMIT offset:integer count:integer] # Stores the members in a range. # OW update; RO access
+ZLEXCOUNT key min max # Counts the members with names in a range. # RO access
+ZRANGEBYLEX key min max [LIMIT offset:integer count:integer] [XX] # Tells the members with names in a range. # RO access
+ZREVRANGEBYLEX key max min [LIMIT offset:integer count:integer] [XX] # Tells the members with names in a range, the last first. # RO access
+ZREMRANGEBYLEX key min max # Removes the members with names in a range. # RW delete
+ZINTERCARD numkeys:integer key... [LIMIT limit:integer] # Counts the members that all the sorted sets have. # RO access
+
+# Streams
+XADD key [NOMKSTREAM] [<MAXLEN | MINID> [= | ~] threshold [LIMIT count:integer]] <* | id> {field value}... # Adds an entry. # RW update
+XLEN key # Counts the entries. # RO
+XRANGE key start end [COUNT count:integer] # Tells the entries in a range. # RO access
+XREVRANGE key end start [COUNT count:integer] # Tells the entries in a range, the newest first. # RO access
+XDEL key id... # Deletes entries. # RW delete
+XDELEX key [KEEPREF | DELREF | ACKED] {IDS numids:integer id...} # Deletes entries, and says what happens to where groups refer to them. # RW update
+XACKDEL key group [KEEPREF | DELREF | ACKED] {IDS numids:integer id...} # Marks entries as done and deletes them. # RW update
+XTRIM key {<MAXLEN | MINID> [= | ~] threshold [LIMIT count:integer]} # Deletes the oldest entries. # RW delete
+XSETID key last-id [ENTRIESADDED entries-added:integer] [MAXDELETEDID max-deleted-id] # Sets the last ID of the stream. # RW update
+XREAD [COUNT count:integer] [BLOCK milliseconds:integer] {STREAMS key... id...} # Tells the entries after the given ones, and may wait for some. # RO access
+XGROUP # Manages the groups that share the entries of a stream.
+XGROUP CREATE key group <id | $> [MKSTREAM] [ENTRIESREAD entries-read:integer] # Creates a group. # RW insert
+XGROUP CREATECONSUMER key group consumer # Creates a consumer in a group. # RW insert
+XGROUP DELCONSUMER key group consumer # Deletes a consumer from a group. # RW delete
+XGROUP DESTROY key group # Deletes a group. # RW delete
+XGROUP SETID key group <id | $> [ENTRIESREAD entries-read:integer] # Sets the last entry that was given to a group. # RW update
+XREADGROUP {GROUP group consumer} [COUNT count:integer] [BLOCK milliseconds:integer] [NOACK] {STREAMS key... id...} # Gives a consumer entries that no other in the group was given. # RO access
+XACK key group id... # Marks entries as done. # RW update
+XPENDING key group [[IDLE min-idle-time:integer] start end count:integer [consumer]] # Tells which entries were given out and are not done. # RO access
+XCLAIM key group consumer min-idle-time id... [IDLE ms:integer] [TIME unix-time-milliseconds] [RETRYCOUNT count:integer] [FORCE] [JUSTID] [LASTID lastid] # Gives entries that are not done to another consumer. # RW update
+XAUTOCLAIM key group consumer min-idle-time start [COUNT count:integer] [JUSTID] # Gives entries that have not been done for long to another consumer. # RW delete
+XINFO # Tells about a stream.
+XINFO CONSUMERS key group # Lists the consumers of a group. # RO access
+XINFO GROUPS key # Lists the groups of a stream. # RO access
+XINFO STREAM key [FULL [COUNT count:integer]] # Describes a stream. # RO access
+
+# Bitmaps
+SETBIT key offset:integer value:integer # Sets a bit, and tells the one before. # RW access update
+GETBIT key offset:integer # Tells a bit. # RO access
+BITCOUNT key [start:integer [end:integer [BYTE | BIT]]] # Counts the bits that are set. # RO access
+BITPOS key bit:integer [start:integer [end:integer [BYTE | BIT]]] # Finds the first bit that is set, or is not. # RO access
+BITOP <AND | OR | XOR | NOT> destkey key... # Combines the bits of strings and stores the result. # OW update; RO access
+BITFIELD key [GET encoding offset:integer | [OVERFLOW <WRAP | SAT | FAIL>] <SET encoding offset:integer value:integer | INCRBY encoding offset:integer increment:integer>]... # Reads and changes integers of any width within a string. # RW access update
+BITFIELD_RO key [GET encoding offset:integer]... # Reads integers of any width within a string. # RO access
+
+# About values
+OBJECT # Tells how a value is kept.
+OBJECT ENCODING key # Tells the encoding of a value. # RO
+OBJECT FREQ key # Tells how often a key is used, on a scale to 255. # RO
+OBJECT HELP # Lists the subcommands.
+OBJECT IDLETIME key # Tells for how many seconds a key was not used. # RO
+OBJECT REFCOUNT key # Is always 1 for a key that exists. # RO
+MEMORY # Tells about memory.
+MEMORY HELP # Lists the subcommands.
+MEMORY USAGE key [SAMPLES count:integer] # Estimates how many bytes a key takes. # RO
+SORT key [BY pattern] [LIMIT offset:integer count:integer] [GET pattern]... [ASC | DESC] [ALPHA] [STORE destination] # Sorts the elements of a list, a set or a sorted set, and may store them. # RO access; OW update
+SORT_RO key [BY pattern] [LIMIT offset:integer count:integer] [GET pattern]... [ASC | DESC] [ALPHA] # Sorts the elements of a list, a set or a sorted set. # RO access
+
+# Markdown
+MD.SET key markdown # Sets the document. # OW update
+MD.GET key # Tells the source of the document. # RO access
+MD.TOC key # Lists the headings. # RO access
+MD.SECTION key heading # Tells the section under a heading. # RO access
+MD.APPEND key heading markdown # Adds to the end of a section, which is created if there is none. # RW insert
+MD.QUERY key query # Runs an mq query on the document. # RO access
+
+# Notes for agents
+MEM.ADD key text [IMPORTANCE importance:integer] [TTL ttl] [TAG tag]... # Remembers a note, and tells its ID. # RW insert
+MEM.SEARCH key query [BUDGET tokens:integer] [LIMIT count:integer] [TAG tag] [WITHIDS] # Finds the notes that fit a query best, up to so many tokens. # RO access
+MEM.GET key id:integer # Tells a note. # RO access
+MEM.DEL key id:integer... # Forgets notes. # RW delete
+MEM.LEN key # Counts the notes. # RO
+MEM.RESTORE key id:integer created:integer used:integer hits:integer importance:integer expires:integer text [tag]... # Is how a note is kept in the append-only file; not for clients. # RW insert
+MEM.TOUCH key at:integer id:integer... # Is how the use of notes is kept in the append-only file; not for clients. # RW update
+MEM.SEQ key next-id:integer # Is how the next ID is kept in the append-only file; not for clients. # RW update
+
+# Scripts
+MQ.EVAL script numkeys:integer [key]... [arg]... # Runs a script written in mq. # RW access update
