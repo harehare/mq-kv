@@ -22,6 +22,8 @@ const REGISTER_MAX: u8 = (1 << REGISTER_BITS) - 1;
 
 /// `HYLL`, the form, three unused bytes and a cached count.
 const HEADER: usize = 16;
+/// Where the cached count is, lowest byte first.
+const COUNT: std::ops::Range<usize> = 8..HEADER;
 const DENSE: u8 = 0;
 const SPARSE: u8 = 1;
 /// The longest a sparse sketch gets before it is made dense.
@@ -290,21 +292,59 @@ enum Sketch<'a> {
     Sparse(Set),
 }
 
+/// The header and the registers of `value`, if it looks like a sketch.
+fn parts(value: &[u8]) -> std::result::Result<(&[u8; HEADER], &[u8]), Error> {
+    value
+        .split_first_chunk::<HEADER>()
+        .filter(|(header, _)| header.starts_with(b"HYLL"))
+        .filter(|(header, _)| match header[4] {
+            DENSE => value.len() == BYTES,
+            form => form == SPARSE,
+        })
+        .ok_or(Error::Other(
+            "WRONGTYPE Key is not a valid HyperLogLog string value.",
+        ))
+}
+
 /// What `value` holds, if it is a sketch.
 fn sketch(value: &[u8]) -> std::result::Result<Sketch<'_>, Error> {
-    let not_one = Error::Other("WRONGTYPE Key is not a valid HyperLogLog string value.");
+    let (header, registers) = parts(value)?;
 
-    if value.len() < HEADER || !value.starts_with(b"HYLL") {
-        return Err(not_one);
+    if header[4] == DENSE {
+        return Ok(Sketch::Dense(registers));
     }
 
-    match value[4] {
-        DENSE if value.len() == BYTES => Ok(Sketch::Dense(&value[HEADER..])),
-        SPARSE => runs(&value[HEADER..])
-            .map(Sketch::Sparse)
-            .ok_or(Error::Other("INVALIDOBJ Corrupted HLL object detected")),
-        _ => Err(not_one),
+    runs(registers)
+        .map(Sketch::Sparse)
+        .ok_or(Error::Other("INVALIDOBJ Corrupted HLL object detected"))
+}
+
+/// The count kept in a header, unless a register has changed since.
+fn cached(header: &[u8; HEADER]) -> Option<u64> {
+    let (_, count) = header.split_last_chunk::<8>()?;
+    (count[7] & NO_COUNT == 0).then(|| u64::from_le_bytes(*count))
+}
+
+/// `PFCOUNT` of one key. The count is kept in the sketch for the next time.
+/// That is not a change to tell others of: they can work it out themselves.
+fn count(ctx: &mut Context, key: &[u8]) -> std::result::Result<u64, Error> {
+    let Some(value) = typed!(ctx, key, Str) else {
+        return Ok(0);
+    };
+
+    if let Some(count) = cached(parts(value)?.0) {
+        return Ok(count);
     }
+
+    let count = match sketch(value)? {
+        Sketch::Dense(registers) => estimate(unpack(registers)),
+        Sketch::Sparse(set) => {
+            let zeroes = std::iter::repeat_n(0, REGISTERS - set.len());
+            estimate(set.into_iter().map(|(_, value)| value).chain(zeroes))
+        }
+    };
+    value.edit(|bytes| bytes[COUNT].copy_from_slice(&count.to_le_bytes()));
+    Ok(count)
 }
 
 /// The sketch in `key`, if the key is there.
@@ -336,9 +376,17 @@ fn union(ctx: &mut Context, keys: &[Bytes]) -> std::result::Result<(Vec<u8>, boo
     Ok((all, any_dense))
 }
 
-/// Makes `sketch` the value of `key`, keeping its expiry.
-fn write(ctx: &mut Context, key: &[u8], sketch: Vec<u8>) -> std::result::Result<(), Error> {
-    typed_or_insert!(ctx, key, Str).edit(|bytes| *bytes = sketch);
+/// Makes `sketch` the value of `key`, keeping its expiry. The old count stays,
+/// marked as not to be used, as Valkey has it.
+fn write(ctx: &mut Context, key: &[u8], mut sketch: Vec<u8>) -> std::result::Result<(), Error> {
+    typed_or_insert!(ctx, key, Str).edit(|bytes| {
+        if let Some(old) = bytes.get(COUNT) {
+            sketch[COUNT].copy_from_slice(old);
+            sketch[HEADER - 1] |= NO_COUNT;
+        }
+
+        *bytes = sketch;
+    });
     Ok(())
 }
 
@@ -389,6 +437,7 @@ pub(super) fn execute(ctx: &mut Context, command: HllCmd, args: &[Bytes]) -> Res
 
             Ok(Reply::Int(changed.into()))
         }
+        (HllCmd::Pfcount, [_, key]) => count(ctx, key).map(Reply::count),
         (HllCmd::Pfcount, [_, keys @ ..]) if !keys.is_empty() => {
             let (all, _) = union(ctx, keys)?;
             Ok(Reply::count(estimate(all.into_iter())))

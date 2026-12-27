@@ -1055,3 +1055,34 @@ fn packing_data_together_changes_nothing() {
     assert!(c.run("ZRANGE z1 -1 -1").contains("m1"));
     assert_eq!(c.run("FLUSHALL"), "+OK");
 }
+
+#[test]
+fn a_kept_count_is_not_used_once_the_sketch_changes() {
+    let mut c = Client::new(start(Config::default));
+    let mut other = Client::new(start(Config::default));
+
+    // Sparse at first, then dense.
+    for i in 0..60 {
+        let elements: Vec<String> = (0..50).map(|n| format!("e{i}-{n}")).collect();
+        let add = format!("PFADD k {}", elements.join(" "));
+        c.run(&add);
+        other.run(&add);
+        let count = c.run("PFCOUNT k");
+        assert_eq!(c.run("PFCOUNT k"), count);
+        // Two keys are always counted anew.
+        assert_eq!(c.run("PFCOUNT k none"), count);
+    }
+
+    assert_eq!(c.run("PFCOUNT k"), other.run("PFCOUNT k"));
+    c.run("PFADD more a b c d e f g");
+    c.run("PFMERGE k more");
+    assert_eq!(c.run("PFCOUNT k"), c.run("PFCOUNT k none"));
+
+    // Counting changes nothing for one who watches the key.
+    c.run("PFADD k new1 new2 new3 new4 new5");
+    c.run("WATCH k");
+    c.run("PFCOUNT k");
+    c.run("MULTI");
+    c.run("PING");
+    assert!(c.run("EXEC").contains("PONG"));
+}
