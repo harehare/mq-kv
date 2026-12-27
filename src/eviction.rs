@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 
 use crate::db::{Bytes, Databases, Db, DbIndex, now_ms};
+use crate::expiry::Place;
 use crate::time::UnixMillis;
 
 /// How many keys are looked at for each that has to go, unless set otherwise.
@@ -203,6 +204,8 @@ pub struct Pool {
     policy: Policy,
     /// The best one last.
     candidates: Vec<Candidate>,
+    /// What the last sample of keys that expire found, kept for its room.
+    near: Vec<(Place, UnixMillis)>,
 }
 
 impl Pool {
@@ -284,8 +287,9 @@ impl Pool {
         many: usize,
         now: u64,
     ) -> bool {
-        let random = db.rng.draw();
-        let near = db.expiring_near(random, many);
+        let mut near = std::mem::take(&mut self.near);
+        near.clear();
+        db.sample_expiring(many, &mut near);
         // When a key expires is known without looking at it.
         let by_time = policy == Policy::VolatileTtl;
 
@@ -308,7 +312,9 @@ impl Pool {
             }
         }
 
-        !near.is_empty()
+        let found = !near.is_empty();
+        self.near = near;
+        found
     }
 
     /// Whether a key of this rank is better than the worst one, or there is room.

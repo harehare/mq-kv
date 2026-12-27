@@ -678,20 +678,10 @@ impl Db {
         self.dict.name_of(self.expiries.random(random)?)
     }
 
-    /// Up to `many` keys that expire and when, next to each other from a place
-    /// picked by `random` on.
-    pub fn expiring_near(&self, random: u64, many: usize) -> Vec<(Place, UnixMillis)> {
-        let Some(from) = self.expiries.random(random) else {
-            return Vec::new();
-        };
-        let (mut found, more) = self.expiries.some(Some(from), many);
-
-        // Goes on from the start, to where it began.
-        if more.is_none() && found.len() < many.min(self.expiries.len()) {
-            found.extend(self.expiries.some(None, many - found.len()).0);
-        }
-
-        found
+    /// Adds `many` keys that expire, and when, to `found`, picked at random.
+    pub fn sample_expiring(&mut self, many: usize, found: &mut Vec<(Place, UnixMillis)>) {
+        let rng = &mut self.rng;
+        self.expiries.sample(many, || rng.draw(), found);
     }
 
     /// Whether `key` has an expiry at or before `now`.

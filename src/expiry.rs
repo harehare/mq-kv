@@ -69,6 +69,13 @@ impl Times {
         }
     }
 
+    fn len(&self) -> usize {
+        match self {
+            Self::Few(few) => few.len(),
+            Self::Many(many) => many.len(),
+        }
+    }
+
     fn get(&self, hash: NonZeroU64) -> Option<UnixMillis> {
         match self {
             Self::Few(few) => {
@@ -233,6 +240,34 @@ impl Expiries {
         Some(Place { slot, hash })
     }
 
+    /// Adds `many` keys that expire to `found`, for choosing among them, from as
+    /// few slots as hold that many. With fewer keys, some come again.
+    pub fn sample(
+        &self,
+        many: usize,
+        mut draw: impl FnMut() -> u64,
+        found: &mut Vec<(Place, UnixMillis)>,
+    ) {
+        let mut left = many;
+
+        while left > 0
+            && let Some(nth) = draw().checked_rem(self.len as u64)
+        {
+            let (slot, nth) = self.counts.find(nth as usize);
+            let times = &self.slots[slot.index()];
+            let Some(first) = times.pick(nth, draw()) else {
+                return;
+            };
+            let count = left.min(times.len());
+            let near = times.from(first).chain(times.from(NonZeroU64::MIN));
+            found.extend(
+                near.take(count)
+                    .map(|(hash, at)| (Place { slot, hash }, at)),
+            );
+            left -= count;
+        }
+    }
+
     /// Up to `count` from the place `from` on, or from the start, and the place
     /// to go on from unless that was the last. A place keeps its meaning when
     /// others come and go.
@@ -277,6 +312,42 @@ impl Expiries {
 mod tests {
     use super::*;
     use crate::eviction::Rng;
+
+    #[test]
+    fn a_sample_is_as_large_as_asked_and_fair() {
+        let mut rng = Rng::default();
+
+        // One slot with few, one with many, and all over.
+        for (slots, count) in [(1, 3), (1, 200), (100, 300)] {
+            let mut expiries = Expiries::default();
+            let mut drawn = BTreeMap::new();
+
+            for i in 0..count {
+                let place = Place::new(Slot::wrapping(i % slots), rng.draw());
+                expiries.insert(place, UnixMillis::saturating(i));
+                drawn.insert(i, 0);
+            }
+
+            for _ in 0..count * 40 {
+                let mut found = Vec::new();
+                expiries.sample(5, || rng.draw(), &mut found);
+                assert_eq!(found.len(), 5);
+
+                for (place, at) in found {
+                    assert_eq!(expiries.get(place), Some(at));
+                    *drawn.get_mut(&at.get()).unwrap() += 1;
+                }
+            }
+
+            // 200 each, give or take what chance makes likely.
+            let fair = drawn.values().all(|n| (60..500).contains(n));
+            assert!(fair, "{slots} {count} {drawn:?}");
+        }
+
+        let mut found = Vec::new();
+        Expiries::default().sample(5, || rng.draw(), &mut found);
+        assert!(found.is_empty());
+    }
 
     #[test]
     fn times_agree_with_a_sorted_map() {
