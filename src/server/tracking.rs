@@ -610,8 +610,7 @@ impl Store {
                 !(tracker.no_loop && *by == Some(id))
                     && prefixes.iter().any(|p| key.starts_with(p))
                     // It would otherwise learn the names of keys it may not read.
-                    && self.acl.allows_key(user, key)
-                    && dbs.iter().any(|db| self.acl.allows_database(user, db))
+                    && dbs.iter().any(|db| self.acl.allows_key(user, db, key))
             });
             let keys: Vec<Reply> = keys.map(|(key, _)| bulk(key)).collect();
 

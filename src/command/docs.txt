@@ -49,15 +49,19 @@ CLIENT UNBLOCK client-id:integer [TIMEOUT | ERROR] # Ends the waiting of another
 CLIENT UNPAUSE # Ends CLIENT PAUSE.
 ACL # Manages users and what they may do.
 ACL CAT [category] # Lists the categories of commands, or the commands in one.
+ACL DELROLE rolename... # Deletes roles, unless a user has one of them.
 ACL DELUSER username... # Deletes users and closes their connections.
 ACL DRYRUN username command [arg]... # Tells whether a user could run a command.
 ACL GENPASS [bits:integer] # Makes up a password.
+ACL GETROLE rolename # Tells the rules of a role and who has it.
 ACL GETUSER username # Tells the rules of a user.
 ACL HELP # Lists the subcommands.
-ACL LIST # Lists the users with their rules, as in the ACL file.
-ACL LOAD # Reads the users from the ACL file.
+ACL LIST # Lists the roles and users with their rules, as in the ACL file.
+ACL LOAD # Reads the roles and users from the ACL file.
 ACL LOG [count:integer | RESET] # Tells what was refused lately, or forgets it.
-ACL SAVE # Writes the users to the ACL file.
+ACL ROLES # Lists the names of the roles.
+ACL SAVE # Writes the roles and users to the ACL file.
+ACL SETROLE rolename [rule]... # Creates a role, or changes its rules for all who have it.
 ACL SETUSER username [rule]... # Creates a user, or changes its rules.
 ACL USERS # Lists the names of the users.
 ACL WHOAMI # Tells the user of the connection.

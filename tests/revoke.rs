@@ -63,3 +63,93 @@ fn those_who_may_no_longer_listen_are_closed() {
     admin.run("PUBLISH news.x hello");
     assert_eq!(kept.read(), "[message news.x hello]");
 }
+
+#[test]
+fn a_role_gives_what_it_allows_to_all_who_have_it() {
+    let file = temp("acl-roles").join("users.acl");
+    let addr = with_password(file.clone());
+    let mut admin = Client::new(addr);
+    admin.run("AUTH root");
+    admin.run("SET shared:a 1");
+    admin.run("SET own:a 1");
+    assert_eq!(admin.run("ACL SETROLE reader +get ~shared:*"), "+OK");
+    assert_eq!(
+        admin.run("ACL SETUSER bot on >pw +strlen ~own:* role=reader"),
+        "+OK"
+    );
+
+    let mut bot = Client::new(addr);
+    bot.run("AUTH bot pw");
+    assert_eq!(bot.run("STRLEN own:a"), ":1");
+    assert_eq!(bot.run("GET shared:a"), "1");
+    // The commands of one do not go with the keys of the other.
+    assert!(bot.run("GET own:a").starts_with("-NOPERM"));
+    assert!(bot.run("STRLEN shared:a").starts_with("-NOPERM"));
+    assert!(bot.run("ACL ROLES").starts_with("-NOPERM"));
+
+    // Changing it reaches connections already open.
+    admin.run("ACL SETROLE reader +strlen");
+    assert_eq!(bot.run("STRLEN shared:a"), ":1");
+    admin.run("ACL SETROLE reader -get");
+    assert!(bot.run("GET shared:a").starts_with("-NOPERM"));
+
+    // It cannot be taken from under a user, and is there after a reload.
+    assert!(admin.run("ACL DELROLE reader").starts_with("-ERR"));
+    assert_eq!(admin.run("ACL SAVE"), "+OK");
+    let before = admin.run("ACL LIST");
+    admin.run("ACL SETUSER bot resetroles");
+    assert!(bot.run("STRLEN shared:a").starts_with("-NOPERM"));
+    assert_eq!(admin.run("ACL DELROLE reader"), ":1");
+    assert_eq!(admin.run("ACL LOAD"), "+OK");
+    assert_eq!(admin.run("ACL LIST"), before);
+    assert_eq!(bot.run("STRLEN shared:a"), ":1");
+
+    // A role may come after those who have it, but has to be there.
+    std::fs::write(&file, "user bot on >pw role=late\nrole late +get ~*\n").unwrap();
+    assert_eq!(admin.run("ACL LOAD"), "+OK");
+    assert_eq!(bot.run("GET own:a"), "1");
+
+    for broken in ["user bot on role=none\n", "role a +get\nrole a +set\n"] {
+        std::fs::write(&file, broken).unwrap();
+        assert!(admin.run("ACL LOAD").starts_with("-ERR"), "{broken}");
+        assert_eq!(bot.run("GET own:a"), "1");
+    }
+}
+
+#[test]
+fn a_name_refused_to_a_user_is_not_given_back_by_a_role() {
+    let addr = with_password(temp("acl-roles-basic").join("users.acl"));
+    let mut admin = Client::new(addr);
+    admin.run("AUTH root");
+    admin.run("ACL SETROLE empty");
+    admin.run("ACL SETROLE two db=2 +get ~*");
+    admin.run("ACL SETUSER bot on >pw -echo db=0 role=empty,two");
+
+    let mut bot = Client::new(addr);
+    bot.run("AUTH bot pw");
+    assert!(bot.run("ECHO hi").starts_with("-NOPERM"));
+    assert_eq!(bot.run("PING"), "+PONG");
+    assert!(bot.run("GET a").starts_with("-NOPERM"));
+    assert_eq!(bot.run("SELECT 2"), "+OK");
+    assert_eq!(bot.run("GET a"), "$-1");
+    assert!(bot.run("SELECT 1").starts_with("-NOPERM"));
+}
+
+#[test]
+fn channels_may_each_come_from_another_role() {
+    let addr = with_password(temp("acl-roles-channels").join("users.acl"));
+    let mut admin = Client::new(addr);
+    admin.run("AUTH root");
+    admin.run("ACL SETROLE news +subscribe &news");
+    admin.run("ACL SETUSER bot on >pw +subscribe &own role=news");
+
+    let mut bot = Client::new(addr);
+    bot.run("AUTH bot pw");
+    bot.run("SUBSCRIBE own");
+    bot.run("SUBSCRIBE news");
+    admin.run("ACL SETUSER bot +get");
+    admin.run("PUBLISH news hello");
+    assert_eq!(bot.read(), "[message news hello]");
+    admin.run("ACL SETROLE news resetchannels");
+    assert!(bot.closed());
+}

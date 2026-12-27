@@ -1,22 +1,26 @@
 //! `ACL`.
 
 use super::{ClientId, Store, bulk, error, subcommand, text};
-use crate::acl::{Acl, Reason, User};
+use crate::acl::{Acl, Grants, Reason, User};
 use crate::command::table::{self, GROUPS, Group};
 use crate::command::wrong_arity;
 use crate::db::{Bytes, DbIndex};
 use crate::resp::Reply;
 
-const HELP: [&str; 16] = [
+const HELP: [&str; 20] = [
     "ACL CAT [<category>]",
+    "ACL DELROLE <rolename> [<rolename> ...]",
     "ACL DELUSER <username> [<username> ...]",
     "ACL DRYRUN <username> <command> [<arg> ...]",
     "ACL GENPASS [<bits>]",
+    "ACL GETROLE <rolename>",
     "ACL GETUSER <username>",
     "ACL LIST",
     "ACL LOAD",
     "ACL LOG [<count> | RESET]",
+    "ACL ROLES",
     "ACL SAVE",
+    "ACL SETROLE <rolename> <rule> [<rule> ...]",
     "ACL SETUSER <username> <rule> [<rule> ...]",
     "ACL USERS",
     "ACL WHOAMI",
@@ -58,6 +62,19 @@ impl Store {
                 }
                 Err(e) => error(e),
             },
+            (b"ROLES", []) => Reply::Array(self.acl.role_names().map(bulk).collect()),
+            (b"GETROLE", [name]) => self.role_reply(name),
+            (b"SETROLE", [name, rules @ ..]) => match self.acl.set_role(name, rules) {
+                Ok(()) => {
+                    self.drop_revoked();
+                    Reply::ok()
+                }
+                Err(e) => error(e),
+            },
+            (b"DELROLE", names) if !names.is_empty() => match self.acl.remove_roles(names) {
+                Ok(removed) => Reply::count(removed),
+                Err(e) => error(e),
+            },
             (b"DELUSER", names) if !names.is_empty() => self.delete_users(names),
             (b"SAVE", []) => self.save_acl(),
             (b"LOAD", []) => self.load_acl(),
@@ -79,7 +96,7 @@ impl Store {
             return wrong_arity(&spec);
         }
 
-        let Err(denial) = Acl::check_rules(name, user, &spec, at, args) else {
+        let Err(denial) = self.acl.check_rules(name, user, &spec, at, args) else {
             return Reply::ok();
         };
         // Says which, as it is not told to the user itself.
@@ -100,6 +117,17 @@ impl Store {
         bulk(format!(
             "User {name} has no permissions to access the '{object}' {what}"
         ))
+    }
+
+    /// A role as `ACL GETROLE` shows it.
+    fn role_reply(&self, name: &str) -> Reply {
+        let Some(role) = self.acl.role(name) else {
+            return Reply::Null;
+        };
+        let mut fields = grants_reply(role);
+        let users = self.acl.holders(name).map(bulk).collect();
+        fields.extend([bulk("users"), Reply::Array(users)]);
+        Reply::Map(fields)
     }
 
     fn delete_users(&mut self, names: &[String]) -> Reply {
@@ -178,9 +206,19 @@ impl Store {
                 let Some(spec) = table::lookup(name.as_bytes()).filter(|_| active) else {
                     return false;
                 };
-                let mut args = vec![name.as_bytes().to_vec()];
-                args.extend(channels.into_iter().flatten().cloned());
-                self.acl.check(user, spec, session.db, &args).is_err()
+                let refused = |args: &[Bytes]| {
+                    let checked = self.acl.check(user, spec, session.db, args);
+                    checked.is_err()
+                };
+                let command = name.as_bytes().to_vec();
+
+                // Each by itself, as each may be allowed by another role.
+                match channels {
+                    None => refused(&[command]),
+                    Some(channels) => channels
+                        .iter()
+                        .any(|channel| refused(&[command.clone(), channel.clone()])),
+                }
             });
 
             if revoked {
@@ -192,23 +230,32 @@ impl Store {
 
 /// A user as `ACL GETUSER` shows it.
 fn user_reply(user: &User) -> Reply {
-    let bulks = |items: Vec<String>| items.into_iter().map(bulk).collect();
-    Reply::Map(vec![
+    let mut fields = vec![
         bulk("flags"),
         Reply::Set(user.flags().into_iter().map(bulk).collect()),
         bulk("passwords"),
-        Reply::Array(bulks(user.passwords().cloned().collect())),
+        Reply::Array(user.passwords().map(bulk).collect()),
+    ];
+    fields.extend(grants_reply(&user.grants));
+    let roles = user.roles().iter().map(bulk).collect();
+    fields.extend([bulk("roles"), Reply::Array(roles)]);
+    Reply::Map(fields)
+}
+
+/// What a user and a role have in common, as names and values.
+fn grants_reply(grants: &Grants) -> Vec<Reply> {
+    vec![
         bulk("commands"),
-        bulk(user.command_rules().join(" ")),
+        bulk(grants.command_rules().join(" ")),
         bulk("keys"),
-        bulk(user.key_rules().join(" ")),
+        bulk(grants.key_rules().join(" ")),
         bulk("channels"),
-        bulk(user.channel_rules().join(" ")),
+        bulk(grants.channel_rules().join(" ")),
         bulk("databases"),
-        bulk(user.database_rule()),
+        bulk(grants.database_rule()),
         bulk("selectors"),
         Reply::Array(Vec::new()),
-    ])
+    ]
 }
 
 /// `ACL GENPASS [bits]`, in hexadecimal.

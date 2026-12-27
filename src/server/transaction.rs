@@ -243,7 +243,7 @@ impl Store {
 
         let mut keys = conditions.iter().map(|c| c.key);
 
-        let Some(refused) = keys.find(|key| !self.acl.allows_key(&user, key)) else {
+        let Some(refused) = keys.find(|key| !self.acl.allows_key(&user, db, key)) else {
             return Ok(());
         };
 

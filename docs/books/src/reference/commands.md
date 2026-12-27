@@ -80,7 +80,7 @@ Valkey's RDB encoding, so keys cannot be moved between the two this way.
 There are 16 numbered databases, as Valkey has by default. A connection starts in 0 and
 `SELECT` changes it; `MOVE`, `COPY ... DB` and `SWAPDB` work across them, and `FLUSHDB`
 empties only the selected one. `WATCH`, blocking commands and notifications are per
-database. An ACL does not restrict which database a user selects.
+database. `db=0,3` in an ACL limits which ones a user may use.
 
 The append-only file and the replication stream mark a change outside database 0 as
 `INDB n command...`, so each command says for itself where it goes. A file with such

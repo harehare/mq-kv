@@ -636,6 +636,64 @@ ACL SETUSER du AllDbs
 ACL DRYRUN du FLUSHALL
 ACL LIST
 ACL DELUSER du
+ACL ROLES
+ACL GETROLE none
+ACL SETROLE ra +strlen ~r* &ch db=0,2
+ACL SETROLE rb
+ACL SETROLE rc +@all -get ~*
+ACL ROLES
+ACL GETROLE ra
+ACL GETROLE rb
+ACL SETROLE rb on
+ACL SETROLE rb nopass
+ACL SETROLE rb >x
+ACL SETROLE rb reset
+ACL SETROLE rb resetroles
+ACL SETROLE rb role=ra
+ACL SETROLE rb +get bogus
+ACL GETROLE rb
+ACL SETROLE a,b +get
+ACL SETROLE a"b +get
+ACL SETUSER ru off reset nopass +get ~a* role=none
+ACL SETUSER ru off reset nopass +get ~a* role=
+ACL SETUSER ru off reset nopass +get ~a* role=RA
+ACL SETUSER ru off reset nopass +get ~a* ROLE=ra
+ACL GETUSER ru
+ACL LIST
+ACL DRYRUN ru GET a1
+ACL DRYRUN ru GET r1
+ACL DRYRUN ru STRLEN r1
+ACL DRYRUN ru STRLEN a1
+ACL DRYRUN ru SET a1 1
+ACL SETUSER ru role=rb,ra
+ACL GETUSER ru
+ACL LIST
+ACL SETUSER ru role=ra,rb,ra
+ACL GETUSER ru
+ACL SETUSER ru role=ra role=rc
+ACL GETUSER ru
+ACL GETROLE ra
+ACL GETROLE rc
+ACL DRYRUN ru GET zz
+ACL DRYRUN ru GET a1
+ACL DRYRUN ru SET zz 1
+ACL DRYRUN ru MGET a1 zz
+ACL DELROLE rc
+ACL DELROLE rb rc
+ACL ROLES
+ACL SETROLE rc -set
+ACL DRYRUN ru SET zz 1
+ACL SETUSER ru resetroles
+ACL DRYRUN ru STRLEN zz
+ACL DELROLE rc none rb
+ACL SETUSER ru role=ra
+ACL SETUSER ru reset
+ACL GETUSER ru
+ACL SETUSER ru role=ra
+ACL DELUSER ru
+ACL DELROLE ra
+ACL DELROLE ra
+ACL DELROLE
 ACL SETUSER su off reset ~* &* +CONFIG|get +client|list +xinfo -xinfo|groups
 ACL LIST
 ACL DRYRUN su CONFIG GET x

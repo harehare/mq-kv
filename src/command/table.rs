@@ -1005,8 +1005,8 @@ impl Command {
                 "UNPAUSE",
             ],
             Self::Server(ServerCmd::Acl) => &[
-                "CAT", "DELUSER", "DRYRUN", "GENPASS", "GETUSER", "HELP", "LIST", "LOAD", "LOG",
-                "SAVE", "SETUSER", "USERS", "WHOAMI",
+                "CAT", "DELROLE", "DELUSER", "DRYRUN", "GENPASS", "GETROLE", "GETUSER", "HELP",
+                "LIST", "LOAD", "LOG", "ROLES", "SAVE", "SETROLE", "SETUSER", "USERS", "WHOAMI",
             ],
             Self::Server(ServerCmd::Config) => &["GET", "RESETSTAT", "SET"],
             Self::Server(ServerCmd::Slowlog | ServerCmd::Commandlog) => &["GET", "LEN", "RESET"],
