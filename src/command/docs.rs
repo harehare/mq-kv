@@ -425,35 +425,50 @@ pub(super) fn keys_used<'a>(spec: &Spec, args: &'a [Bytes]) -> Vec<(&'a [u8], &'
     out
 }
 
+/// The fewest arguments, and whether there may be more.
+fn size(arguments: &[Argument]) -> (usize, bool) {
+    let mut all = (0, false);
+
+    for argument in arguments {
+        let (least, more) = match &argument.kind {
+            Kind::Token => (0, false),
+            Kind::Value(_) => (1, false),
+            Kind::Block(parts) => size(parts),
+            Kind::Choice(parts) => {
+                let sizes = parts.iter().map(|p| size(std::slice::from_ref(p)));
+                let least = sizes.clone().map(|s| s.0).min().unwrap_or(0);
+                (least, sizes.clone().any(|s| s.1 || s.0 != least))
+            }
+        };
+
+        all.1 |= more || argument.optional || argument.multiple;
+
+        if !argument.optional {
+            all.0 += least + usize::from(argument.token.is_some());
+        }
+    }
+
+    all
+}
+
+/// The arity of a subcommand, as `COMMAND` gives it: negative for at least.
+pub(super) fn subcommand_arity(spec: &Spec, sub: &str) -> i64 {
+    let syntax = Entry::of(spec.name, Some(sub)).map_or("", |e| e.syntax);
+    let (least, more) = size(&arguments(syntax));
+    let count = i64::try_from(least + 2).unwrap_or(i64::MAX);
+    if more { -count } else { count }
+}
+
+/// How the keys of a command are used, one after the other; the last goes for
+/// those that follow, too. Empty if it takes none.
+pub(super) fn uses(spec: &Spec, sub: Option<&str>) -> Vec<&'static str> {
+    let uses = Entry::of(spec.name, sub).map_or("", |e| e.uses);
+    uses.split("; ").filter(|u| !u.is_empty()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The fewest arguments, and whether there may be more.
-    fn size(arguments: &[Argument]) -> (usize, bool) {
-        let mut all = (0, false);
-
-        for argument in arguments {
-            let (least, more) = match &argument.kind {
-                Kind::Token => (0, false),
-                Kind::Value(_) => (1, false),
-                Kind::Block(parts) => size(parts),
-                Kind::Choice(parts) => {
-                    let sizes = parts.iter().map(|p| size(std::slice::from_ref(p)));
-                    let least = sizes.clone().map(|s| s.0).min().unwrap_or(0);
-                    (least, sizes.clone().any(|s| s.1 || s.0 != least))
-                }
-            };
-
-            all.1 |= more || argument.optional || argument.multiple;
-
-            if !argument.optional {
-                all.0 += least + usize::from(argument.token.is_some());
-            }
-        }
-
-        all
-    }
 
     #[test]
     fn every_command_is_described_as_it_is() {

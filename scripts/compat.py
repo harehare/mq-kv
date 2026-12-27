@@ -936,6 +936,14 @@ LPOP missing
 LPOP missing 2
 CONFIG GET maxmemory
 CONFIG GET maxmemory-policy
+COMMAND INFO nothing config|nothing get|x
+ACL SETUSER quick reset +@fast -@slow
+ACL DRYRUN quick HGET a b
+ACL DRYRUN quick HGETALL a
+ACL SETUSER quick reset -@fast +@slow
+ACL DRYRUN quick HGET a b
+ACL DRYRUN quick HGETALL a
+ACL DELUSER quick
 CONFIG GET maxmemory-samples
 CONFIG SET maxmemory-samples 0
 CONFIG SET maxmemory-samples 65

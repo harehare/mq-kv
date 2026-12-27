@@ -113,8 +113,19 @@ fn command_says_where_the_keys_are() {
     let mut c = client();
     assert_eq!(
         c.run("COMMAND INFO get nope"),
-        "[[get :2 [+readonly] :1 :1 :1 [+@read] [] [] []] *-1]"
+        "[[get :2 [+readonly +fast] :1 :1 :1 [+@read +@fast +@string] [] \
+         [[flags [+RO +access] begin_search [type index spec [index :1]] \
+         find_keys [type range spec [lastkey :0 keystep :1 limit :0]]]] []] *-1]"
     );
+    assert_eq!(
+        c.run("COMMAND INFO config|resetstat config|nope"),
+        "[[config|resetstat :2 [+admin] :0 :0 :0 [+@admin +@dangerous +@slow] [] [] []] *-1]"
+    );
+    // The keys are with the subcommand, not the command that has them.
+    let object = c.run("COMMAND INFO object");
+    assert!(object.starts_with("[[object :-2 [+readonly] :0 :0 :0 "));
+    assert!(object.contains("[object|freq :3 [+readonly] :2 :2 :1 "));
+    assert!(object.contains("[object|help :2 [+readonly] :0 :0 :0 "));
     assert_eq!(c.run("COMMAND GETKEYS MSET a 1 b 2"), "[a b]");
     assert_eq!(c.run("COMMAND GETKEYS MQ.EVAL x 1 k v"), "[k]");
     assert_eq!(

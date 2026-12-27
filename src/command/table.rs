@@ -168,6 +168,30 @@ enum CountsLookups {
     Without(&'static [&'static str]),
 }
 
+impl Keys {
+    /// Where the keys are, as `COMMAND` gives it.
+    pub fn positions(self) -> KeyPositions {
+        let (first, last, step, movable) = match self {
+            Keys::None => (0, 0, 0, false),
+            Keys::First => (1, 1, 1, false),
+            Keys::Second => (2, 2, 1, false),
+            Keys::Two => (1, 2, 1, false),
+            Keys::All => (1, -1, 1, false),
+            Keys::AllButLast => (1, -2, 1, false),
+            Keys::AllFromSecond => (2, -1, 1, false),
+            Keys::Pairs => (1, -1, 2, false),
+            Keys::Stored | Keys::Sorted | Keys::Radius(_) => (1, 1, 1, true),
+            Keys::Counted(_) | Keys::CountedPairs | Keys::Streams => (0, 0, 0, true),
+        };
+        KeyPositions {
+            first,
+            last,
+            step,
+            movable,
+        }
+    }
+}
+
 /// What is known about a command before running it.
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
@@ -181,13 +205,15 @@ pub struct Spec {
     arity: i8,
     /// What it does, for access control.
     pub category: Category,
-    keys: Keys,
+    pub(super) keys: Keys,
     /// Which arguments are channels.
     pub channels: Channels,
     /// Refused while memory is full.
     pub grows: bool,
     /// Whether it is in `@dangerous`.
     pub dangerous: bool,
+    /// Whether it takes about as long however much a key holds.
+    pub fast: bool,
     /// Whether it may wait when it finds nothing, and where it says how long.
     pub blocks: Option<Blocks>,
     lookups: CountsLookups,
@@ -241,28 +267,6 @@ impl Spec {
     /// The number of arguments, as `COMMAND` gives it: negative for at least.
     pub fn arity(&self) -> i64 {
         self.arity.into()
-    }
-
-    /// Where its keys are, as `COMMAND` gives it.
-    pub fn key_positions(&self) -> KeyPositions {
-        let (first, last, step, movable) = match self.keys {
-            Keys::None => (0, 0, 0, false),
-            Keys::First => (1, 1, 1, false),
-            Keys::Second => (2, 2, 1, false),
-            Keys::Two => (1, 2, 1, false),
-            Keys::All => (1, -1, 1, false),
-            Keys::AllButLast => (1, -2, 1, false),
-            Keys::AllFromSecond => (2, -1, 1, false),
-            Keys::Pairs => (1, -1, 2, false),
-            Keys::Stored | Keys::Sorted | Keys::Radius(_) => (1, 1, 1, true),
-            Keys::Counted(_) | Keys::CountedPairs | Keys::Streams => (0, 0, 0, true),
-        };
-        KeyPositions {
-            first,
-            last,
-            step,
-            movable,
-        }
     }
 
     /// The arguments that are keys.
@@ -340,6 +344,7 @@ struct Shape {
     channels: Channels,
     grows: bool,
     dangerous: bool,
+    fast: bool,
     blocks: Option<Blocks>,
     lookups: CountsLookups,
 }
@@ -353,6 +358,7 @@ impl Shape {
             channels: Channels::None,
             grows: false,
             dangerous: matches!(category, Category::Admin),
+            fast: false,
             blocks: None,
             lookups: match category {
                 Category::Read => CountsLookups::Counted,
@@ -386,6 +392,11 @@ impl Shape {
         self
     }
 
+    const fn fast(mut self) -> Self {
+        self.fast = true;
+        self
+    }
+
     const fn blocks(mut self, timeout: Blocks) -> Self {
         self.blocks = Some(timeout);
         self
@@ -402,6 +413,7 @@ impl Shape {
             channels: self.channels,
             grows: self.grows,
             dangerous: self.dangerous,
+            fast: self.fast,
             blocks: self.blocks,
             lookups: self.lookups,
         }
@@ -467,25 +479,25 @@ macro_rules! commands {
 
 commands! {
     Connection(ConnectionCmd) {
-        Ping = "PING": connection(-1),
-        Echo = "ECHO": connection(2),
-        Hello = "HELLO": connection(-1),
-        Auth = "AUTH": connection(-2),
-        Quit = "QUIT": connection(-1),
-        Reset = "RESET": connection(1),
-        Select = "SELECT": connection(2),
+        Ping = "PING": connection(-1).fast(),
+        Echo = "ECHO": connection(2).fast(),
+        Hello = "HELLO": connection(-1).fast(),
+        Auth = "AUTH": connection(-2).fast(),
+        Quit = "QUIT": connection(-1).fast(),
+        Reset = "RESET": connection(1).fast(),
+        Select = "SELECT": connection(2).fast(),
         Command = "COMMAND": connection(-1),
         Cluster = "CLUSTER": connection(-2),
-        Asking = "ASKING": connection(1),
-        Readonly = "READONLY": connection(1),
-        Readwrite = "READWRITE": connection(1),
+        Asking = "ASKING": connection(1).fast(),
+        Readonly = "READONLY": connection(1).fast(),
+        Readwrite = "READWRITE": connection(1).fast(),
     }
     Server(ServerCmd) {
         Client = "CLIENT": connection(-2),
         Acl = "ACL": admin(-2),
         Config = "CONFIG": admin(-2),
         Info = "INFO": admin(-1),
-        Time = "TIME": connection(1),
+        Time = "TIME": connection(1).fast(),
         Slowlog = "SLOWLOG": admin(-2),
         Hotkeys = "HOTKEYS": admin(-2),
         Commandlog = "COMMANDLOG": admin(-2),
@@ -493,14 +505,14 @@ commands! {
         Monitor = "MONITOR": admin(1),
         Save = "SAVE": admin(1),
         Bgsave = "BGSAVE": admin(-1),
-        Lastsave = "LASTSAVE": admin(1),
+        Lastsave = "LASTSAVE": admin(1).fast(),
         Module = "MODULE": admin(-2),
         Bgrewriteaof = "BGREWRITEAOF": admin(1),
         Replicaof = "REPLICAOF": admin(3),
         Slaveof = "SLAVEOF": admin(3),
         Failover = "FAILOVER": admin(-1),
         Shutdown = "SHUTDOWN": admin(-1),
-        Role = "ROLE": admin(1),
+        Role = "ROLE": admin(1).fast(),
         Sync = "SYNC": admin(-1),
         Vote = "VOTE": admin(6),
         Leader = "LEADER": admin(3),
@@ -512,121 +524,121 @@ commands! {
         Unsubscribe = "UNSUBSCRIBE": pubsub(-1),
         Psubscribe = "PSUBSCRIBE": pubsub(-2).channels(Channels::Patterns),
         Punsubscribe = "PUNSUBSCRIBE": pubsub(-1),
-        Publish = "PUBLISH": pubsub(3).channels(Channels::First),
+        Publish = "PUBLISH": pubsub(3).channels(Channels::First).fast(),
         Pubsub = "PUBSUB": pubsub(-2),
         Ssubscribe = "SSUBSCRIBE": pubsub(-2).channels(Channels::All),
         Sunsubscribe = "SUNSUBSCRIBE": pubsub(-1),
-        Spublish = "SPUBLISH": pubsub(3).channels(Channels::First),
+        Spublish = "SPUBLISH": pubsub(3).channels(Channels::First).fast(),
     }
     Transaction(TransactionCmd) {
-        Multi = "MULTI": connection(1),
+        Multi = "MULTI": connection(1).fast(),
         Exec = "EXEC": connection(-1),
-        Discard = "DISCARD": connection(1),
+        Discard = "DISCARD": connection(1).fast(),
         // Checked against the user's keys, unlike other connection commands.
-        Watch = "WATCH": read(-2).keys(Keys::All),
-        Unwatch = "UNWATCH": connection(1),
+        Watch = "WATCH": read(-2).keys(Keys::All).fast(),
+        Unwatch = "UNWATCH": connection(1).fast(),
     }
     Keys(KeyCmd) {
         Del = "DEL": write(-2).keys(Keys::All),
-        Unlink = "UNLINK": write(-2).keys(Keys::All),
-        Exists = "EXISTS": read(-2).keys(Keys::All),
-        Touch = "TOUCH": read(-2).keys(Keys::All),
-        Type = "TYPE": read(2),
-        Dbsize = "DBSIZE": read(1).keys(Keys::None),
+        Unlink = "UNLINK": write(-2).keys(Keys::All).fast(),
+        Exists = "EXISTS": read(-2).keys(Keys::All).fast(),
+        Touch = "TOUCH": read(-2).keys(Keys::All).fast(),
+        Type = "TYPE": read(2).fast(),
+        Dbsize = "DBSIZE": read(1).keys(Keys::None).fast(),
         Flushdb = "FLUSHDB": write(-1).keys(Keys::None).dangerous(),
-        Move = "MOVE": write(-3),
-        Swapdb = "SWAPDB": write(3).keys(Keys::None).dangerous(),
+        Move = "MOVE": write(-3).fast(),
+        Swapdb = "SWAPDB": write(3).keys(Keys::None).dangerous().fast(),
         Flushall = "FLUSHALL": write(-1).keys(Keys::None).dangerous(),
         Keys = "KEYS": read(2).keys(Keys::None).dangerous(),
         Scan = "SCAN": read(-2).keys(Keys::None),
         Rename = "RENAME": write(3).keys(Keys::Two),
-        Renamenx = "RENAMENX": write(3).keys(Keys::Two),
-        Expire = "EXPIRE": write(-3),
-        Pexpire = "PEXPIRE": write(-3),
-        Expireat = "EXPIREAT": write(-3),
-        Pexpireat = "PEXPIREAT": write(-3),
-        Persist = "PERSIST": write(2),
-        Ttl = "TTL": read(2),
-        Pttl = "PTTL": read(2),
-        Expiretime = "EXPIRETIME": read(2),
-        Pexpiretime = "PEXPIRETIME": read(2),
+        Renamenx = "RENAMENX": write(3).keys(Keys::Two).fast(),
+        Expire = "EXPIRE": write(-3).fast(),
+        Pexpire = "PEXPIRE": write(-3).fast(),
+        Expireat = "EXPIREAT": write(-3).fast(),
+        Pexpireat = "PEXPIREAT": write(-3).fast(),
+        Persist = "PERSIST": write(2).fast(),
+        Ttl = "TTL": read(2).fast(),
+        Pttl = "PTTL": read(2).fast(),
+        Expiretime = "EXPIRETIME": read(2).fast(),
+        Pexpiretime = "PEXPIRETIME": read(2).fast(),
         Randomkey = "RANDOMKEY": read(1).keys(Keys::None),
         Copy = "COPY": write(-3).keys(Keys::Two).grows().lookups(CountsLookups::Counted),
         Dump = "DUMP": read(2),
         Restore = "RESTORE": write(-4).grows().dangerous(),
     }
     String(StringCmd) {
-        Get = "GET": read(2),
+        Get = "GET": read(2).fast(),
         Set = "SET": write(-3).grows().lookups(CountsLookups::With("GET")),
-        Setnx = "SETNX": write(3).grows(),
+        Setnx = "SETNX": write(3).grows().fast(),
         Setex = "SETEX": write(4).grows(),
         Psetex = "PSETEX": write(4).grows(),
-        Getset = "GETSET": write(3).grows().lookups(CountsLookups::Counted),
-        Getdel = "GETDEL": write(2).lookups(CountsLookups::Counted),
+        Getset = "GETSET": write(3).grows().lookups(CountsLookups::Counted).fast(),
+        Getdel = "GETDEL": write(2).lookups(CountsLookups::Counted).fast(),
         Getrange = "GETRANGE": read(4),
         Setrange = "SETRANGE": write(4).grows(),
-        Mget = "MGET": read(-2).keys(Keys::All),
+        Mget = "MGET": read(-2).keys(Keys::All).fast(),
         Mset = "MSET": write(-3).keys(Keys::Pairs).grows(),
-        Incr = "INCR": write(2).grows(),
-        Decr = "DECR": write(2).grows(),
-        Incrby = "INCRBY": write(3).grows(),
-        Decrby = "DECRBY": write(3).grows(),
-        Append = "APPEND": write(3).grows(),
-        Strlen = "STRLEN": read(2),
+        Incr = "INCR": write(2).grows().fast(),
+        Decr = "DECR": write(2).grows().fast(),
+        Incrby = "INCRBY": write(3).grows().fast(),
+        Decrby = "DECRBY": write(3).grows().fast(),
+        Append = "APPEND": write(3).grows().fast(),
+        Strlen = "STRLEN": read(2).fast(),
         Msetnx = "MSETNX": write(-3).keys(Keys::Pairs).grows(),
         Msetex = "MSETEX": write(-4).keys(Keys::CountedPairs).grows(),
         Substr = "SUBSTR": read(4),
-        Getex = "GETEX": write(-2).lookups(CountsLookups::Counted),
+        Getex = "GETEX": write(-2).lookups(CountsLookups::Counted).fast(),
         Lcs = "LCS": read(-3).keys(Keys::Two),
-        Delex = "DELEX": write(4),
-        Increx = "INCREX": write(-2).grows(),
-        Delifeq = "DELIFEQ": write(3),
-        Incrbyfloat = "INCRBYFLOAT": write(3).grows(),
+        Delex = "DELEX": write(4).fast(),
+        Increx = "INCREX": write(-2).grows().fast(),
+        Delifeq = "DELIFEQ": write(3).fast(),
+        Incrbyfloat = "INCRBYFLOAT": write(3).grows().fast(),
     }
     Hash(HashCmd) {
-        Hset = "HSET": write(-4).grows(),
-        Hsetnx = "HSETNX": write(4).grows(),
-        Hmset = "HMSET": write(-4).grows(),
-        Hgetdel = "HGETDEL": write(-5),
-        Hget = "HGET": read(3),
-        Hmget = "HMGET": read(-3),
-        Hdel = "HDEL": write(-3),
+        Hset = "HSET": write(-4).grows().fast(),
+        Hsetnx = "HSETNX": write(4).grows().fast(),
+        Hmset = "HMSET": write(-4).grows().fast(),
+        Hgetdel = "HGETDEL": write(-5).fast(),
+        Hget = "HGET": read(3).fast(),
+        Hmget = "HMGET": read(-3).fast(),
+        Hdel = "HDEL": write(-3).fast(),
         Hgetall = "HGETALL": read(2),
-        Hlen = "HLEN": read(2),
-        Hstrlen = "HSTRLEN": read(3),
-        Hexists = "HEXISTS": read(3),
+        Hlen = "HLEN": read(2).fast(),
+        Hstrlen = "HSTRLEN": read(3).fast(),
+        Hexists = "HEXISTS": read(3).fast(),
         Hkeys = "HKEYS": read(2),
         Hvals = "HVALS": read(2),
-        Hincrby = "HINCRBY": write(4).grows(),
+        Hincrby = "HINCRBY": write(4).grows().fast(),
         Hscan = "HSCAN": read(-3),
         Hrandfield = "HRANDFIELD": read(-2),
-        Hexpire = "HEXPIRE": write(-6),
-        Hpexpire = "HPEXPIRE": write(-6),
-        Hexpireat = "HEXPIREAT": write(-6),
-        Hpexpireat = "HPEXPIREAT": write(-6),
-        Httl = "HTTL": read(-5),
-        Hpttl = "HPTTL": read(-5),
-        Hexpiretime = "HEXPIRETIME": read(-5),
-        Hpexpiretime = "HPEXPIRETIME": read(-5),
-        Hpersist = "HPERSIST": write(-5),
-        Hsetex = "HSETEX": write(-5).grows(),
-        Hgetex = "HGETEX": write(-4).lookups(CountsLookups::Counted),
-        Hincrbyfloat = "HINCRBYFLOAT": write(4).grows(),
+        Hexpire = "HEXPIRE": write(-6).fast(),
+        Hpexpire = "HPEXPIRE": write(-6).fast(),
+        Hexpireat = "HEXPIREAT": write(-6).fast(),
+        Hpexpireat = "HPEXPIREAT": write(-6).fast(),
+        Httl = "HTTL": read(-5).fast(),
+        Hpttl = "HPTTL": read(-5).fast(),
+        Hexpiretime = "HEXPIRETIME": read(-5).fast(),
+        Hpexpiretime = "HPEXPIRETIME": read(-5).fast(),
+        Hpersist = "HPERSIST": write(-5).fast(),
+        Hsetex = "HSETEX": write(-5).grows().fast(),
+        Hgetex = "HGETEX": write(-4).lookups(CountsLookups::Counted).fast(),
+        Hincrbyfloat = "HINCRBYFLOAT": write(4).grows().fast(),
     }
     List(ListCmd) {
-        Lpush = "LPUSH": write(-3).grows(),
-        Rpush = "RPUSH": write(-3).grows(),
-        Lpop = "LPOP": write(-2),
-        Rpop = "RPOP": write(-2),
-        Llen = "LLEN": read(2),
+        Lpush = "LPUSH": write(-3).grows().fast(),
+        Rpush = "RPUSH": write(-3).grows().fast(),
+        Lpop = "LPOP": write(-2).fast(),
+        Rpop = "RPOP": write(-2).fast(),
+        Llen = "LLEN": read(2).fast(),
         Lpos = "LPOS": read(-3),
         Lrange = "LRANGE": read(4),
         Lindex = "LINDEX": read(3),
         Lset = "LSET": write(4).grows(),
         Lrem = "LREM": write(4),
         Ltrim = "LTRIM": write(4),
-        Lpushx = "LPUSHX": write(-3).grows(),
-        Rpushx = "RPUSHX": write(-3).grows(),
+        Lpushx = "LPUSHX": write(-3).grows().fast(),
+        Rpushx = "RPUSHX": write(-3).grows().fast(),
         Linsert = "LINSERT": write(5).grows(),
         Lmove = "LMOVE": write(5).keys(Keys::Two).grows(),
         Rpoplpush = "RPOPLPUSH": write(3).keys(Keys::Two).grows(),
@@ -650,42 +662,42 @@ commands! {
         Geosearchstore = "GEOSEARCHSTORE": write(-8).keys(Keys::Two).grows().lookups(CountsLookups::Counted),
     }
     Hll(HllCmd) {
-        Pfadd = "PFADD": write(-2).grows(),
+        Pfadd = "PFADD": write(-2).grows().fast(),
         Pfcount = "PFCOUNT": read(-2).keys(Keys::All),
         Pfmerge = "PFMERGE": write(-2).keys(Keys::All).grows().lookups(CountsLookups::Counted),
     }
     Set(SetCmd) {
-        Sadd = "SADD": write(-3).grows(),
-        Srem = "SREM": write(-3),
-        Spop = "SPOP": write(-2),
+        Sadd = "SADD": write(-3).grows().fast(),
+        Srem = "SREM": write(-3).fast(),
+        Spop = "SPOP": write(-2).fast(),
         Smembers = "SMEMBERS": read(2),
-        Sismember = "SISMEMBER": read(-3),
-        Scard = "SCARD": read(2),
+        Sismember = "SISMEMBER": read(-3).fast(),
+        Scard = "SCARD": read(2).fast(),
         Sinter = "SINTER": read(-2).keys(Keys::All),
         Sunion = "SUNION": read(-2).keys(Keys::All),
         Sdiff = "SDIFF": read(-2).keys(Keys::All),
         Sscan = "SSCAN": read(-3),
         Srandmember = "SRANDMEMBER": read(-2),
         Sintercard = "SINTERCARD": read(-3).keys(Keys::Counted(1)),
-        Smismember = "SMISMEMBER": read(-3),
-        Smove = "SMOVE": write(4).keys(Keys::Two),
+        Smismember = "SMISMEMBER": read(-3).fast(),
+        Smove = "SMOVE": write(4).keys(Keys::Two).fast(),
         Sinterstore = "SINTERSTORE": write(-3).keys(Keys::All).grows().lookups(CountsLookups::Counted),
         Sunionstore = "SUNIONSTORE": write(-3).keys(Keys::All).grows().lookups(CountsLookups::Counted),
         Sdiffstore = "SDIFFSTORE": write(-3).keys(Keys::All).grows().lookups(CountsLookups::Counted),
     }
     ZSet(ZSetCmd) {
-        Zadd = "ZADD": write(-4).grows(),
-        Zrem = "ZREM": write(-3),
-        Zscore = "ZSCORE": read(3),
-        Zmscore = "ZMSCORE": read(-3),
-        Zcard = "ZCARD": read(2),
-        Zcount = "ZCOUNT": read(4),
+        Zadd = "ZADD": write(-4).grows().fast(),
+        Zrem = "ZREM": write(-3).fast(),
+        Zscore = "ZSCORE": read(3).fast(),
+        Zmscore = "ZMSCORE": read(-3).fast(),
+        Zcard = "ZCARD": read(2).fast(),
+        Zcount = "ZCOUNT": read(4).fast(),
         Zrange = "ZRANGE": read(-4),
         Zrangebyscore = "ZRANGEBYSCORE": read(-4),
-        Zrank = "ZRANK": read(-3),
-        Zincrby = "ZINCRBY": write(4).grows(),
-        Zpopmin = "ZPOPMIN": write(-2),
-        Zpopmax = "ZPOPMAX": write(-2),
+        Zrank = "ZRANK": read(-3).fast(),
+        Zincrby = "ZINCRBY": write(4).grows().fast(),
+        Zpopmin = "ZPOPMIN": write(-2).fast(),
+        Zpopmax = "ZPOPMAX": write(-2).fast(),
         Zscan = "ZSCAN": read(-3),
         Zrevrangebyscore = "ZREVRANGEBYSCORE": read(-4),
         Zunion = "ZUNION": read(-3).keys(Keys::Counted(1)),
@@ -695,48 +707,48 @@ commands! {
         Zinterstore = "ZINTERSTORE": write(-4).keys(Keys::Stored).grows().lookups(CountsLookups::Counted),
         Zdiffstore = "ZDIFFSTORE": write(-4).keys(Keys::Stored).grows().lookups(CountsLookups::Counted),
         Zrevrange = "ZREVRANGE": read(-4),
-        Zrevrank = "ZREVRANK": read(-3),
+        Zrevrank = "ZREVRANK": read(-3).fast(),
         Zremrangebyrank = "ZREMRANGEBYRANK": write(4),
         Zremrangebyscore = "ZREMRANGEBYSCORE": write(4),
-        Bzpopmin = "BZPOPMIN": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last),
-        Bzpopmax = "BZPOPMAX": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last),
+        Bzpopmin = "BZPOPMIN": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last).fast(),
+        Bzpopmax = "BZPOPMAX": write(-3).keys(Keys::AllButLast).blocks(Blocks::Last).fast(),
         Zmpop = "ZMPOP": write(-4).keys(Keys::Counted(1)),
         Bzmpop = "BZMPOP": write(-5).keys(Keys::Counted(2)).blocks(Blocks::First),
         Zrandmember = "ZRANDMEMBER": read(-2),
         Zrangestore = "ZRANGESTORE": write(-5).keys(Keys::Two).grows().lookups(CountsLookups::Counted),
-        Zlexcount = "ZLEXCOUNT": read(4),
+        Zlexcount = "ZLEXCOUNT": read(4).fast(),
         Zrangebylex = "ZRANGEBYLEX": read(-4),
         Zrevrangebylex = "ZREVRANGEBYLEX": read(-4),
         Zremrangebylex = "ZREMRANGEBYLEX": write(4),
         Zintercard = "ZINTERCARD": read(-3).keys(Keys::Counted(1)),
     }
     Stream(StreamCmd) {
-        Xadd = "XADD": write(-5).grows(),
-        Xlen = "XLEN": read(2),
+        Xadd = "XADD": write(-5).grows().fast(),
+        Xlen = "XLEN": read(2).fast(),
         Xrange = "XRANGE": read(-4),
         Xrevrange = "XREVRANGE": read(-4),
-        Xdel = "XDEL": write(-3),
-        Xdelex = "XDELEX": write(-5),
-        Xackdel = "XACKDEL": write(-6),
+        Xdel = "XDEL": write(-3).fast(),
+        Xdelex = "XDELEX": write(-5).fast(),
+        Xackdel = "XACKDEL": write(-6).fast(),
         Xtrim = "XTRIM": write(-4),
-        Xsetid = "XSETID": write(-3),
+        Xsetid = "XSETID": write(-3).fast(),
         Xread = "XREAD": read(-4).keys(Keys::Streams).blocks(Blocks::Option),
         Xgroup = "XGROUP": write(-2).keys(Keys::Second).grows(),
         Xreadgroup = "XREADGROUP": write(-7).keys(Keys::Streams).blocks(Blocks::Option).lookups(CountsLookups::Counted),
-        Xack = "XACK": write(-4).lookups(CountsLookups::Counted),
+        Xack = "XACK": write(-4).lookups(CountsLookups::Counted).fast(),
         Xpending = "XPENDING": read(-3),
-        Xclaim = "XCLAIM": write(-6).lookups(CountsLookups::Counted),
-        Xautoclaim = "XAUTOCLAIM": write(-6).lookups(CountsLookups::Counted),
+        Xclaim = "XCLAIM": write(-6).lookups(CountsLookups::Counted).fast(),
+        Xautoclaim = "XAUTOCLAIM": write(-6).lookups(CountsLookups::Counted).fast(),
         Xinfo = "XINFO": read(-2).keys(Keys::Second),
     }
     Bitmap(BitCmd) {
         Setbit = "SETBIT": write(4).grows(),
-        Getbit = "GETBIT": read(3),
+        Getbit = "GETBIT": read(3).fast(),
         Bitcount = "BITCOUNT": read(-2),
         Bitpos = "BITPOS": read(-3),
         Bitop = "BITOP": write(-4).keys(Keys::AllFromSecond).grows().lookups(CountsLookups::Counted),
         Bitfield = "BITFIELD": write(-2).grows().lookups(CountsLookups::Without(&["SET", "INCRBY"])),
-        BitfieldRo = "BITFIELD_RO": read(-2),
+        BitfieldRo = "BITFIELD_RO": read(-2).fast(),
     }
     Inspect(InspectCmd) {
         Object = "OBJECT": read(-2).keys(Keys::Second),
@@ -748,7 +760,7 @@ commands! {
     }
     Markdown(MarkdownCmd) {
         Set = "MD.SET": write(3).grows(),
-        Get = "MD.GET": read(2),
+        Get = "MD.GET": read(2).fast(),
         Toc = "MD.TOC": read(2),
         Section = "MD.SECTION": read(3),
         Append = "MD.APPEND": write(4).grows(),
@@ -758,9 +770,9 @@ commands! {
         Add = "MEM.ADD": write(-3).grows(),
         // Records that a note was used, which a reader is allowed to do.
         Search = "MEM.SEARCH": read(-3),
-        Get = "MEM.GET": read(3),
+        Get = "MEM.GET": read(3).fast(),
         Del = "MEM.DEL": write(-3),
-        Len = "MEM.LEN": read(2),
+        Len = "MEM.LEN": read(2).fast(),
         Restore = "MEM.RESTORE": write(-9).grows(),
         Touch = "MEM.TOUCH": write(-3),
         Seq = "MEM.SEQ": write(3),
@@ -792,6 +804,8 @@ const MAX_NAME: usize = {
 pub struct Group {
     /// Without the `@`.
     pub name: &'static str,
+    /// With it.
+    pub category: &'static str,
     holds: fn(&Spec) -> bool,
 }
 
@@ -837,40 +851,57 @@ impl Group {
 
 /// Every group but `@all`.
 pub static GROUPS: &[Group] = {
-    const fn group(name: &'static str, holds: fn(&Spec) -> bool) -> Group {
-        Group { name, holds }
+    const fn group(category: &'static str, holds: fn(&Spec) -> bool) -> Group {
+        Group {
+            name: category.split_at(1).1,
+            category,
+            holds,
+        }
     }
 
     &[
-        group("read", |c| c.category == Category::Read),
-        group("write", |c| c.category == Category::Write),
-        group("admin", |c| c.category == Category::Admin),
-        group("pubsub", |c| c.category == Category::PubSub),
-        group("connection", |c| c.category == Category::Connection),
-        group("dangerous", |c| c.dangerous),
-        group("blocking", |c| c.blocks.is_some()),
-        group("keyspace", |c| matches!(c.command, Command::Keys(_))),
-        group("string", |c| matches!(c.command, Command::String(_))),
-        group("hash", |c| matches!(c.command, Command::Hash(_))),
-        group("list", |c| {
+        group("@read", |c| c.category == Category::Read),
+        group("@write", |c| c.category == Category::Write),
+        group("@admin", |c| c.category == Category::Admin),
+        group("@pubsub", |c| c.category == Category::PubSub),
+        group("@connection", |c| c.category == Category::Connection),
+        group("@dangerous", |c| c.dangerous),
+        group("@fast", |c| c.fast),
+        group("@slow", |c| !c.fast),
+        group("@blocking", |c| {
+            let waits = matches!(
+                c.command,
+                Command::Server(ServerCmd::Wait | ServerCmd::Waitaof)
+            );
+            waits || c.blocks.is_some()
+        }),
+        group("@keyspace", |c| {
+            matches!(
+                c.command,
+                Command::Keys(_) | Command::Inspect(InspectCmd::Object)
+            )
+        }),
+        group("@string", |c| matches!(c.command, Command::String(_))),
+        group("@hash", |c| matches!(c.command, Command::Hash(_))),
+        group("@list", |c| {
             matches!(c.command, Command::List(_) | Command::Sort(_))
         }),
-        group("set", |c| {
+        group("@set", |c| {
             matches!(c.command, Command::Set(_) | Command::Sort(_))
         }),
-        group("sortedset", |c| {
+        group("@sortedset", |c| {
             matches!(c.command, Command::ZSet(_) | Command::Sort(_))
         }),
-        group("stream", |c| matches!(c.command, Command::Stream(_))),
-        group("bitmap", |c| matches!(c.command, Command::Bitmap(_))),
-        group("hyperloglog", |c| matches!(c.command, Command::Hll(_))),
-        group("geo", |c| matches!(c.command, Command::Geo(_))),
-        group("transaction", |c| {
+        group("@stream", |c| matches!(c.command, Command::Stream(_))),
+        group("@bitmap", |c| matches!(c.command, Command::Bitmap(_))),
+        group("@hyperloglog", |c| matches!(c.command, Command::Hll(_))),
+        group("@geo", |c| matches!(c.command, Command::Geo(_))),
+        group("@transaction", |c| {
             matches!(c.command, Command::Transaction(_))
         }),
-        group("scripting", |c| matches!(c.command, Command::Script(_))),
-        group("markdown", |c| matches!(c.command, Command::Markdown(_))),
-        group("memory", |c| matches!(c.command, Command::Memory(_))),
+        group("@scripting", |c| matches!(c.command, Command::Script(_))),
+        group("@markdown", |c| matches!(c.command, Command::Markdown(_))),
+        group("@memory", |c| matches!(c.command, Command::Memory(_))),
     ]
 };
 
@@ -894,7 +925,7 @@ pub fn classify(args: &[Vec<u8>]) -> Option<Spec> {
 
 impl Spec {
     /// What is known of it when it is sent with `sub`.
-    fn with_subcommand(&self, sub: &[u8]) -> Self {
+    pub fn with_subcommand(&self, sub: &[u8]) -> Self {
         let mut spec = *self;
         let is = |name: &str| sub.eq_ignore_ascii_case(name.as_bytes());
 
