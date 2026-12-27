@@ -105,6 +105,28 @@ fn a_made_up_payload_cannot_run_other_commands() {
         assert!(reply.starts_with("-ERR Bad data"), "{command}: {reply}");
     }
 
+    // What a bad one had built so far does not get into the next.
+    let sealed = |commands: &[&str]| {
+        let mut payload = b"MQKV\x01".to_vec();
+
+        for command in commands {
+            let args: Vec<Vec<u8>> = command.split(' ').map(|a| a.into()).collect();
+            mq_kv::resp::encode_command(&args, &mut payload);
+        }
+
+        let sum = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &payload);
+        payload.extend_from_slice(sum.as_ref());
+        payload
+    };
+    let half = sealed(&["RPUSH a old", "FLUSHALL"]);
+    assert!(restore(&mut c, "l", "0", &half, &[]).starts_with("-ERR Bad data"));
+
+    for (key, item) in [("l", "new"), ("m", "other"), ("n", "third")] {
+        let whole = sealed(&[&format!("RPUSH a {item}")]);
+        assert_eq!(restore(&mut c, key, "0", &whole, &[]), "+OK");
+        assert_eq!(c.run(&format!("LRANGE {key} 0 -1")), format!("[{item}]"));
+    }
+
     assert_eq!(c.run("GET keep"), "1");
 }
 

@@ -2,6 +2,8 @@
 //! as the AOF rewrite writes them, between a mark and a checksum. It is not
 //! Valkey's RDB encoding, so the two cannot restore each other's.
 
+use std::cell::RefCell;
+
 use aws_lc_rs::digest;
 
 use super::table::{self, Command, GroupVerb, HashCmd, ListCmd, MarkdownCmd, MemoryCmd};
@@ -76,9 +78,28 @@ fn key_position(args: &[Bytes]) -> Option<usize> {
     (command.accepts(args.len()) && args.len() > position).then_some(position)
 }
 
+thread_local! {
+    /// Where `load` builds values. Empty in between, but kept, as making the
+    /// table of all slots takes much longer than most values do.
+    static WORKSHOP: RefCell<Db> = RefCell::new(Db::new());
+}
+
 /// Builds the value of a payload in a keyspace of its own, so that a bad one
 /// changes nothing.
 fn load(key: &[u8], payload: &[u8]) -> std::result::Result<Value, Error> {
+    WORKSHOP.with_borrow_mut(|db| {
+        let built = build(db, key, payload);
+
+        if built.is_err() {
+            // What there was of it.
+            *db = Db::new();
+        }
+
+        built
+    })
+}
+
+fn build(db: &mut Db, key: &[u8], payload: &[u8]) -> std::result::Result<Value, Error> {
     let body = payload.len().checked_sub(SUM).ok_or(BAD_PAYLOAD)?;
     let (body, sum) = payload.split_at(body);
 
@@ -87,9 +108,8 @@ fn load(key: &[u8], payload: &[u8]) -> std::result::Result<Value, Error> {
     }
 
     let mut rest = body.strip_prefix(MAGIC).ok_or(BAD_PAYLOAD)?;
-    let mut db = Db::new();
     let mut log = Log::default();
-    let mut ctx = Context::replaying(&mut db, &mut log);
+    let mut ctx = Context::replaying(db, &mut log);
 
     while !rest.is_empty() {
         let Ok(Some((mut args, used))) = resp::parse(rest) else {
