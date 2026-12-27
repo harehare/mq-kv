@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mq_kv::server::{Config, Store};
-use mq_kv::transport::tls_config;
+use mq_kv::transport::{tls_client_config, tls_config};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -161,5 +161,51 @@ fn client_certificates_can_be_required() {
         .write_all(b"PING\r\n")
         .and_then(|()| without.read_exact(&mut reply));
     assert!(refused.is_err());
+    std::fs::remove_dir_all(&pki.dir).unwrap();
+}
+
+#[test]
+fn keys_move_over_tls() {
+    let pki = pki("migrate");
+    let target = start(&pki, true);
+    let ca = pki.dir.join("ca.pem");
+    let (cert, key) = (pki.dir.join("cert.pem"), pki.dir.join("key.pem"));
+    let run = |with_certificate: bool| {
+        let identity = with_certificate.then_some((cert.as_path(), key.as_path()));
+        let tls = tls_client_config(&ca, identity).unwrap();
+        let listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = Config::default();
+        config.primary.tls = Some(tls);
+        std::thread::spawn(move || mq_kv::server::run(listener, Store::new(config)));
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"SET k v\r\n").unwrap();
+        expect(&mut c, b"+OK\r\n");
+        c
+    };
+    let port = target.port();
+
+    // Neither without the certificate it asks for, nor by a name that its own
+    // one does not have.
+    for (with_certificate, host) in [(false, "localhost"), (true, "127.0.0.1")] {
+        let mut c = run(with_certificate);
+        write!(c, "MIGRATE {host} {port} k 0 5000\r\nEXISTS k\r\n").unwrap();
+        expect(&mut c, b"-IOERR ");
+        let mut rest = Vec::new();
+
+        while !rest.ends_with(b":1\r\n") {
+            let mut byte = [0];
+            c.read_exact(&mut byte).unwrap();
+            rest.push(byte[0]);
+        }
+    }
+
+    let mut c = run(true);
+    write!(c, "MIGRATE localhost {port} k 0 5000\r\nEXISTS k\r\n").unwrap();
+    expect(&mut c, b"+OK\r\n:0\r\n");
+    let mut there = connect(target, &pki, true);
+    there.write_all(b"GET k\r\n").unwrap();
+    expect(&mut there, b"$1\r\nv\r\n");
     std::fs::remove_dir_all(&pki.dir).unwrap();
 }

@@ -88,11 +88,19 @@ pub(crate) fn connect(
     credentials: &Credentials,
     timeout: Duration,
 ) -> io::Result<Box<dyn Stream>> {
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::other("host has no address"))?;
-    let socket = TcpStream::connect_timeout(&addr, timeout)?;
+    // A name may stand for an IPv6 address first, and the server listen on the
+    // other one only.
+    let mut socket = Err(io::Error::other("host has no address"));
+
+    for addr in (host, port).to_socket_addrs()? {
+        socket = TcpStream::connect_timeout(&addr, timeout);
+
+        if socket.is_ok() {
+            break;
+        }
+    }
+
+    let socket = socket?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     Ok(match &credentials.tls {
