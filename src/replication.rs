@@ -25,6 +25,9 @@ pub const RETRY: Duration = Duration::from_secs(1);
 /// Batches waiting to be applied before the thread stops reading.
 const QUEUE: usize = 64;
 
+/// Starts the error of a replica that names its own primary.
+pub const REFERRAL: &str = "REFERRAL";
+
 /// How to log in to a primary.
 #[derive(Clone, Default)]
 pub struct Credentials {
@@ -43,8 +46,15 @@ pub enum Event {
     /// Commands received from the primary. Nothing more is read until they are
     /// acknowledged.
     Commands(Vec<Args>),
-    /// The connection ended, and why. Nothing more comes from this link.
-    Disconnected(String),
+    /// The other is a replica itself, of this host and port.
+    Referred(String, u16),
+    /// The connection ended. Nothing more comes from this link.
+    Disconnected {
+        /// What went wrong.
+        why: String,
+        /// `SYNC` was sent and not answered, so the other may have acted on it.
+        asked: bool,
+    },
 }
 
 /// How far this replica is, counted in bytes of the stream since its copy.
@@ -143,7 +153,9 @@ pub fn ask(host: &str, port: u16, credentials: &Credentials, question: &Args) ->
     }
 }
 
-/// Reads until the link fails, returning `Ok` once the event loop lets go.
+/// Reads until the link fails, returning `Ok` once the event loop lets go. `asked`
+/// is set while `SYNC` waits for its answer.
+#[allow(clippy::too_many_arguments)]
 fn follow(
     host: &str,
     port: u16,
@@ -152,6 +164,7 @@ fn follow(
     send: &SyncSender<Event>,
     acks: &Receiver<Option<Ack>>,
     waker: &Waker,
+    asked: &mut bool,
 ) -> io::Result<()> {
     let mut stream = connect(host, port, credentials, TIMEOUT)?;
     let emit = |event| send.send(event).is_ok() && waker.wake().is_ok();
@@ -159,6 +172,7 @@ fn follow(
 
     log_in(credentials, &mut hello);
     resp::encode_command(sync, &mut hello);
+    *asked = true;
     stream.write_all(&hello)?;
     stream.flush()?;
 
@@ -181,6 +195,7 @@ fn follow(
         while !connected && !input.is_empty() {
             if input[0] == b'*' {
                 connected = true;
+                *asked = false;
 
                 if !emit(Event::Connected) {
                     return Ok(());
@@ -197,6 +212,18 @@ fn follow(
                 .trim_end()
                 .to_string();
             if replies == 0 || !line.starts_with('+') {
+                *asked = false;
+                let referral = line
+                    .strip_prefix('-')
+                    .and_then(|l| l.strip_prefix(REFERRAL));
+
+                if let Some((host, port)) = referral.and_then(|to| to.trim().split_once(' '))
+                    && let Ok(port) = port.parse()
+                    && !emit(Event::Referred(host.to_string(), port))
+                {
+                    return Ok(());
+                }
+
                 return Err(io::Error::other(format!("primary replied {line}")));
             }
 
@@ -270,6 +297,7 @@ impl Link {
         let target = host.clone();
         std::thread::spawn(move || {
             std::thread::sleep(delay);
+            let mut asked = false;
             let ended = follow(
                 &target,
                 port,
@@ -278,10 +306,16 @@ impl Link {
                 &send,
                 &ack_receiver,
                 &waker,
+                &mut asked,
             );
 
             if let Err(e) = ended
-                && send.send(Event::Disconnected(e.to_string())).is_ok()
+                && send
+                    .send(Event::Disconnected {
+                        why: e.to_string(),
+                        asked,
+                    })
+                    .is_ok()
             {
                 let _ = waker.wake();
             }

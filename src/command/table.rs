@@ -432,6 +432,9 @@ commands! {
         Select = "SELECT": connection(2),
         Command = "COMMAND": connection(-1),
         Cluster = "CLUSTER": connection(-2),
+        Asking = "ASKING": connection(1),
+        Readonly = "READONLY": connection(1),
+        Readwrite = "READWRITE": connection(1),
     }
     Server(ServerCmd) {
         Client = "CLIENT": connection(-2),
@@ -449,6 +452,7 @@ commands! {
         Bgrewriteaof = "BGREWRITEAOF": admin(1),
         Replicaof = "REPLICAOF": admin(3),
         Slaveof = "SLAVEOF": admin(3),
+        Failover = "FAILOVER": admin(-1),
         Shutdown = "SHUTDOWN": admin(-1),
         Role = "ROLE": admin(1),
         Sync = "SYNC": admin(-1),
@@ -748,8 +752,8 @@ pub fn lookup(name: &[u8]) -> Option<&'static Spec> {
     BY_NAME.get(&*upper).copied()
 }
 
-/// Like `lookup`, but `CLIENT LIST` and `CLIENT KILL` are for administrators,
-/// and `ACL WHOAMI` is for everyone.
+/// Like `lookup`, but what `CLIENT` does to others is for administrators, and
+/// `ACL WHOAMI` is for everyone.
 pub fn classify(args: &[Vec<u8>]) -> Option<Spec> {
     let mut spec = *lookup(args.first()?)?;
     let sub = |name: &str| {
@@ -758,7 +762,9 @@ pub fn classify(args: &[Vec<u8>]) -> Option<Spec> {
     };
 
     match spec.command {
-        Command::Server(ServerCmd::Client) if sub("LIST") || sub("KILL") => {
+        Command::Server(ServerCmd::Client)
+            if ["LIST", "KILL", "PAUSE", "UNPAUSE"].into_iter().any(sub) =>
+        {
             spec.category = Category::Admin;
             spec.dangerous = true;
         }

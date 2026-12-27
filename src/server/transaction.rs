@@ -33,6 +33,7 @@ fn queueable(command: Command) -> bool {
                 | ServerCmd::Save
                 | ServerCmd::Replicaof
                 | ServerCmd::Slaveof
+                | ServerCmd::Failover
                 | ServerCmd::Shutdown
                 | ServerCmd::Monitor
                 | ServerCmd::Bgrewriteaof

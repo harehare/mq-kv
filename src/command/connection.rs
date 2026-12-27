@@ -33,6 +33,11 @@ pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
             }
             _ => Err(Error::Other("ERR only CLUSTER KEYSLOT key is supported")),
         },
+        // Every replica may be read anyway. Clients made for clusters ask first.
+        ConnectionCmd::Readonly | ConnectionCmd::Readwrite => Ok(Reply::ok()),
+        ConnectionCmd::Asking => Err(Error::Other(
+            "ERR This instance has cluster support disabled",
+        )),
         ConnectionCmd::Auth | ConnectionCmd::Quit | ConnectionCmd::Reset => {
             Err(Error::Other("ERR command is not allowed here"))
         }

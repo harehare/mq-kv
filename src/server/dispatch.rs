@@ -265,7 +265,8 @@ impl Store {
 
     /// Evicts if needed. A replica takes whatever its primary holds.
     fn check_memory(&mut self, spec: &Spec) -> Result<(), Reply> {
-        if !self.is_replica() && !self.free_memory() && spec.grows {
+        // A pause also ends what eviction would change.
+        if !self.is_replica() && !self.is_paused() && !self.free_memory() && spec.grows {
             return Err(error(
                 "OOM command not allowed when used memory > 'maxmemory'.",
             ));

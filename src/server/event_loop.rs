@@ -167,7 +167,7 @@ impl Connection {
         let mut ahead = VecDeque::new();
         let batch = store.batch(self.id);
 
-        while !self.closing && !store.is_blocked(self.id) {
+        while !self.closing && !store.is_blocked(self.id) && !store.is_postponed(self.id) {
             if batch > 1 && ahead.is_empty() && !self.partial.is_open() {
                 ahead.reserve(batch);
                 parse_ahead(&self.input[self.used..], batch, &mut ahead);
@@ -195,6 +195,10 @@ impl Connection {
                         // body is commands. Nothing after this may run.
                         eprintln!("mq-kv: closing a connection that sends HTTP");
                         self.closing = true;
+                    } else if store.postpone(self.id, &args) {
+                        // Left in the input.
+                        self.used -= n;
+                        break;
                     } else {
                         self.answer(store, args)?;
                     }
@@ -501,6 +505,13 @@ impl Server {
 
     /// Replies to clients that stopped waiting, and runs what they sent meanwhile.
     fn resume(&mut self) -> io::Result<()> {
+        for id in self.store.take_postponed() {
+            if let Some(connection) = self.connections.get_mut(&id.token()) {
+                connection.process(&mut self.store, Instant::now() + TURN)?;
+                self.answer_soon(id.token())?;
+            }
+        }
+
         loop {
             let unblocked = self.store.take_unblocked();
 
@@ -610,6 +621,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
     let mut events = Events::with_capacity(1024);
     poll.registry()
         .register(&mut listener, LISTENER, Interest::READABLE)?;
+    store.port = listener.local_addr().ok().map(|addr| addr.port());
     store.set_waker(Waker::new(poll.registry(), WAKER)?);
     let mut server = Server {
         poll,
@@ -682,6 +694,8 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         server.store.serve_waiting();
         server.resume()?;
         server.release();
+        // After it, so that the replies to what the replica has are sent.
+        server.store.tend_failover();
         server.store.request_acks();
 
         for id in server.copies_due() {

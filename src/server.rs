@@ -12,7 +12,9 @@ mod copy;
 mod dispatch;
 mod election;
 mod event_loop;
+mod failover;
 mod notify;
+mod pause;
 mod pubsub;
 mod quorum;
 mod replica;
@@ -177,6 +179,8 @@ struct Replica {
     confirmed: Option<std::time::Instant>,
     /// Which server of the group it is.
     member: Option<String>,
+    /// Where it listens, once it says.
+    address: Option<(String, u16)>,
 }
 
 /// The data, its log and everything shared between connections.
@@ -220,6 +224,10 @@ pub struct Store {
     file_copies: copy::FileCopies,
     group: Option<election::Group>,
     pings: quorum::Pings,
+    pauses: pause::Pauses,
+    failover: Option<failover::Failover>,
+    /// Where this server listens, once it does.
+    port: Option<u16>,
     unsynced: sync::Unsynced,
     /// The offset the reply being made must wait for.
     hold: Option<Offset>,
@@ -277,6 +285,9 @@ impl Store {
             file_copies: Default::default(),
             group: None,
             pings: Default::default(),
+            pauses: Default::default(),
+            failover: None,
+            port: None,
             unsynced: Default::default(),
             hold: None,
             abandoned: false,
@@ -463,6 +474,7 @@ impl Store {
         self.unblock(id);
         self.sessions.remove(&id);
         self.replicas.remove(&id);
+        self.drop_postponed(id);
     }
 
     /// Removes some of what has expired in one database.
@@ -497,7 +509,7 @@ impl Store {
     /// How long until more that has expired is to be removed, if much is left.
     fn expire_wait(&self) -> Option<Duration> {
         let pause = EXPIRE_PAUSE.saturating_sub(self.expired_at.elapsed());
-        (!self.behind.is_empty()).then_some(pause)
+        (!self.behind.is_empty() && !self.is_paused()).then_some(pause)
     }
 
     /// Goes on removing, between the turns of `cron`, while much is left: one
@@ -523,7 +535,7 @@ impl Store {
     fn cron(&mut self) -> io::Result<()> {
         let now = now_ms();
 
-        if !self.is_replica() {
+        if !self.is_replica() && !self.is_paused() {
             for db in DbIndex::all() {
                 self.expire_some(db, now);
             }

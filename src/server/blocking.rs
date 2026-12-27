@@ -207,9 +207,11 @@ impl Store {
         }
     }
 
-    /// The earliest time a waiting client gives up.
+    /// The earliest time that something is given up or ends.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.blocking.deadlines.first().map(|&(at, _)| at)
+        let waiting = self.blocking.deadlines.first().map(|&(at, _)| at);
+        let others = [self.pause_end(), self.failover_deadline()];
+        others.into_iter().chain([waiting]).flatten().min()
     }
 
     /// Gives up for those whose time has passed.

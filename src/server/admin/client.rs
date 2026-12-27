@@ -65,6 +65,8 @@ impl Store {
                         .collect::<String>(),
                 )
             }
+            (b"PAUSE", rest) => self.pause(rest),
+            (b"UNPAUSE", []) => self.unpause(),
             (b"KILL", [filter, value]) => self.kill(filter, &text(value)),
             _ => error("ERR unsupported CLIENT subcommand"),
         }

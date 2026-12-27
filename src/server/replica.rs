@@ -86,7 +86,13 @@ impl Store {
                 self.held = backlog.rewind();
                 hello.push(backlog.id().to_string().into_bytes());
                 hello.push(self.held.to_string().into_bytes());
+            } else {
+                hello.extend([Vec::new(), Vec::new()]);
             }
+
+            let listening = self.port.map_or(String::new(), |port| port.to_string());
+            hello.push(listening.into_bytes());
+            hello.extend(self.take_over_word().map(<[u8]>::to_vec));
 
             let link = Link::start(
                 host,
@@ -141,16 +147,16 @@ impl Store {
             return Reply::Error("ERR the group chooses its primary".into());
         }
 
+        if self.failover.is_some() {
+            return Reply::Error("ERR REPLICAOF not allowed while failing over.".into());
+        }
+
         if host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE") {
             // Keeps the data and starts taking writes.
             if self.primary.is_some() || self.is_replaced() {
-                self.start_term();
-                self.begin_history();
+                self.promote();
             }
 
-            self.held = Offset::default();
-            self.primary = None;
-            self.upstream = None;
             return Reply::ok();
         }
 
@@ -165,14 +171,30 @@ impl Store {
         }
     }
 
+    /// Becomes a primary with the data there is.
+    pub(super) fn promote(&mut self) {
+        self.start_term();
+        self.begin_history();
+        self.held = Offset::default();
+        self.primary = None;
+        self.upstream = None;
+    }
+
+    /// The reply to one that would be a replica of a replica.
+    fn refer(&self) -> Reply {
+        match (&self.primary, &self.upstream) {
+            // Its own primary may be as good, once it is known to be one.
+            (Some((host, port)), Some(upstream)) if upstream.up && self.group.is_none() => {
+                Reply::Error(format!("{} {host} {port}", crate::replication::REFERRAL))
+            }
+            _ => Reply::Error("ERR a replica cannot have replicas".into()),
+        }
+    }
+
     /// Turns the client into a replica: the data now, then every change.
     pub(super) fn sync(&mut self, id: ClientId, args: &[Bytes]) -> Option<Reply> {
-        if self.is_replica() {
-            return Some(Reply::Error("ERR a replica cannot have replicas".into()));
-        }
-
-        // `SYNC [term [member [history offset]]]`: the newest term the replica knows
-        // of, and where its data ends.
+        // `SYNC [term [member [history offset [port [FAILOVER|FORCE]]]]]`: the newest
+        // term the replica knows of, where its data ends and where it listens.
         let number = |at: usize| args.get(at).map(|arg| parse(arg));
         let theirs = number(1).unwrap_or(Some(0)).map(Term::new);
         let member = args.get(2).filter(|m| !m.is_empty());
@@ -182,6 +204,20 @@ impl Store {
         let Some(theirs) = theirs else {
             return Some(Reply::Error("ERR invalid term".into()));
         };
+
+        if self.is_replica() {
+            let Some(word) = args.get(6) else {
+                return Some(self.refer());
+            };
+            let backlog = self.backlog.as_ref();
+            let held = place
+                .zip(backlog)
+                .is_some_and(|((history, offset), log)| log.since(history, offset).is_some());
+
+            if let Err(refused) = self.take_over(held, word) {
+                return Some(refused);
+            }
+        }
 
         if let Some(group) = &self.group
             && !member.as_ref().is_some_and(|m| group.has(m))
@@ -234,7 +270,14 @@ impl Store {
                 (stream, 0, Some(Copying::default()))
             }
         };
+        let port = number(5).flatten().and_then(|n| u16::try_from(n).ok());
+        let seen = self.sessions.get(&id).and_then(|s| split_address(&s.addr));
+        let address = match member.as_deref().and_then(split_address) {
+            Some(address) => Some(address),
+            None => seen.map(|(host, _)| host).zip(port),
+        };
         let replica = Replica {
+            address,
             stream,
             copying,
             // As the offset only jumps ahead, what it counts of older histories stays
@@ -276,10 +319,9 @@ impl Store {
         }
 
         let replicas = self.replicas.iter().map(|(id, replica)| {
-            // Outside a group, a replica does not say where it listens.
             let seen = self.sessions.get(id).map_or("", |s| s.addr.as_str());
-            let (host, port) = match replica.member.as_deref().and_then(split_address) {
-                Some(address) => address,
+            let (host, port) = match &replica.address {
+                Some(address) => address.clone(),
                 None => (split_address(seen).map_or(String::new(), |(h, _)| h), 0),
             };
             Reply::Array(vec![
@@ -325,6 +367,8 @@ impl Store {
             ),
         };
 
+        info += &format!("master_failover_state:{}\r\n", self.failover_state());
+
         if let Some(group) = &self.group {
             info += &format!(
                 "group_me:{}\r\ngroup_heard_term:{}\r\n",
@@ -348,6 +392,7 @@ impl Store {
                     upstream.loading = Some(Databases::default());
                     upstream.transaction = None;
                     upstream.up = false;
+                    self.finish_failover();
                 }
                 Ok(Event::Commands(commands)) => {
                     upstream.unacked = true;
@@ -365,7 +410,12 @@ impl Store {
                         commands.by_ref().take(ahead).for_each(|c| self.receive(c));
                     }
                 }
-                Ok(Event::Disconnected(why)) => {
+                Ok(Event::Referred(host, port)) if self.group.is_none() => {
+                    eprintln!("mq-kv: the primary is now {}", join_address(&host, port));
+                    self.primary = Some((host, port));
+                }
+                Ok(Event::Referred(..)) => {}
+                Ok(Event::Disconnected { why, asked }) => {
                     if upstream.up || upstream.loading.is_some() {
                         eprintln!("mq-kv: lost the primary: {why}");
                     }
@@ -373,7 +423,12 @@ impl Store {
                     // A new link, which says where the data ends now.
                     self.held = upstream.applied();
                     self.upstream = None;
-                    self.connect_primary(RETRY);
+                    self.failover_failed(&why, asked);
+
+                    if self.primary.is_some() {
+                        self.connect_primary(RETRY);
+                    }
+
                     return;
                 }
                 Err(_) => return,
