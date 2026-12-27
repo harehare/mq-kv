@@ -947,6 +947,10 @@ ACL SETUSER quick reset +@all -@admin
 ACL DRYRUN quick CLIENT NO-EVICT on
 ACL DRYRUN quick CLIENT NO-TOUCH on
 ACL DELUSER quick
+BGSAVE nope
+BGSAVE SCHEDULE x
+BGSAVE CANCEL x
+BGSAVE CANCEL
 CONFIG GET maxmemory-samples
 CONFIG SET maxmemory-samples 0
 CONFIG SET maxmemory-samples 65

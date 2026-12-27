@@ -66,8 +66,25 @@ impl Store {
         None
     }
 
-    /// `BGSAVE`
-    pub(super) fn background_save(&mut self) -> Reply {
+    /// `BGSAVE [SCHEDULE | CANCEL]`
+    pub(super) fn background_save(&mut self, options: &[Bytes]) -> Reply {
+        match options {
+            [] => {}
+            // One is never put off, so this changes nothing.
+            [word] if word.eq_ignore_ascii_case(b"SCHEDULE") => {}
+            [word] if word.eq_ignore_ascii_case(b"CANCEL") => {
+                let cancelled = self.backups.cancel();
+                self.drop_failed_copies();
+
+                return if cancelled {
+                    Reply::Simple("Background saving cancelled")
+                } else {
+                    error("ERR Background saving is currently not in progress or scheduled")
+                };
+            }
+            _ => return error("ERR syntax error"),
+        }
+
         match self.begin_backup(now_ms()) {
             Ok(()) => Reply::Simple("Background saving started"),
             Err(e) => error(format!("ERR {e}")),

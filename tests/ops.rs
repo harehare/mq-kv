@@ -1,7 +1,7 @@
 mod common;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Client, serve, start, temp};
 
@@ -163,6 +163,58 @@ fn the_acl_file_round_trips() {
     assert_eq!(loaded.user("u"), acl.user("u"));
     assert_eq!(loaded.user("default"), acl.user("default"));
     assert!(loaded.authenticate("u", b"pw") && !loaded.authenticate("u", b"other"));
+}
+
+#[test]
+fn a_backup_that_is_cancelled_leaves_nothing() {
+    let dir = temp("cancelled");
+    let target = dir.clone();
+    let mut c = Client::new(common::serve(|| {
+        let mut store = Store::new(Config::default());
+        store.backups.dir = Some(target);
+        store
+    }));
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+
+    for i in 0..1000 {
+        c.run(&format!("SET k{i} v"));
+    }
+
+    assert_eq!(c.run("BGSAVE SCHEDULE x"), "-ERR syntax error");
+    assert!(
+        c.run("BGSAVE CANCEL")
+            .starts_with("-ERR Background saving is")
+    );
+    assert_eq!(files(), 0);
+
+    // All at once, so that the first is still being written.
+    let command = |words: &[&str]| {
+        let args: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        let mut out = Vec::new();
+        mq_kv::resp::encode_command(&args, &mut out);
+        out
+    };
+    let (save, cancel) = (command(&["BGSAVE"]), command(&["BGSAVE", "CANCEL"]));
+    c.write(&[save.clone(), cancel, save].concat());
+    assert_eq!(c.read(), "+Background saving started");
+    assert_eq!(c.read(), "+Background saving cancelled");
+    assert_eq!(c.read(), "+Background saving started");
+
+    // Only the second one is there in the end.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let done = |c: &mut Client| {
+        let info = c.run("INFO persistence");
+        info.contains("rdb_bgsave_in_progress:0") && info.contains("rdb_last_bgsave_status:ok")
+    };
+
+    while !done(&mut c) || files() != 1 {
+        assert!(Instant::now() < deadline, "{}", files());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    assert!(file.path().extension().is_some_and(|e| e == "aof"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

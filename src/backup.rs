@@ -4,15 +4,33 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::aof::snapshot;
 use crate::db::Databases;
 use crate::writer::FileWriter;
 
-fn temp_of(path: &Path) -> PathBuf {
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".tmp");
-    temp.into()
+/// A file that takes its place once it is whole, and is removed if it never is.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn of(path: &Path) -> Self {
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".tmp");
+        Self(temp.into())
+    }
+
+    fn becomes(self, path: &Path) -> io::Result<()> {
+        std::fs::rename(&self.0, path)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Not there any more if it took its place.
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn create_private(path: &Path) -> io::Result<File> {
@@ -25,11 +43,11 @@ fn create_private(path: &Path) -> io::Result<File> {
 
 /// Writes a file only its owner can read, replacing `path` in one step.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    let temp = temp_of(path);
-    let mut file = create_private(&temp)?;
+    let temp = Temp::of(path);
+    let mut file = create_private(&temp.0)?;
     file.write_all(data)?;
     file.sync_all()?;
-    std::fs::rename(temp, path)
+    temp.becomes(path)
 }
 
 /// Point-in-time copies of the data set.
@@ -41,10 +59,16 @@ pub struct Backups {
     pub every: u64,
     /// Older backups are deleted; 0 keeps all.
     pub keep: usize,
-    running: Option<FileWriter<()>>,
+    running: Option<Running>,
     started: u64,
     saved: u64,
     failed: bool,
+}
+
+struct Running {
+    file: FileWriter<()>,
+    /// Set by whoever is first: the writer to put it in its place, or `cancel`.
+    decided: Arc<AtomicBool>,
 }
 
 /// `backup-<ms>.aof` only, so pruning never touches other files.
@@ -91,8 +115,8 @@ impl Backups {
         self.running.is_some()
     }
 
-    /// Where a backup taken at `now` goes.
-    fn target(&self, now: u64) -> io::Result<(PathBuf, PathBuf)> {
+    /// Where a backup taken at `now` goes, noting that it is started.
+    fn target(&mut self, now: u64) -> io::Result<(PathBuf, PathBuf)> {
         let Some(dir) = self.dir.clone() else {
             return Err(io::Error::other("no --backup-dir is configured"));
         };
@@ -101,14 +125,15 @@ impl Backups {
             return Err(io::Error::other("Background save already in progress"));
         }
 
-        let path = dir.join(format!("backup-{now}.aof"));
+        // Never the name of the one before, which may still be cleaning up.
+        self.started = now.max(self.started + 1);
+        let path = dir.join(format!("backup-{}.aof", self.started));
         Ok((dir, path))
     }
 
     /// Copies `dbs` as they are now, returning once it is on disk.
     pub fn save(&mut self, dbs: &Databases, now: u64) -> io::Result<()> {
         let (dir, path) = self.target(now)?;
-        self.started = now;
         let outcome = std::fs::create_dir_all(&dir)
             .and_then(|()| write_private(&path, &snapshot(dbs, now)))
             .and_then(|()| prune(&dir, self.keep));
@@ -119,38 +144,58 @@ impl Backups {
     /// Starts a backup, to be given data by `write`.
     pub fn begin(&mut self, now: u64) -> io::Result<()> {
         let (dir, path) = self.target(now)?;
-        let (keep, temp) = (self.keep, temp_of(&path));
-        let (parent, made) = (dir.clone(), temp.clone());
+        let (keep, temp) = (self.keep, Temp::of(&path));
+        let (parent, made) = (dir.clone(), temp.0.clone());
+        let decided = Arc::new(AtomicBool::new(false));
+        let cancelled = decided.clone();
         let open = move || {
             std::fs::create_dir_all(&parent)?;
             create_private(&made)
         };
         let finish = move |_| {
-            std::fs::rename(temp, path)?;
+            if cancelled.swap(true, Ordering::AcqRel) {
+                return Err(io::Error::other("cancelled"));
+            }
+
+            temp.becomes(&path)?;
             prune(&dir, keep)
         };
-        self.started = now;
-        self.running = Some(FileWriter::start(open, finish));
+        let file = FileWriter::start(open, finish);
+        self.running = Some(Running { file, decided });
         Ok(())
+    }
+
+    /// Gives up the backup being written. `false` if there is none, or if it is
+    /// whole already.
+    pub fn cancel(&mut self) -> bool {
+        let undecided = |r: &Running| !r.decided.swap(true, Ordering::AcqRel);
+
+        if !self.running.as_ref().is_some_and(undecided) {
+            return false;
+        }
+
+        // Without its writer, what is written so far is removed.
+        self.running = None;
+        true
     }
 
     /// Adds encoded commands to the backup.
     pub fn write(&self, commands: Vec<u8>) {
-        if let Some(file) = &self.running {
-            file.write(commands);
+        if let Some(running) = &self.running {
+            running.file.write(commands);
         }
     }
 
     /// Says that the backup has everything.
     pub fn end(&self) {
-        if let Some(file) = &self.running {
-            file.end();
+        if let Some(running) = &self.running {
+            running.file.end();
         }
     }
 
     /// Bytes given to `write` that are not written yet.
     pub fn waiting(&self) -> usize {
-        self.running.as_ref().map_or(0, FileWriter::waiting)
+        self.running.as_ref().map_or(0, |r| r.file.waiting())
     }
 
     fn finish(&mut self, error: Option<&io::Error>) {
@@ -165,7 +210,7 @@ impl Backups {
     /// Collects a finished backup. Whether another is due.
     pub fn tick(&mut self, now: u64) -> bool {
         if let Some(running) = &self.running {
-            let Some(outcome) = running.poll() else {
+            let Some(outcome) = running.file.poll() else {
                 return false;
             };
 
