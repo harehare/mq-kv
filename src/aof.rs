@@ -229,6 +229,31 @@ impl<R: Read> Commands<R> {
         }
     }
 
+    /// Whether whole commands come after one that seems to be cut short. A crash
+    /// leaves nothing after it, so then its length is wrong. To be asked at the
+    /// end of the log.
+    fn goes_on(&self) -> bool {
+        let rest = &self.buffer[self.used..];
+
+        memchr::memmem::find_iter(rest, b"\r\n*").any(|at| {
+            let Ok(Some((args, _))) = resp::parse(&rest[at + 2..]) else {
+                return false;
+            };
+            let Ok(logged) = Logged::parse(args) else {
+                return false;
+            };
+            let Some(spec) = table::lookup(&logged.args[0]) else {
+                return false;
+            };
+            // Those in a payload of `RESTORE`, which may be what is cut short,
+            // name an empty key.
+            let mut keys = spec.keys(&logged.args).peekable();
+            spec.accepts(logged.args.len())
+                && keys.peek().is_some()
+                && keys.all(|key| !key.is_empty())
+        })
+    }
+
     /// Reads more, unless nothing is left.
     fn fill(&mut self) -> io::Result<bool> {
         self.buffer.drain(..self.used);
@@ -258,6 +283,14 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<u64> {
 
         // At the end, or cut short by a crash mid-write.
         let Some(logged) = commands.next()? else {
+            if commands.goes_on() {
+                return Err(corrupt(
+                    "a command is cut short, yet others follow it. To start without all \
+                     from there on, cut the file off at that byte",
+                    offset,
+                ));
+            }
+
             // An unfinished transaction is dropped as a whole.
             return Ok(open.map_or(offset, |transaction| transaction.start));
         };
@@ -281,6 +314,10 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<u64> {
                 for (offset, command) in &transaction.commands {
                     apply(dbs, command, *offset)?;
                 }
+            }
+            // Perhaps what was its end, and all after it would go with it.
+            None if open.is_some() => {
+                return Err(corrupt("unknown command in a transaction", offset));
             }
             _ => match &mut open {
                 Some(transaction) => transaction.commands.push((offset, logged)),
@@ -733,6 +770,42 @@ mod tests {
             let good = replay(&mut dbs, Slow(&log[..cut], 7)).unwrap();
             assert_eq!(good, ends[whole] as u64);
             assert_eq!(dbs[DbIndex::FIRST].dict.len(), usize::from(whole > 0));
+        }
+    }
+
+    #[test]
+    fn a_wrong_length_does_not_take_what_follows_with_it() {
+        let set: &[&[u8]] = &[b"SET", b"key", b"value"];
+        let whole = encoded(&[set]).len();
+        let mut log = encoded(&[set; 5]);
+        // The length of the value of the second one.
+        let at = whole * 2 - 10;
+        assert_eq!(log[at], b'5');
+        log.splice(at..=at, *b"5000");
+        let error = replay(&mut Databases::default(), &log[..]).unwrap_err();
+        let told = format!("corrupt AOF at byte {whole}: a command is cut short");
+        assert!(error.to_string().starts_with(&told), "{error}");
+
+        // The same for what was the end of a transaction.
+        let lost = encoded(&[&[b"MULTI"], set, &[b"EXFC"], set]);
+        let error = replay(&mut Databases::default(), &lost[..]).unwrap_err();
+        assert!(error.to_string().contains("unknown command"), "{error}");
+    }
+
+    #[test]
+    fn a_payload_cut_short_is_not_taken_for_a_wrong_length() {
+        let payload = encoded(&[
+            &[b"HSET", b"", b"a", b"1"],
+            &[b"HPEXPIREAT", b"", b"1900000000000", b"FIELDS", b"1", b"a"],
+            &[b"HSET", b"", b"b", b"1"],
+        ]);
+        let set: &[&[u8]] = &[b"SET", b"key", b"value"];
+        let whole = encoded(&[set]).len();
+        let log = encoded(&[set, &[b"RESTORE", b"h", b"0", &payload]]);
+
+        for cut in whole..log.len() {
+            let good = replay(&mut Databases::default(), &log[..cut]).unwrap();
+            assert_eq!(good, whole as u64, "cut at {cut}");
         }
     }
 
