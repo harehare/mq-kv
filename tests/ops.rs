@@ -984,3 +984,74 @@ fn the_use_of_memory_is_judged() {
     assert!(!c.run("MEMORY DOCTOR").contains("Nearly full"));
     assert!(c.run("MEMORY NOPE").starts_with("-ERR unknown subcommand"));
 }
+
+#[test]
+fn packing_data_together_changes_nothing() {
+    let mut c = Client::new(start(Config::default));
+    assert!(c.run("CONFIG SET activedefrag maybe").starts_with("-ERR"));
+
+    for i in 0..300 {
+        c.run(&format!("SET s{i} {}", "x".repeat(i)));
+        c.run(&format!("HSET h{} f{i} {i}", i % 3));
+        c.run(&format!("RPUSH l{} {i}", i % 3));
+        c.run(&format!("SADD t{} m{i}", i % 3));
+        c.run(&format!("ZADD z{} {i} m{i}", i % 3));
+        c.run(&format!("XADD x{} {}-1 f {i}", i % 3, i + 1));
+    }
+    // Too large to be copied, so only its entry moves.
+    c.run(&format!("SET large {}", "y".repeat(100_000)));
+    c.run("EXPIRE s7 1000");
+    c.run("HEXPIRE h1 1000 FIELDS 1 f1");
+    c.run("XGROUP CREATE x1 g 0");
+    c.run("XREADGROUP GROUP g me COUNT 5 STREAMS x1 >");
+    c.run("SELECT 3");
+    c.run("SET other db");
+    c.run("SELECT 0");
+
+    let digest = |c: &mut Client| {
+        let mut all = Vec::new();
+        for i in 0..300 {
+            all.push(c.run(&format!("GET s{i}")));
+        }
+        for i in 0..3 {
+            for f in i..300 {
+                all.push(c.run(&format!("HGET h{i} f{f}")));
+                all.push(c.run(&format!("SISMEMBER t{i} m{f}")));
+            }
+            all.push(c.run(&format!("LRANGE l{i} 0 -1")));
+            all.push(c.run(&format!("ZRANGE z{i} 0 -1 WITHSCORES")));
+            all.push(c.run(&format!("ZRANGE z{i} 50 90 BYSCORE")));
+            all.push(c.run(&format!("XRANGE x{i} - +")));
+        }
+        all.push(c.run("GET large"));
+        all.push(c.run("EXPIRETIME s7"));
+        all.push(c.run("HEXPIRETIME h1 FIELDS 1 f1"));
+        all.push(c.run("XPENDING x1 g"));
+        all.push(c.run("DBSIZE"));
+        c.run("SELECT 3");
+        all.push(c.run("GET other"));
+        c.run("SELECT 0");
+        all
+    };
+    let before = digest(&mut c);
+
+    c.run("CONFIG SET active-defrag-ignore-bytes 1 active-defrag-threshold-lower 1");
+    assert_eq!(c.run("CONFIG SET activedefrag yes"), "+OK");
+    let moved = |c: &mut Client| {
+        let info = c.run("INFO memory");
+        let hits = info.split("active_defrag_key_hits:").nth(1).unwrap();
+        let hits: String = hits.chars().take_while(char::is_ascii_digit).collect();
+        hits.parse::<usize>().unwrap()
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while moved(&mut c) < 317 {
+        assert!(std::time::Instant::now() < until, "nothing was moved");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    assert_eq!(digest(&mut c), before);
+    // What was moved can still be changed and freed.
+    c.run("ZADD z1 1000 m1");
+    assert!(c.run("ZRANGE z1 -1 -1").contains("m1"));
+    assert_eq!(c.run("FLUSHALL"), "+OK");
+}

@@ -6,6 +6,7 @@
 | Change settings | `CONFIG SET`; lasts until restart, and paths cannot be changed |
 | Limit memory | `--maxmemory` with `--maxmemory-policy` |
 | See what memory is used for | `INFO memory`, `MEMORY STATS`, `MEMORY DOCTOR` |
+| Give back memory left between data after many deletes | `CONFIG SET activedefrag yes`, or `--activedefrag yes` |
 | Limit connections | `--maxclients`, `--timeout` |
 | Move keys to another mq-kv | `MIGRATE host port "" db timeout KEYS key...`; other clients wait meanwhile, so move some at a time |
 

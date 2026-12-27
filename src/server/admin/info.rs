@@ -72,11 +72,14 @@ impl Store {
         format!(
             "used_memory:{used}\r\nused_memory_human:{}\r\n\
              used_memory_rss:{resident}\r\nused_memory_rss_human:{}\r\n\
-             mem_fragmentation_ratio:{ratio:.2}\r\nused_memory_peak:{peak}\r\n\
+             mem_fragmentation_ratio:{ratio:.2}\r\nactive_defrag_running:{}\r\n\
+             active_defrag_key_hits:{}\r\nused_memory_peak:{peak}\r\n\
              used_memory_peak_human:{}\r\nmaxmemory:{max}\r\nmaxmemory_human:{}\r\n\
              maxmemory_policy:{}\r\n",
             human(used),
             human(resident),
+            u8::from(self.defrag.is_running()),
+            self.defrag.moved,
             human(peak),
             human(max),
             self.config.policy.name()
@@ -119,7 +122,7 @@ impl Store {
 
             text.push_str(
                 " It is used again when data comes in. MEMORY PURGE gives back what it can, \
-                 but not pages that still hold something; those only a restart packs together.",
+                 but not pages that still hold something; those need activedefrag, or a restart.",
             );
             found.push(text);
         }

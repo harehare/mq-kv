@@ -15,7 +15,8 @@ persistence  --aof PATH  --appendfsync always|everysec|no
              --aof-rewrite-min-size BYTES  --aof-rewrite-percentage N
 backup       --backup-dir DIR  --backup-every SECONDS  --backup-keep N
 limits       --maxmemory BYTES[kb|mb|gb]  --maxmemory-policy NAME
-             --maxmemory-samples N  --maxclients N  --timeout SECONDS
+             --maxmemory-samples N  --activedefrag yes|no
+             --maxclients N  --timeout SECONDS
              --slowlog-log-slower-than MICROS  --slowlog-max-len N
 events       --notify-keyspace-events FLAGS
 access       --requirepass PASSWORD  --aclfile PATH
@@ -92,6 +93,13 @@ fn run() -> io::Result<()> {
             "--maxmemory-policy" => {
                 let value = args.next().ok_or_else(usage)?;
                 config.policy = value.parse::<Policy>().map_err(io::Error::other)?;
+            }
+            "--activedefrag" => {
+                config.defrag = match args.next().as_deref() {
+                    Some("yes") => true,
+                    Some("no") => false,
+                    _ => return Err(usage()),
+                };
             }
             "--maxmemory-samples" => {
                 let value = args.next().ok_or_else(usage)?;

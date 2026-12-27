@@ -7,7 +7,7 @@ use std::iter;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::entry::Entry;
+use crate::entry::{Entry, Husk};
 use crate::prefetch::prefetch;
 
 /// Entries that fit a bucket itself.
@@ -125,6 +125,23 @@ impl<V> Bucket<V> {
     }
 }
 
+/// What `Dict::repack` moved things out of, freed when dropped.
+pub struct Leftovers<V> {
+    entries: Vec<Husk>,
+    tables: Vec<Box<[Bucket<V>]>>,
+    values: Vec<V>,
+}
+
+impl<V> Default for Leftovers<V> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            tables: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+}
+
 /// A hash table that resizes a few buckets at a time.
 #[derive(Clone)]
 pub struct Dict<V> {
@@ -232,6 +249,35 @@ impl<V> Dict<V> {
         self.moving
             .as_ref()
             .map_or(self.table.len(), |moving| moving.to.len())
+    }
+
+    /// Moves all it holds to new allocations, leaving the old ones in `old`.
+    /// `renew` makes the copy of a value, if what that holds is to move as well.
+    pub fn repack(&mut self, mut renew: impl FnMut(&V) -> Option<V>, old: &mut Leftovers<V>) {
+        let new = self.moving.as_mut().map(|moving| &mut moving.to);
+
+        for table in iter::once(&mut self.table).chain(new) {
+            let buckets = table.iter_mut().map(std::mem::take).collect();
+            old.tables.push(std::mem::replace(table, buckets));
+
+            for mut bucket in table {
+                loop {
+                    for entry in bucket.entries.iter_mut().flatten() {
+                        old.entries.push(entry.relocate());
+                        let value = entry.value_mut();
+
+                        if let Some(new) = renew(value) {
+                            old.values.push(std::mem::replace(value, new));
+                        }
+                    }
+
+                    let Some(next) = &mut bucket.next else {
+                        break;
+                    };
+                    bucket = next;
+                }
+            }
+        }
     }
 
     /// The buckets that may hold something: those already moved are empty.

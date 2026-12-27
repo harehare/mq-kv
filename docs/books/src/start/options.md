@@ -14,6 +14,7 @@
 | `--maxmemory BYTES[kb\|mb\|gb]` | Memory limit | none |
 | `--maxmemory-policy NAME` | What to evict at the limit | `noeviction` |
 | `--maxmemory-samples N` | Keys looked at for each one evicted, up to 64 | 5 |
+| `--activedefrag yes\|no` | Pack data together when much memory lies free between it | `no` |
 | `--maxclients N` | Connections at once | 10000 |
 | `--timeout SECONDS` | Close idle connections | off |
 | `--slowlog-log-slower-than MICROS` | Slow log threshold; -1 disables | 10000 |

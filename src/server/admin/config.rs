@@ -62,6 +62,15 @@ impl Store {
             ("maxmemory", size(c.max_memory).to_string()),
             ("maxmemory-policy", c.policy.name().to_string()),
             ("maxmemory-samples", c.samples.to_string()),
+            ("activedefrag", if c.defrag { "yes" } else { "no" }.into()),
+            (
+                "active-defrag-ignore-bytes",
+                c.defrag_from.bytes.to_string(),
+            ),
+            (
+                "active-defrag-threshold-lower",
+                c.defrag_from.percent.to_string(),
+            ),
             ("maxclients", c.max_clients.to_string()),
             ("tracking-table-max-keys", size(c.tracked_keys).to_string()),
             ("timeout", seconds(c.idle_timeout)),
@@ -195,6 +204,22 @@ impl Store {
             "maxmemory-policy" => {
                 let policy: Policy = value.parse().ok()?;
                 Box::new(move |s| s.config.policy = policy)
+            }
+            "activedefrag" => {
+                let on = match value.to_ascii_lowercase().as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return None,
+                };
+                Box::new(move |s| s.config.defrag = on)
+            }
+            "active-defrag-ignore-bytes" => {
+                let bytes = parse_bytes(value).filter(|&n| n > 0)?;
+                Box::new(move |s| s.config.defrag_from.bytes = bytes)
+            }
+            "active-defrag-threshold-lower" => {
+                let percent = usize::try_from(number()?).ok().filter(|&n| n <= 1000)?;
+                Box::new(move |s| s.config.defrag_from.percent = percent)
             }
             "maxmemory-samples" => {
                 let n = eviction::samples(number()?)?;

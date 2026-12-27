@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use crate::dict::{self, Dict};
+use crate::dict::{self, Dict, Leftovers};
 use crate::expiry::Place;
 use crate::prefetch::prefetch;
 use crate::slot::{SLOT_BITS, SLOTS, Slot, SlotCounts};
@@ -279,6 +279,18 @@ impl<V> Keyspace<V> {
                 .and_then(|after| self.next_used(after))
                 .map_or(0, |next| u64::from(next.get())),
             inner => inner << SLOT_BITS | u64::from(slot.get()),
+        }
+    }
+
+    /// Like `Dict::repack`, for one slot.
+    pub fn repack(
+        &mut self,
+        slot: Slot,
+        renew: impl FnMut(&V) -> Option<V>,
+        old: &mut Leftovers<V>,
+    ) {
+        if let Some(dict) = self.slots.get_mut(slot.index()) {
+            dict.repack(renew, old);
         }
     }
 

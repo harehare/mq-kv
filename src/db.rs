@@ -397,6 +397,26 @@ impl Value {
         }
     }
 
+    /// Whether moving it helps to free pages, and takes next to no time.
+    pub fn is_worth_moving(&self) -> bool {
+        const ITEMS: usize = 500;
+        const BYTES: usize = 64 * 1024;
+        const STRING: usize = 2048;
+
+        let items = match self {
+            // So few larger ones share a page that it empties by itself.
+            Self::Str(s) => return s.heap_size() <= STRING,
+            Self::Hash(h) => h.len(),
+            Self::List(l) => l.len(),
+            Self::Set(s) => s.len(),
+            Self::ZSet(z) => z.len(),
+            Self::Stream(s) => s.log.len(),
+            // It takes a copy to know their size.
+            Self::Markdown(_) | Self::Memory(_) => return false,
+        };
+        items <= ITEMS && self.heap_size(Samples(0)) <= BYTES
+    }
+
     /// Bytes it holds on the heap, beyond its own place in the key's entry.
     pub fn heap_size(&self, samples: Samples) -> usize {
         match self {

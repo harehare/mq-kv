@@ -9,6 +9,7 @@ mod backlog;
 mod blocking;
 mod clock;
 mod copy;
+pub mod defrag;
 mod denials;
 mod dispatch;
 mod election;
@@ -55,6 +56,7 @@ use crate::resp;
 use crate::stats::Stats;
 use blocking::Blocking;
 use clock::Clock;
+use defrag::{Defrag, Threshold};
 use pubsub::PubSub;
 use session::{ClientId, Session};
 
@@ -79,6 +81,10 @@ pub struct Config {
     pub max_memory: Option<NonZeroUsize>,
     /// What to evict at `maxmemory`.
     pub policy: Policy,
+    /// Whether to pack data together when much memory lies free between it.
+    pub defrag: bool,
+    /// How much has to lie free for that.
+    pub defrag_from: Threshold,
     /// Keys looked at for each that is evicted: more choose better, and take longer.
     pub samples: NonZeroUsize,
     /// Set to serve TLS only.
@@ -150,6 +156,8 @@ impl Default for Config {
             password: None,
             max_memory: None,
             policy: Policy::default(),
+            defrag: false,
+            defrag_from: Threshold::default(),
             samples: eviction::SAMPLES,
             tls: None,
             max_clients: 10_000,
@@ -264,6 +272,7 @@ pub struct Store {
     in_exec: bool,
     /// Held by client buffers, which `maxmemory` leaves out.
     client_bytes: usize,
+    defrag: Defrag,
     pinged: u64,
     clock: Clock,
 }
@@ -326,6 +335,7 @@ impl Store {
             log: Log::default(),
             in_exec: false,
             client_bytes: 0,
+            defrag: Defrag::default(),
             pinged: 0,
             clock: Clock::new(),
         }
@@ -586,6 +596,8 @@ impl Store {
         for db in DbIndex::all() {
             self.dbs[db].rehash_for(CRON_REHASH_BUDGET);
         }
+
+        self.defragment();
         self.commit()?;
 
         if let Some(aof) = &mut self.aof {

@@ -16,6 +16,20 @@ pub struct Entry<V> {
     owns: PhantomData<V>,
 }
 
+/// Memory that an entry was moved out of, freed when dropped.
+pub struct Husk {
+    at: NonNull<u8>,
+    layout: Layout,
+}
+
+impl Drop for Husk {
+    fn drop(&mut self) {
+        // SAFETY: only `relocate` makes one, from memory allocated with this
+        // layout that nothing else frees or uses.
+        unsafe { alloc::dealloc(self.at.as_ptr(), self.layout) };
+    }
+}
+
 /// Points to an `Entry` without owning it or keeping it alive.
 pub struct Ref<V>(NonNull<u8>, PhantomData<*const V>);
 
@@ -103,6 +117,24 @@ impl<V> Entry<V> {
     pub fn value_mut(&mut self) -> &mut V {
         // SAFETY: `new` wrote a value there, and `self` is borrowed alone.
         unsafe { self.at.cast::<V>().as_mut() }
+    }
+
+    /// Moves it to a new allocation, returning the old one. No `Ref` to it may
+    /// be used any more.
+    pub fn relocate(&mut self) -> Husk {
+        let layout = layout::<V>(self.name().len());
+
+        // SAFETY: `new` allocated the old one with this layout, so both are as
+        // large. All of it is copied, and the old one is freed without dropping
+        // the value, which has moved.
+        unsafe {
+            let Some(at) = NonNull::new(alloc::alloc(layout)) else {
+                alloc::handle_alloc_error(layout);
+            };
+            at.copy_from_nonoverlapping(self.at, layout.size());
+            let old = std::mem::replace(&mut self.at, at);
+            Husk { at: old, layout }
+        }
     }
 
     /// Frees the entry but for its value.
