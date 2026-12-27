@@ -236,6 +236,11 @@ impl<R: Read> Commands<R> {
         self.start + self.used as u64
     }
 
+    /// Where the last one that `next` returned starts.
+    fn last_offset(&self) -> u64 {
+        self.start + self.last as u64
+    }
+
     /// The next whole command, or `None` at the end or where one is cut short.
     fn next(&mut self) -> io::Result<Option<Logged>> {
         loop {
@@ -339,10 +344,12 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<(u64, Checksum)> {
     let mut open: Option<Open> = None;
 
     loop {
-        let offset = commands.offset();
+        let next = commands.next()?;
 
         // At the end, or cut short by a crash mid-write.
-        let Some(logged) = commands.next()? else {
+        let Some(logged) = next else {
+            let offset = commands.offset();
+
             if commands.goes_on() {
                 return Err(corrupt(
                     "a command is cut short, yet others follow it. To start without all \
@@ -357,6 +364,7 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<(u64, Checksum)> {
                 None => (offset, commands.sum_up_to(commands.used).clone()),
             });
         };
+        let offset = commands.last_offset();
 
         match table::lookup(&logged.args[0]).map(|spec| spec.command) {
             Some(Command::Transaction(TransactionCmd::Multi)) => {

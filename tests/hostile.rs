@@ -406,3 +406,45 @@ fn no_changed_byte_of_a_log_with_checksums_is_missed() {
         assert!(error.contains("next checksum was changed"), "{error}");
     }
 }
+
+#[test]
+fn a_log_is_the_same_however_often_it_is_opened() {
+    let mut random = Random::new();
+    let file = TempLog::new("often");
+    let mut wanted = Vec::new();
+
+    for turn in 0..60 {
+        let before = std::fs::read(&file.0).unwrap_or_default();
+        let mut dbs = Databases::default();
+        let opened = Aof::open(&file.0, Fsync::No, &mut dbs);
+        let mut aof = opened.unwrap_or_else(|e| panic!("turn {turn}: {e}"));
+        assert_eq!(dumps(&mut dbs), wanted, "turn {turn}");
+        // Nothing is wrong with its end.
+        assert!(std::fs::read(&file.0).unwrap() == before, "turn {turn}");
+
+        for n in 0..random.below(3) {
+            let value = "v".repeat(*random.of(&[1, 100, 3000, 5000]));
+            let logged = Logged::first(split(&format!("SET key:{turn}:{n} {value}")));
+            command::replay(&mut dbs, &mut Log::default(), &logged);
+            aof.append(&logged);
+            aof.commit().unwrap();
+        }
+
+        if random.below(4) == 0 {
+            aof.start_rewrite(&dbs, 0);
+
+            while aof.is_rewriting() {
+                aof.finish_rewrite().unwrap();
+            }
+        }
+
+        // Or else it was killed.
+        if random.below(2) == 0 {
+            aof.sync().unwrap();
+        }
+
+        wanted = dumps(&mut dbs);
+    }
+
+    assert!(wanted.len() > 20);
+}
