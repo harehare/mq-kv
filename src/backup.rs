@@ -38,7 +38,29 @@ fn create_private(path: &Path) -> io::Result<File> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
+    let file = options.open(path)?;
+    // Tells `sweep` that it is being written, for as long as it is open. Where
+    // there are no locks, `sweep` leaves everything alone.
+    let _ = file.try_lock();
+    Ok(file)
+}
+
+/// Removes what backups that were killed have left. Another server may be
+/// writing to the same place, so only files that nobody holds are touched.
+fn sweep(dir: &Path) {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+
+    for entry in entries {
+        let name = entry.file_name();
+        let whole = name.to_str().and_then(|name| name.strip_suffix(".tmp"));
+
+        if whole.and_then(taken_at).is_some()
+            && let Ok(file) = File::open(entry.path())
+            && file.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Writes a file only its owner can read, replacing `path` in one step.
@@ -135,6 +157,7 @@ impl Backups {
     pub fn save(&mut self, dbs: &Databases, now: u64) -> io::Result<()> {
         let (dir, path) = self.target(now)?;
         let outcome = std::fs::create_dir_all(&dir)
+            .map(|()| sweep(&dir))
             .and_then(|()| write_private(&path, &snapshot(dbs, now)))
             .and_then(|()| prune(&dir, self.keep));
         self.finish(outcome.as_ref().err());
@@ -150,6 +173,7 @@ impl Backups {
         let cancelled = decided.clone();
         let open = move || {
             std::fs::create_dir_all(&parent)?;
+            sweep(&parent);
             create_private(&made)
         };
         let finish = move |_| {

@@ -14,3 +14,6 @@ Set `--backup-dir`, then run `BGSAVE` or use `--backup-every`. Clients are
 served meanwhile, though more slowly, and the backup holds the data as of when the last key
 was taken. `SAVE` makes everyone wait. A backup is a
 point-in-time AOF. To restore, start with `--aof` pointing at a copy of it.
+
+`BGSAVE CANCEL` stops one that is being written. What a killed server left unfinished, a
+`.tmp` file, is removed by the next backup.

@@ -218,6 +218,39 @@ fn a_backup_that_is_cancelled_leaves_nothing() {
 }
 
 #[test]
+fn what_a_killed_backup_left_is_removed() {
+    let dir = temp("left-behind");
+    let [stale, held, other] =
+        ["backup-1.aof.tmp", "backup-2.aof.tmp", "notes.aof.tmp"].map(|name| dir.join(name));
+    let mut store = Store::new(Config::default());
+    store.backups.dir = Some(dir.clone());
+
+    for path in [&stale, &held, &other] {
+        std::fs::write(path, "half").unwrap();
+    }
+
+    // As another server does that is writing it.
+    let writing = std::fs::File::open(&held).unwrap();
+    writing.lock().unwrap();
+    let mut c = Client::new(common::serve(|| store));
+    assert_eq!(c.run("SAVE"), "+OK");
+    assert!(!stale.exists() && held.exists() && other.exists());
+
+    // Once that one is gone, too, the next backup removes its file.
+    drop(writing);
+    assert_eq!(c.run("BGSAVE"), "+Background saving started");
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    while held.exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(other.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn backups_restore_and_are_pruned() {
     let dir = temp("backup");
     let target = dir.clone();
