@@ -602,6 +602,7 @@ impl Store {
 
         if let Some(aof) = &mut self.aof {
             aof.finish_rewrite()?;
+            aof.seal_in_time()?;
         }
 
         let backup_due = self.backups.tick(now);

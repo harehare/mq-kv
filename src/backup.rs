@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::aof::snapshot;
+use crate::aof::{Checksum, snapshot};
 use crate::db::Databases;
 use crate::writer::FileWriter;
 
@@ -89,6 +89,8 @@ pub struct Backups {
 
 struct Running {
     file: FileWriter<()>,
+    /// Of what `file` is given.
+    sum: Checksum,
     /// Set by whoever is first: the writer to put it in its place, or `cancel`.
     decided: Arc<AtomicBool>,
 }
@@ -158,7 +160,13 @@ impl Backups {
         let (dir, path) = self.target(now)?;
         let outcome = std::fs::create_dir_all(&dir)
             .map(|()| sweep(&dir))
-            .and_then(|()| write_private(&path, &snapshot(dbs, now)))
+            .and_then(|()| {
+                let mut data = snapshot(dbs, now);
+                let mut sum = Checksum::default();
+                sum.cover(&mut data);
+                sum.seal(&mut data);
+                write_private(&path, &data)
+            })
             .and_then(|()| prune(&dir, self.keep));
         self.finish(outcome.as_ref().err());
         outcome
@@ -185,7 +193,11 @@ impl Backups {
             prune(&dir, keep)
         };
         let file = FileWriter::start(open, finish);
-        self.running = Some(Running { file, decided });
+        self.running = Some(Running {
+            file,
+            sum: Checksum::default(),
+            decided,
+        });
         Ok(())
     }
 
@@ -204,15 +216,19 @@ impl Backups {
     }
 
     /// Adds encoded commands to the backup.
-    pub fn write(&self, commands: Vec<u8>) {
-        if let Some(running) = &self.running {
+    pub fn write(&mut self, mut commands: Vec<u8>) {
+        if let Some(running) = &mut self.running {
+            running.sum.cover(&mut commands);
             running.file.write(commands);
         }
     }
 
     /// Says that the backup has everything.
-    pub fn end(&self) {
-        if let Some(running) = &self.running {
+    pub fn end(&mut self) {
+        if let Some(running) = &mut self.running {
+            let mut last = Vec::new();
+            running.sum.seal(&mut last);
+            running.file.write(last);
             running.file.end();
         }
     }

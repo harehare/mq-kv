@@ -1,5 +1,6 @@
 //! Append-only file: every change as a RESP command, replayed at startup.
 
+mod checksum;
 mod rewrite;
 
 pub(crate) use rewrite::{Sink, write_value};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use mio::Waker;
 
+pub use checksum::Checksum;
 pub use rewrite::{snapshot, write_entry};
 
 use crate::command::table::{self, Command, TransactionCmd};
@@ -95,6 +97,8 @@ pub struct Position {
 
 struct Rewriting {
     file: FileWriter<File>,
+    /// Of what `file` is given.
+    sum: Checksum,
     /// Commands logged since the data written there was whole. `None` until then:
     /// what changes meanwhile is written with it.
     since: Option<Vec<u8>>,
@@ -112,6 +116,11 @@ pub struct Aof {
     /// When to rewrite without being asked.
     pub auto: AutoRewrite,
     pending: Vec<u8>,
+    /// Of the file, without `pending`.
+    sum: Checksum,
+    /// Whether something was written that no checksum follows yet.
+    bare: bool,
+    sealed_at: Instant,
     size: u64,
     base_size: u64,
     rewriting: Option<Rewriting>,
@@ -122,7 +131,8 @@ pub struct Aof {
     /// Woken after each such sync, for those who wait for one.
     waker: Arc<OnceLock<Arc<Waker>>>,
     failed: Arc<AtomicBool>,
-    /// Bytes written since opening; unlike `size`, a rewrite does not reset it.
+    /// Bytes written since opening, but for some checksums; unlike `size`, a
+    /// rewrite does not reset it.
     written: Arc<AtomicU64>,
     /// How much of `written` is known to be on disk.
     synced: Arc<AtomicU64>,
@@ -171,8 +181,13 @@ fn apply(dbs: &mut Databases, logged: &Logged, offset: u64) -> io::Result<()> {
 /// A transaction read so far, waiting for its `EXEC`.
 struct Open {
     start: u64,
+    /// The checksum up to there.
+    sum: Checksum,
     commands: Vec<(u64, Logged)>,
 }
+
+/// How long what is written may be without a checksum.
+const SEAL_AFTER: Duration = Duration::from_secs(1);
 
 /// How much of a log is read at a time.
 const CHUNK: usize = 1024 * 1024;
@@ -186,6 +201,13 @@ struct Commands<R> {
     used: usize,
     /// Where in the log `buffer` starts.
     start: u64,
+    /// Of the log up to `summed` in `buffer`.
+    sum: Checksum,
+    summed: usize,
+    /// Where in `buffer` the last command starts.
+    last: usize,
+    /// Where in the log the last checksum ends.
+    checked: u64,
 }
 
 impl<R: Read> Commands<R> {
@@ -195,7 +217,18 @@ impl<R: Read> Commands<R> {
             buffer: Vec::new(),
             used: 0,
             start: 0,
+            sum: Checksum::default(),
+            summed: 0,
+            last: 0,
+            checked: 0,
         }
+    }
+
+    /// The checksum of the log up to `end` in `buffer`.
+    fn sum_up_to(&mut self, end: usize) -> &mut Checksum {
+        self.sum.add(&self.buffer[self.summed..end]);
+        self.summed = end;
+        &mut self.sum
     }
 
     /// Where the next command starts.
@@ -216,7 +249,16 @@ impl<R: Read> Commands<R> {
             match resp::parse(rest) {
                 Ok(Some((args, length))) => {
                     let logged = Logged::parse(args).map_err(refuse)?;
+                    self.last = self.used;
                     self.used += length;
+
+                    if let [name, told] = logged.args.as_slice()
+                        && name == checksum::NAME
+                    {
+                        self.check(told)?;
+                        continue;
+                    }
+
                     return Ok(Some(logged));
                 }
                 Err(resp::ProtocolError(e)) => return Err(refuse(e)),
@@ -227,6 +269,20 @@ impl<R: Read> Commands<R> {
                 return Ok(None);
             }
         }
+    }
+
+    /// Compares the log so far with the checksum just read.
+    fn check(&mut self, told: &[u8]) -> io::Result<()> {
+        if !self.sum_up_to(self.last).is(told) {
+            return Err(corrupt(
+                "what follows it up to the next checksum was changed",
+                self.checked,
+            ));
+        }
+
+        self.sum_up_to(self.used).was_sealed();
+        self.checked = self.offset();
+        Ok(())
     }
 
     /// Whether whole commands come after one that seems to be cut short. A crash
@@ -243,7 +299,7 @@ impl<R: Read> Commands<R> {
                 return false;
             };
             let Some(spec) = table::lookup(&logged.args[0]) else {
-                return false;
+                return logged.args[0] == checksum::NAME;
             };
             // Those in a payload of `RESTORE`, which may be what is cut short,
             // name an empty key.
@@ -256,7 +312,10 @@ impl<R: Read> Commands<R> {
 
     /// Reads more, unless nothing is left.
     fn fill(&mut self) -> io::Result<bool> {
+        self.sum_up_to(self.used);
         self.buffer.drain(..self.used);
+        self.summed = 0;
+        self.last = 0;
         self.start += self.used as u64;
         self.used = 0;
 
@@ -272,9 +331,10 @@ impl<R: Read> Commands<R> {
     }
 }
 
-/// Applies `log` to `dbs`, returning the length of its whole commands and
+/// Applies `log` to `dbs`, returning the length of its whole commands, the checksum
+/// of that much, and
 /// transactions.
-fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<u64> {
+fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<(u64, Checksum)> {
     let mut commands = Commands::new(log);
     let mut open: Option<Open> = None;
 
@@ -292,7 +352,10 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<u64> {
             }
 
             // An unfinished transaction is dropped as a whole.
-            return Ok(open.map_or(offset, |transaction| transaction.start));
+            return Ok(match open {
+                Some(transaction) => (transaction.start, transaction.sum),
+                None => (offset, commands.sum_up_to(commands.used).clone()),
+            });
         };
 
         match table::lookup(&logged.args[0]).map(|spec| spec.command) {
@@ -303,6 +366,7 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<u64> {
 
                 open = Some(Open {
                     start: offset,
+                    sum: commands.sum_up_to(commands.last).clone(),
                     commands: Vec::new(),
                 });
             }
@@ -343,7 +407,7 @@ impl Aof {
             _ => {}
         }
 
-        let good = replay(dbs, &file)?;
+        let (good, sum) = replay(dbs, &file)?;
         let length = file.metadata()?.len();
 
         if good < length {
@@ -366,6 +430,9 @@ impl Aof {
             policy,
             auto: AutoRewrite::default(),
             pending: Vec::new(),
+            sum,
+            bare: false,
+            sealed_at: Instant::now(),
             size: good,
             base_size: good,
             rewriting: None,
@@ -538,16 +605,14 @@ impl Aof {
             return Ok(());
         }
 
-        let file = self.current();
-        (&*file).write_all(&self.pending)?;
-        self.size += self.pending.len() as u64;
-        let added = self.pending.len() as u64;
+        self.sum.cover(&mut self.pending);
+        self.bare = self.sum.is_bare();
+        let added = self.write_out()?;
         let written = self.written.fetch_add(added, Ordering::AcqRel) + added;
-        self.pending.clear();
 
         match self.policy {
             Fsync::Always => {
-                file.sync_data()?;
+                self.current().sync_data()?;
                 self.synced.fetch_max(written, Ordering::AcqRel);
             }
             Fsync::EverySec => {
@@ -563,9 +628,42 @@ impl Aof {
         Ok(())
     }
 
+    /// Covers with a checksum what has been without one for a while. To be called
+    /// now and then.
+    pub fn seal_in_time(&mut self) -> io::Result<()> {
+        if self.bare && self.sealed_at.elapsed() >= SEAL_AFTER {
+            return self.seal();
+        }
+
+        Ok(())
+    }
+
+    /// Nobody waits for a checksum, so it is not counted as written, and it is
+    /// synced along with what comes next: else that would have to wait its turn.
+    fn seal(&mut self) -> io::Result<()> {
+        self.commit()?;
+
+        if std::mem::take(&mut self.bare) {
+            self.sealed_at = Instant::now();
+            self.sum.seal(&mut self.pending);
+            self.write_out()?;
+        }
+
+        Ok(())
+    }
+
+    /// Writes what is pending as it is, and returns how much that was.
+    fn write_out(&mut self) -> io::Result<u64> {
+        let added = self.pending.len() as u64;
+        (&*self.current()).write_all(&self.pending)?;
+        self.size += added;
+        self.pending.clear();
+        Ok(added)
+    }
+
     /// Writes appended commands and waits for the disk to have them.
     pub fn sync(&mut self) -> io::Result<()> {
-        self.commit()?;
+        self.seal()?;
         self.current().sync_data()
     }
 
@@ -630,13 +728,15 @@ impl Aof {
         let temp = sibling(&self.path, ".rewrite");
         self.rewriting = Some(Rewriting {
             file: FileWriter::start(move || options().truncate(true).open(temp), Ok),
+            sum: Checksum::default(),
             since: None,
         });
     }
 
     /// Adds encoded commands to the new file.
-    pub fn write_rewrite(&mut self, commands: Vec<u8>) {
-        if let Some(rewriting) = &self.rewriting {
+    pub fn write_rewrite(&mut self, mut commands: Vec<u8>) {
+        if let Some(rewriting) = &mut self.rewriting {
+            rewriting.sum.cover(&mut commands);
             rewriting.file.write(commands);
         }
     }
@@ -663,8 +763,12 @@ impl Aof {
 
         // `since` is the tail of what the old file holds once this is done.
         self.commit()?;
-        let since = self.rewriting.take().and_then(|r| r.since);
-        let since = since.unwrap_or_default();
+        let Some(Rewriting { mut sum, since, .. }) = self.rewriting.take() else {
+            return Ok(());
+        };
+        let mut since = since.unwrap_or_default();
+        sum.add(&since);
+        sum.seal(&mut since);
         let temp = sibling(&self.path, ".rewrite");
         let switched = written.and_then(|mut file| {
             file.write_all(&since)?;
@@ -681,6 +785,8 @@ impl Aof {
                 let written = self.written.load(Ordering::Acquire);
                 self.synced.fetch_max(written, Ordering::AcqRel);
                 *self.file.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(file);
+                self.sum = sum;
+                self.bare = false;
                 self.size = size;
                 self.base_size = size;
                 self.failed_at = None;
@@ -737,7 +843,7 @@ mod tests {
         for piece in [4099, CHUNK, usize::MAX] {
             let mut dbs = Databases::default();
             assert_eq!(
-                replay(&mut dbs, Slow(&log, piece)).unwrap(),
+                replay(&mut dbs, Slow(&log, piece)).unwrap().0,
                 log.len() as u64
             );
             let mut commands = Commands::new(Slow(&log, piece));
@@ -767,7 +873,7 @@ mod tests {
         for cut in 0..=log.len() {
             let mut dbs = Databases::default();
             let whole = ends.iter().rposition(|&end| end <= cut).unwrap();
-            let good = replay(&mut dbs, Slow(&log[..cut], 7)).unwrap();
+            let (good, _) = replay(&mut dbs, Slow(&log[..cut], 7)).unwrap();
             assert_eq!(good, ends[whole] as u64);
             assert_eq!(dbs[DbIndex::FIRST].dict.len(), usize::from(whole > 0));
         }
@@ -804,7 +910,7 @@ mod tests {
         let log = encoded(&[set, &[b"RESTORE", b"h", b"0", &payload]]);
 
         for cut in whole..log.len() {
-            let good = replay(&mut Databases::default(), &log[..cut]).unwrap();
+            let (good, _) = replay(&mut Databases::default(), &log[..cut]).unwrap();
             assert_eq!(good, whole as u64, "cut at {cut}");
         }
     }

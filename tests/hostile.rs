@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use aws_lc_rs::digest;
 use mq_kv::aof::{Aof, Fsync};
-use mq_kv::command::{self, Log, table};
+use mq_kv::command::{self, Log, Logged, table};
 use mq_kv::db::{Databases, DbIndex};
 use mq_kv::resp::{Reply, encode_command};
 
@@ -328,4 +328,81 @@ fn a_broken_log_is_refused_or_read_the_same_twice() {
 
     println!("{read} read, {refused} refused");
     assert!(read > 0 && refused > 0);
+}
+
+#[test]
+fn no_changed_byte_of_a_log_with_checksums_is_missed() {
+    let mut random = Random::new();
+    let file = TempLog::new("sums");
+    let mut log = Vec::new();
+
+    for n in 0..200 {
+        let line = format!("SET key:{n} {}", "v".repeat(random.below(60)));
+        encode_command(&split(&line), &mut log);
+
+        if n % 10 == 0 {
+            for line in ["MULTI", "INCR n", "RPUSH l x", "EXEC"] {
+                encode_command(&split(line), &mut log);
+            }
+        }
+    }
+
+    // One from before there were checksums, which goes on being used.
+    std::fs::write(&file.0, &log).unwrap();
+    let mut dbs = Databases::default();
+    let mut aof = Aof::open(&file.0, Fsync::No, &mut dbs).unwrap();
+
+    for n in 0..100 {
+        aof.append(&Logged::first(split(&format!("SET late:{n} {n}"))));
+        aof.commit().unwrap();
+    }
+
+    aof.sync().unwrap();
+    drop(aof);
+    let sealed = std::fs::read(&file.0).unwrap();
+    let sums = sealed.windows(8).filter(|w| w == b"CHECKSUM").count();
+    assert_eq!(sums, 2, "one after the old part, one at the end");
+    let whole = dumps(&mut file.open().unwrap());
+    assert_eq!(whole.len(), 302);
+
+    for round in 0..number("ROUNDS", 600) {
+        let mut broken = sealed.clone();
+        let at = random.below(broken.len());
+
+        match random.below(4) {
+            0 => {
+                broken.remove(at);
+            }
+            1 => broken.insert(at, *random.of(b"019*$\r\nvx")),
+            _ => broken[at] ^= 1 << random.below(8),
+        }
+
+        if broken == sealed {
+            continue;
+        }
+
+        std::fs::write(&file.0, &broken).unwrap();
+
+        // Only in the last checksum may it seem that a crash cut it short.
+        if let Ok(mut dbs) = file.open() {
+            assert_eq!(dumps(&mut dbs), whole, "round {round} at {at}");
+            assert!(at >= sealed.len() - 32, "round {round} at {at}");
+        }
+    }
+
+    // A whole part that is gone, or there twice.
+    let command = b"*3\r\n$3\r\nSET\r\n$6\r\nlate:5";
+    let at = sealed
+        .windows(command.len())
+        .position(|w| w == command)
+        .unwrap();
+    let length = command.len() + b"\r\n$1\r\n5\r\n".len();
+    let twice = [&sealed[..at + length], &sealed[at..]].concat();
+    let gone = [&sealed[..at], &sealed[at + length..]].concat();
+
+    for broken in [twice, gone] {
+        std::fs::write(&file.0, &broken).unwrap();
+        let error = file.open().err().expect("it is noticed").to_string();
+        assert!(error.contains("next checksum was changed"), "{error}");
+    }
 }
