@@ -207,6 +207,7 @@ def promote(candidates):
 class Cluster:
     def __init__(self, directory, ports):
         self.syncs = {}
+        self.handed = []
         self.nodes = [Node(port, ports, directory) for port in ports]
         self.primary = self.nodes[0]
         for node in self.nodes:
@@ -353,6 +354,34 @@ class Cluster:
             assert not isinstance(answer, bytes) and answer is not None, answer
         self.back("after pausing the primary")
 
+    def hand_over(self):
+        """Told to, with writes going on. Far faster than an election."""
+        old, new = self.primary, random.choice(self.replicas())
+        started = time.time()
+        reply = old.run(f"FAILOVER TO 127.0.0.1 {new.port}")
+        assert reply == ("+", "OK"), reply
+        until(lambda: new.info("role") == "master" and new.info("master_quorum") == "1")
+        took = time.time() - started
+        assert took < 1.4, f"handing over took {took:.2f} s"
+        self.handed.append(took)
+        self.traffic.pause()
+        self.primary = new
+        self.back("after handing over")
+
+    def hand_over_to_one_that_dies(self):
+        """Before, while or after it is elected."""
+        old, new = self.primary, random.choice(self.replicas())
+        reply = old.run(f"FAILOVER TO 127.0.0.1 {new.port} TIMEOUT 1000")
+        assert reply == ("+", "OK"), reply
+        time.sleep(random.choice([0, 0.001, 0.003, 0.01, 0.05]))
+        new.kill()
+        self.traffic.pause()
+        # Or the old one hands over once the other is back.
+        until(lambda: old.info("master_failover_state") == "no-failover")
+        self.primary = self.elected([n for n in self.nodes if n is not new])
+        new.start()
+        self.back("after handing over to one that died")
+
     def lose_two_in_turn(self):
         """What the last one standing has decides who may win."""
         first, second = random.sample(self.replicas(), 2)
@@ -390,6 +419,8 @@ def main():
     ]
     if ELECT:
         faults = [
+            cluster.hand_over,
+            cluster.hand_over_to_one_that_dies,
             cluster.lose_primary,
             cluster.lose_two_in_turn,
             cluster.pause_primary,
@@ -407,6 +438,8 @@ def main():
         cluster.check("at the end")
         full, partial = map(cluster.syncs_of, ("sync_full", "sync_partial_ok"))
         print(f"replicas took {full} whole copies and {partial} times only what they had missed")
+        if cluster.handed:
+            print(f"handed over {len(cluster.handed)} times, in {max(cluster.handed):.2f} s at most")
         print(f"ok: {len(cluster.traffic.answered)} answered, {len(cluster.traffic.seen)} read, none lost")
     finally:
         cluster.stop()

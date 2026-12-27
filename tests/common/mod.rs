@@ -132,6 +132,17 @@ impl Client {
         self.read()
     }
 
+    /// As `run`, for a reply of one line, or `None` if the connection is lost.
+    pub fn try_run(&mut self, command: &str) -> Option<String> {
+        let args: Vec<Vec<u8>> = command.split(' ').map(|a| a.as_bytes().to_vec()).collect();
+        let mut out = Vec::new();
+        mq_kv::resp::encode_command(&args, &mut out);
+        self.0.get_mut().write_all(&out).ok()?;
+        let mut line = String::new();
+        self.0.read_line(&mut line).ok()?;
+        line.ends_with('\n').then(|| line.trim_end().to_string())
+    }
+
     /// Sends a command without waiting for its reply.
     pub fn send(&mut self, command: &str) {
         let args: Vec<Vec<u8>> = command.split(' ').map(|a| a.as_bytes().to_vec()).collect();

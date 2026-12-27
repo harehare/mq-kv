@@ -7,9 +7,9 @@
 use crate::position::{Offset, Term};
 use std::io;
 
-use super::Store;
 use super::backlog::{Backlog, new_id};
 use super::wait::first_offset;
+use super::{ClientId, Store};
 use crate::aof::Position;
 use crate::resp::Reply;
 
@@ -146,8 +146,20 @@ impl Store {
         }
 
         if was_primary {
+            self.stop_failover();
             self.step_down();
         }
+    }
+
+    /// Stops being the primary of a group, though none is newer.
+    pub(super) fn give_up_leading(&mut self) {
+        self.held = self.data_position().1;
+
+        if let Some(group) = &mut self.group {
+            group.stop_leading();
+        }
+
+        self.step_down();
     }
 
     /// Refuses a replica that has heard of a newer term than ours, which means
@@ -170,8 +182,16 @@ impl Store {
 
         // Those that only read would not notice, and go on reading what may be old.
         // Connecting again, they can look for the primary.
+        // Those with a command held back are told instead that it did not run.
         if self.group.is_some() {
-            self.doomed.extend(self.sessions.keys().copied());
+            let told = |id: &ClientId| self.is_handing_over() && self.is_postponed(*id);
+            let leaving: Vec<_> = self
+                .sessions
+                .keys()
+                .copied()
+                .filter(|id| !told(id))
+                .collect();
+            self.doomed.extend(leaving);
         }
 
         self.replicas.clear();

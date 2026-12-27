@@ -524,7 +524,7 @@ commands! {
         Role = "ROLE": admin(1).fast(),
         Sync = "SYNC": admin(-1),
         Vote = "VOTE": admin(6),
-        Leader = "LEADER": admin(3),
+        Leader = "LEADER": admin(-3),
         Wait = "WAIT": connection(3),
         Waitaof = "WAITAOF": connection(4),
     }

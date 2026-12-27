@@ -9,6 +9,10 @@
 //! No server votes within `PATIENCE` of hearing from a primary. That is longer
 //! than the lease of `quorum.rs`, so an old primary has stopped answering before
 //! there can be a new one.
+//!
+//! `FAILOVER` need not wait for that. The primary first stops being one, and only
+//! then asks a replica that has everything to stand. As nobody leads any more, the
+//! others may vote in that one election at once.
 
 use crate::command::Logged;
 use crate::position::{Offset, Term};
@@ -38,7 +42,11 @@ enum Purpose {
     /// not disturb the others with a new term.
     Sounding,
     Vote,
+    /// A vote asked for because the primary handed over.
+    HandedVote,
     Announcement,
+    /// Stand for election, as I no longer lead.
+    Handover,
 }
 
 struct Answer {
@@ -185,6 +193,11 @@ impl Store {
 
     /// Puts a question to every other server. Answers arrive as events.
     fn ask(&mut self, purpose: Purpose) {
+        self.ask_some(purpose, |_| true);
+    }
+
+    /// Puts a question to those servers that are `wanted`.
+    fn ask_some(&mut self, purpose: Purpose, wanted: impl Fn(&(String, u16)) -> bool) {
         let (data, offset) = self.data_position();
         let heard = self.terms.heard;
         let (Some(group), Some(waker)) = (&mut self.group, &self.waker) else {
@@ -193,7 +206,8 @@ impl Store {
 
         let question = match purpose {
             Purpose::Announcement => args(["LEADER", &heard.to_string(), &group.me]),
-            Purpose::Sounding | Purpose::Vote => {
+            Purpose::Handover => args(["LEADER", &heard.to_string(), &group.me, "STAND"]),
+            Purpose::Sounding | Purpose::Vote | Purpose::HandedVote => {
                 let sounding = purpose == Purpose::Sounding;
                 let term = if sounding { heard.next() } else { heard };
                 // Its own vote.
@@ -207,13 +221,17 @@ impl Store {
                     &group.me,
                     &data.to_string(),
                     &offset.to_string(),
-                    if sounding { "SOUNDING" } else { "VOTE" },
+                    match purpose {
+                        Purpose::Sounding => "SOUNDING",
+                        Purpose::HandedVote => "HANDOVER",
+                        _ => "VOTE",
+                    },
                 ])
             }
         };
 
         for peer in &group.peers {
-            let Some((host, port)) = split_address(peer) else {
+            let Some((host, port)) = split_address(peer).filter(&wanted) else {
                 continue;
             };
             let (round, question) = (group.round, question.clone());
@@ -269,21 +287,28 @@ impl Store {
             }
 
             match answer.purpose {
-                Purpose::Sounding => self.stand(),
-                Purpose::Vote => self.lead(),
-                Purpose::Announcement => {}
+                Purpose::Sounding => self.stand(Purpose::Vote),
+                Purpose::Vote | Purpose::HandedVote => self.lead(),
+                Purpose::Announcement | Purpose::Handover => {}
             }
         }
     }
 
+    /// Stops being the primary, and has the replica at `target` stand for election.
+    /// If that comes to nothing, there will be an election as after a crash.
+    pub(super) fn hand_over(&mut self, target: &(String, u16)) {
+        self.give_up_leading();
+        self.ask_some(Purpose::Handover, |peer| peer == target);
+    }
+
     /// Starts a new term and asks for votes in it.
-    fn stand(&mut self) {
+    fn stand(&mut self, purpose: Purpose) {
         self.hear_of(self.terms.heard.next());
         self.terms.voted = self.group.as_ref().map(|g| g.me.clone());
 
         // A vote that may be forgotten must not count.
         match self.save_vote() {
-            Ok(()) => self.ask(Purpose::Vote),
+            Ok(()) => self.ask(purpose),
             Err(e) => eprintln!("mq-kv: cannot stand for election: {e}"),
         }
     }
@@ -297,6 +322,7 @@ impl Store {
         };
 
         group.leading = true;
+        self.failover = None;
         group.asking = None;
         group.announced = None;
         // Something of this term, so that a replica that has the older data but does
@@ -323,7 +349,7 @@ impl Store {
         }
     }
 
-    /// `VOTE term candidate data-term offset SOUNDING|VOTE`
+    /// `VOTE term candidate data-term offset SOUNDING|VOTE|HANDOVER`
     pub(super) fn vote(&mut self, args: &[Bytes]) -> Reply {
         let [_, term, candidate, data, offset, kind] = args else {
             return Reply::Error("ERR syntax error".into());
@@ -339,7 +365,11 @@ impl Store {
             return Reply::Error("ERR not in the same group".into());
         }
 
-        if self.has_primary() || term < self.terms.heard {
+        // The primary that was in touch has stopped by itself. Any later one has the
+        // votes of a majority in this very term, or a newer one.
+        let handed_over = kind == b"HANDOVER" && self.is_replica();
+
+        if self.has_primary() && !handed_over || term < self.terms.heard {
             return self.answer(false);
         }
 
@@ -372,10 +402,13 @@ impl Store {
         self.answer(true)
     }
 
-    /// `LEADER term address`, from a primary that wants this server as a replica.
+    /// `LEADER term address [STAND]`, from a primary that wants this server as a
+    /// replica, or from one that has stopped, to be its successor.
     pub(super) fn meet_leader(&mut self, args: &[Bytes]) -> Reply {
-        let [_, term, leader] = args else {
-            return Reply::Error("ERR syntax error".into());
+        let (term, leader, stand) = match args {
+            [_, term, leader] => (term, leader, false),
+            [_, term, leader, word] if word == b"STAND" => (term, leader, true),
+            _ => return Reply::Error("ERR syntax error".into()),
         };
         let leader = String::from_utf8_lossy(leader).into_owned();
         let (Some(term), Some(target)) = (self.term(term), split_address(&leader)) else {
@@ -384,6 +417,21 @@ impl Store {
 
         if !self.group.as_ref().is_some_and(|g| g.has(&leader)) {
             return Reply::Error("ERR not in the same group".into());
+        }
+
+        if stand {
+            // Only right after that very primary: there may be a newer one.
+            let next = self.is_replica()
+                && term == self.terms.heard
+                && term == self.terms.data
+                && self.primary.as_ref() == Some(&target);
+
+            if next {
+                eprintln!("mq-kv: {leader} hands over");
+                self.stand(Purpose::HandedVote);
+            }
+
+            return self.answer(next);
         }
 
         if term < self.terms.heard {

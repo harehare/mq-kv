@@ -3,11 +3,14 @@
 //! The primary holds writes back until a replica has all of them. It then becomes
 //! a replica of that one itself, and says in its `SYNC` that the other is to take
 //! over. The writes held back are refused after that, naming the new primary.
+//!
+//! In a group the primary cannot name its successor, but only have it stand for
+//! election first; see `election.rs`.
 
 use std::time::{Duration, Instant};
 
-use super::Store;
 use super::replica::join_address;
+use super::{Replica, Store};
 use crate::command::parse_int;
 use crate::db::Bytes;
 use crate::resp::Reply;
@@ -25,7 +28,13 @@ enum Stage {
     Asking,
     /// The same, but the link broke before an answer: it may have taken over.
     Unsure,
+    /// In a group: no longer the primary, until there is a new one.
+    Voting,
 }
+
+/// The longest a group holds back writes for a new primary. Without the one that
+/// was to follow, others are elected in about this time.
+const VOTING: Duration = Duration::from_secs(4);
 
 pub(super) struct Failover {
     /// The replica to take over, or whichever is ready first.
@@ -103,8 +112,8 @@ impl Store {
             return Err(error("ERR FAILOVER already in progress."));
         }
 
-        if self.group.is_some() {
-            return Err(error("ERR the group chooses its primary"));
+        if self.group.is_some() && options.force {
+            return Err(error("ERR a group cannot give up writes with FORCE"));
         }
 
         if self.is_replica() {
@@ -161,6 +170,9 @@ impl Store {
         match stage {
             None => return Err(error("ERR No failover in progress.")),
             Some(Stage::CatchingUp) => self.failover = None,
+            Some(Stage::Voting) => {
+                return Err(error("ERR the group is choosing a primary already"));
+            }
             Some(Stage::Asking | Stage::Unsure) => self.take_back("it was aborted"),
         }
 
@@ -180,14 +192,27 @@ impl Store {
         match self.failover.as_ref().map(|f| f.stage) {
             None => "no-failover",
             Some(Stage::CatchingUp) => "waiting-for-sync",
-            Some(Stage::Asking | Stage::Unsure) => "failover-in-progress",
+            Some(Stage::Asking | Stage::Unsure | Stage::Voting) => "failover-in-progress",
         }
     }
 
     pub(super) fn failover_deadline(&self) -> Option<Instant> {
         let failover = self.failover.as_ref();
-        let waiting = failover.filter(|f| f.stage == Stage::CatchingUp);
+        let waiting = failover.filter(|f| matches!(f.stage, Stage::CatchingUp | Stage::Voting));
         waiting.and_then(|f| f.deadline)
+    }
+
+    /// Whether a group is about to have a new primary in place of this one.
+    pub(super) fn is_handing_over(&self) -> bool {
+        self.failover
+            .as_ref()
+            .is_some_and(|f| f.stage == Stage::Voting)
+    }
+
+    /// Forgets a failover not yet begun, as another primary has come first.
+    pub(super) fn stop_failover(&mut self) {
+        self.failover
+            .take_if(|failover| failover.stage == Stage::CatchingUp);
     }
 
     /// Hands over once a replica is ready, or gives up.
@@ -196,16 +221,28 @@ impl Store {
             return;
         };
 
+        let late = failover.deadline.is_some_and(|at| at <= Instant::now());
+
+        if failover.stage == Stage::Voting && late {
+            eprintln!("mq-kv: the group has no new primary yet");
+            self.failover = None;
+            return;
+        }
+
         if failover.stage != Stage::CatchingUp {
             return;
         }
 
-        let ready = self.replicas.values().find(|r| {
+        let whole =
+            |r: &&Replica| r.copying.is_none() && r.acked.is_some_and(|at| at >= self.offset());
+        // In a group, no reply may be left that waits for a majority.
+        let enough = self.group.is_none()
+            || self.replicas.values().filter(whole).count() >= self.sync_needed();
+        let mut ready = self.replicas.values().filter(whole).filter(|_| enough);
+        let ready = ready.find(|r| {
             let wanted = failover.target.is_none() || r.address == failover.target;
-            let caught_up = r.acked.is_some_and(|at| at >= self.offset());
-            wanted && caught_up && r.copying.is_none() && r.address.is_some()
+            wanted && r.address.is_some()
         });
-        let late = failover.deadline.is_some_and(|at| at <= Instant::now());
 
         // What it lacks is given up only once its time is over.
         let force = ready.is_none() && late && failover.force;
@@ -216,13 +253,25 @@ impl Store {
         };
 
         if let Some((host, port)) = target {
+            let in_group = self.group.is_some();
+
             if let Some(failover) = &mut self.failover {
                 failover.force = force;
-                failover.stage = Stage::Asking;
+                failover.stage = if in_group {
+                    failover.deadline = Some(Instant::now() + VOTING);
+                    Stage::Voting
+                } else {
+                    Stage::Asking
+                };
             }
 
             eprintln!("mq-kv: handing over to {}", join_address(&host, port));
-            self.follow(host, port);
+
+            if in_group {
+                self.hand_over(&(host, port));
+            } else {
+                self.follow(host, port);
+            }
         } else if late {
             eprintln!("mq-kv: no replica caught up in time to take over");
             self.failover = None;
@@ -234,7 +283,7 @@ impl Store {
         let failover = self.failover.as_ref()?;
 
         match failover.stage {
-            Stage::CatchingUp => None,
+            Stage::CatchingUp | Stage::Voting => None,
             _ if failover.force => Some(TAKE_OVER_ANYWAY),
             _ => Some(TAKE_OVER),
         }
@@ -252,7 +301,9 @@ impl Store {
     /// The link to the replica that was to take over failed. `asked` tells whether
     /// it may have done so all the same.
     pub(super) fn failover_failed(&mut self, why: &str, asked: bool) {
-        let Some(failover) = &mut self.failover else {
+        // A group elects a primary whatever becomes of one link.
+        let failover = self.failover.as_mut();
+        let Some(failover) = failover.filter(|f| f.stage != Stage::Voting) else {
             return;
         };
 

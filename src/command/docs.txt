@@ -111,8 +111,8 @@ FAILOVER [TO host port:integer [FORCE]] [ABORT] [TIMEOUT milliseconds:integer] #
 SHUTDOWN [[NOSAVE | SAVE] [NOW] [FORCE] | ABORT] # Stops the server.
 ROLE # Tells whether the server is a primary or a replica, and of whom.
 SYNC [term:integer [member [history offset:integer [port:integer [FAILOVER | FORCE]]]]] # Is how a replica asks for the data; not for clients.
-VOTE term:integer candidate data-term:integer offset:integer <SOUNDING | VOTE> # Is how a server asks another to elect it; not for clients.
-LEADER term:integer address # Is how a primary tells others that it was elected; not for clients.
+VOTE term:integer candidate data-term:integer offset:integer <SOUNDING | VOTE | HANDOVER> # Is how a server asks another to elect it; not for clients.
+LEADER term:integer address [STAND] # Is how a primary tells others that it was elected, or one to follow it; not for clients.
 WAIT numreplicas:integer timeout:integer # Waits until replicas have what the connection wrote.
 WAITAOF numlocal:integer numreplicas:integer timeout:integer # Waits until what the connection wrote is on disk.
 

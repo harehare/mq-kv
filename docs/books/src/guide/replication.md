@@ -106,6 +106,26 @@ All that is said of `--group-size` above holds too; the size is that of the list
 - `SAVE` stalls the primary for as long as it takes to write out all data. Beyond a second,
   the others may replace it; use `BGSAVE`.
 
+### Changing the primary on purpose
+
+Before restarting or updating the primary, have another server take its place:
+
+```
+FAILOVER TO 10.0.0.2 6380 TIMEOUT 5000     # or just FAILOVER, for any replica
+```
+
+The primary holds writes back until that replica and a majority have everything, stops being
+the primary, and has the replica stand for election at once, which takes well under a second
+rather than the seconds after a crash. No answered write is lost.
+
+- Writes held back are refused with `READONLY` and did not run. Other clients are
+  disconnected, and find the new primary as after any change.
+- If the replica is not ready within `TIMEOUT`, all stays as it was. Without `TIMEOUT` writes
+  wait for as long as it takes; `FAILOVER ABORT` ends that.
+- If the replica is lost just as it is to take over, the others elect one as after a crash.
+- `FORCE` is refused. All servers must be of a version that knows this; with an older one
+  among them, the election may take as long as after a crash.
+
 ## Finding the primary
 
 `ROLE` replies as in Valkey: `master`, or `slave` with the host and port of the primary. A

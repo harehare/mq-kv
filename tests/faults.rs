@@ -406,6 +406,207 @@ fn a_group_replaces_a_lost_primary_by_itself() {
 }
 
 #[test]
+fn a_group_hands_over_when_told() {
+    let dir = temp("hands-over");
+    let mut nodes = group(&dir);
+
+    for node in &mut nodes {
+        node.start(None);
+    }
+
+    let mut old = elected(&nodes);
+    let (mut written, mut lost) = (0, 0);
+
+    for _ in 0..4 {
+        let replicas: Vec<usize> = (0..3).filter(|&i| i != old).collect();
+        replicas.iter().for_each(|&i| nodes[i].up());
+        let new = replicas[1];
+        let (addr, target) = (nodes[old].addr, nodes[new].addr);
+        let (term, mut reader) = (nodes[old].term(), nodes[old].client());
+        let copies = |i: usize| nodes[i].stat("sync_full:");
+        let copied: u64 = (0..3).map(copies).sum();
+
+        // Counts what was answered: each must be there, and nothing else.
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut client = Client::new(addr);
+
+                    for n in 0.. {
+                        // Cut off with a command on its way, which may have run.
+                        let Some(reply) = client.try_run("INCR n") else {
+                            return (n, 1);
+                        };
+
+                        if !reply.starts_with(':') {
+                            // It did not run, and tells where to go.
+                            assert!(reply.starts_with("-READONLY"), "{reply}");
+                            assert!(reply.contains(&target.to_string()), "{reply}");
+                            return (n, 0);
+                        }
+                    }
+
+                    unreachable!()
+                })
+            })
+            .collect();
+
+        std::thread::sleep(Duration::from_millis(100));
+        let begun = Instant::now();
+        let failover = format!("FAILOVER TO 127.0.0.1 {} TIMEOUT 5000", target.port());
+        assert_eq!(nodes[old].client().run(&failover), "+OK");
+        for (answered, unknown) in writers.into_iter().map(|w| w.join().unwrap()) {
+            written += answered;
+            lost += unknown;
+        }
+
+        assert_eq!(elected(&nodes), new);
+        // Voters would not have listened to anyone yet.
+        assert!(begun.elapsed() < Duration::from_millis(1400));
+
+        assert_eq!(nodes[new].term(), term + 1);
+        let n: i32 = nodes[new].client().run("GET n").parse().unwrap();
+        assert!(
+            (written..=written + lost).contains(&n),
+            "{n} {written} {lost}"
+        );
+        (written, lost) = (n, 0);
+        assert!(reader.closed());
+        assert_eq!(
+            nodes[old].info("master_failover_state:").unwrap(),
+            "no-failover"
+        );
+        replicas
+            .iter()
+            .filter(|&&i| i != new)
+            .for_each(|&i| nodes[i].up());
+        nodes[old].up();
+        assert_eq!((0..3).map(copies).sum::<u64>(), copied);
+        old = new;
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_group_can_hand_over_back_and_forth_at_once() {
+    let dir = temp("hands-back");
+    let mut nodes = group(&dir);
+
+    for node in &mut nodes {
+        node.start(None);
+    }
+
+    let first = elected(&nodes);
+    let second = (first + 1) % 3;
+
+    for (from, to) in [(first, second), (second, first)].repeat(2) {
+        (0..3).filter(|&i| i != from).for_each(|i| nodes[i].up());
+        let failover = format!("FAILOVER TO 127.0.0.1 {}", nodes[to].addr.port());
+        nodes[from].client().until(&failover, |r| r == "+OK");
+        wait_until(|| nodes[to].info("role:").unwrap() == "master");
+        assert_eq!(elected(&nodes), to);
+    }
+
+    // Nothing that was begun for an earlier primary disturbs the links.
+    (0..3).filter(|&i| i != first).for_each(|i| nodes[i].up());
+    let lost = || {
+        let logs = nodes.iter().map(|n| std::fs::read_to_string(n.log()));
+        let lost = logs.map(|log| log.unwrap().matches("lost the primary").count());
+        lost.sum::<usize>()
+    };
+    let before = lost();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(lost(), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_group_elects_another_if_the_one_chosen_is_gone() {
+    let dir = temp("hands-over-to-none");
+    let mut nodes = group(&dir);
+
+    for node in &mut nodes {
+        node.start(None);
+    }
+
+    let old = elected(&nodes);
+    let replicas: Vec<usize> = (0..3).filter(|&i| i != old).collect();
+    replicas.iter().for_each(|&i| nodes[i].up());
+    let (chosen, other) = (replicas[0], replicas[1]);
+    let term = nodes[old].term();
+
+    // One that is behind is waited for, but not for ever.
+    nodes[chosen].signal("-STOP");
+    let mut admin = nodes[old].client();
+    write(&nodes[old], "k", 5);
+    let failover = format!("FAILOVER TO 127.0.0.1 {}", nodes[chosen].addr.port());
+    assert_eq!(admin.run(&format!("{failover} TIMEOUT 300")), "+OK");
+    assert_eq!(nodes[old].client().run("SET held 1"), "+OK");
+    assert_eq!(nodes[old].term(), term);
+
+    // The same when another takes over meanwhile: nothing is left waiting.
+    assert_eq!(admin.run(&failover), "+OK");
+    let mut writer = nodes[old].client();
+    writer.send("SET late 1");
+    nodes[old].signal("-STOP");
+    nodes[chosen].signal("-CONT");
+    wait_until(|| [chosen, other].iter().any(|&i| nodes[i].term() > term));
+    nodes[old].signal("-CONT");
+    assert!(writer.closed());
+    nodes[old].up();
+    assert_eq!(
+        nodes[old].info("master_failover_state:").unwrap(),
+        "no-failover"
+    );
+    let new = elected(&nodes);
+    assert_eq!(nodes[new].client().run("EXISTS late held"), ":1");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_the_primary_itself_can_hand_over() {
+    let dir = temp("hands-over-wrong");
+    let mut nodes = group(&dir);
+
+    for node in &mut nodes {
+        node.start(None);
+    }
+
+    let old = elected(&nodes);
+    let replicas: Vec<usize> = (0..3).filter(|&i| i != old).collect();
+    replicas.iter().for_each(|&i| nodes[i].up());
+    let (a, b, term) = (&nodes[replicas[0]], &nodes[replicas[1]], nodes[old].term());
+    let (me, leader) = (b.addr, nodes[old].addr);
+    let no = format!("[0 {term}]");
+
+    // Late, early, or from another.
+    for (term, from) in [(term - 1, leader), (term + 1, leader), (term, me)] {
+        let reply = a.client().run(&format!("LEADER {term} {from} STAND"));
+        assert_eq!(reply, no);
+    }
+
+    // One that leads does not give a vote for having stopped.
+    let vote = format!("VOTE {} {me} {term} {} HANDOVER", term + 1, u64::MAX);
+    assert_eq!(nodes[old].client().run(&vote), no);
+    let mut client = nodes[old].client();
+    assert!(
+        client
+            .run("FAILOVER TO 127.0.0.1 1 TIMEOUT 9 FORCE")
+            .contains("FORCE")
+    );
+    assert!(
+        client
+            .run("FAILOVER TO 127.0.0.1 1")
+            .contains("not a replica")
+    );
+    assert!(a.client().run("FAILOVER").contains("not valid"));
+    assert_eq!(elected(&nodes), old);
+    assert_eq!(nodes[old].term(), term);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn one_server_of_three_never_leads() {
     let dir = temp("minority");
     let mut nodes = group(&dir);
