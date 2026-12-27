@@ -36,6 +36,9 @@ const VALUE_RUN_MAX: usize = 4;
 const ZERO_RUN_MAX: usize = 64;
 /// In the last byte of the cached count: it is not to be used.
 const NO_COUNT: u8 = 0x80;
+/// The most elements that are added to a sparse sketch one by one, each looking
+/// for its place, and not by reading and writing all of it once.
+const FEW: usize = 8;
 const BYTES: usize = HEADER + (REGISTERS * REGISTER_BITS).div_ceil(8);
 
 /// MurmurHash64A.
@@ -103,12 +106,26 @@ fn raise(registers: &mut [u8], index: usize, run: u8) -> bool {
     true
 }
 
+/// How many registers hold each value.
+type Tally = [u32; 64];
+
+/// Counts registers in four tallies at once, as one that is raised again right
+/// away has to wait for the last time.
+fn tally(values: &[u8; REGISTERS]) -> Tally {
+    let mut four = [[0u32; 64]; 4];
+
+    for group in values.as_chunks::<4>().0 {
+        for (tally, value) in four.iter_mut().zip(group) {
+            tally[usize::from(value & REGISTER_MAX)] += 1;
+        }
+    }
+
+    std::array::from_fn(|value| four.iter().map(|tally| tally[value]).sum())
+}
+
 /// The estimate of Ertl, "New cardinality estimation algorithms for
 /// HyperLogLog sketches".
-fn estimate(values: impl Iterator<Item = u8>) -> u64 {
-    let mut held = [0u32; 64];
-    values.for_each(|v| held[usize::from(v & REGISTER_MAX)] += 1);
-
+fn estimate(held: &Tally) -> u64 {
     let m = REGISTERS as f64;
     let top = RUN_BITS as usize + 1;
     let mut z = m * tau((m - f64::from(held[top])) / m);
@@ -159,12 +176,17 @@ fn tau(mut x: f64) -> f64 {
     }
 }
 
-/// The registers of a dense sketch in order, four from every three bytes.
-fn unpack(dense: &[u8]) -> impl Iterator<Item = u8> {
-    dense.as_chunks::<3>().0.iter().flat_map(|&[a, b, c]| {
-        let four = u32::from_le_bytes([a, b, c, 0]);
-        [0, 6, 12, 18].map(|shift| (four >> shift) as u8 & REGISTER_MAX)
-    })
+/// Raises each of `values` to that in a dense sketch. Only made of steps on
+/// single bytes, so that the compiler takes many at once.
+fn raise_all(values: &mut [u8; REGISTERS], dense: &[u8]) {
+    let threes = dense.as_chunks::<3>().0;
+
+    for (four, &[a, b, c]) in values.as_chunks_mut::<4>().0.iter_mut().zip(threes) {
+        four[0] = four[0].max(a & REGISTER_MAX);
+        four[1] = four[1].max((a >> 6 | b << 2) & REGISTER_MAX);
+        four[2] = four[2].max((b >> 4 | c << 4) & REGISTER_MAX);
+        four[3] = four[3].max(c >> 2);
+    }
 }
 
 /// The registers that are not zero, in order, with what they hold.
@@ -185,41 +207,210 @@ fn raise_in(set: &mut Set, index: usize, run: u8) -> bool {
     }
 }
 
-/// Reads the runs of a sparse sketch, which must cover every register.
-fn runs(mut bytes: &[u8]) -> Option<Set> {
-    let mut set = Set::new();
-    let mut index = 0;
+/// Equal registers next to each other.
+#[derive(Clone, Copy)]
+struct Run {
+    value: u8,
+    length: usize,
+}
 
-    while let [first, rest @ ..] = bytes {
-        let low = usize::from(first & 0x3f);
-        bytes = rest;
+/// Takes the first run off a sparse sketch. `None` if it is cut short.
+fn next_run(bytes: &mut &[u8]) -> Option<Run> {
+    let (&first, rest) = bytes.split_first()?;
+    let low = usize::from(first & 0x3f);
+    *bytes = rest;
 
-        match first >> 6 {
-            // ZERO: 00xxxxxx.
-            0 => index += low + 1,
-            // XZERO: 01xxxxxx yyyyyyyy.
-            1 => {
-                let [second, rest @ ..] = bytes else {
-                    return None;
-                };
-                bytes = rest;
-                index += (low << 8 | usize::from(*second)) + 1;
-            }
-            // VAL: 1vvvvvxx.
-            _ => {
-                let value = (first >> 2 & 0x1f) + 1;
-                let length = usize::from(first & 0x03) + 1;
-                set.extend((index..index + length).map(|at| (at, value)));
-                index += length;
+    Some(match first >> 6 {
+        // ZERO: 00xxxxxx.
+        0 => Run {
+            value: 0,
+            length: low + 1,
+        },
+        // XZERO: 01xxxxxx yyyyyyyy.
+        1 => {
+            let (&second, rest) = bytes.split_first()?;
+            *bytes = rest;
+            Run {
+                value: 0,
+                length: (low << 8 | usize::from(second)) + 1,
             }
         }
+        // VAL: 1vvvvvxx.
+        _ => Run {
+            value: (first >> 2 & 0x1f) + 1,
+            length: usize::from(first & 0x03) + 1,
+        },
+    })
+}
 
-        if index > REGISTERS {
+/// Shows `visit` the runs of a sparse sketch and where they start. `None` if
+/// they do not cover every register once.
+fn runs(mut bytes: &[u8], mut visit: impl FnMut(usize, Run)) -> Option<()> {
+    let mut index = 0;
+
+    while !bytes.is_empty() {
+        let run = next_run(&mut bytes)?;
+
+        if index + run.length > REGISTERS {
             return None;
+        }
+
+        visit(index, run);
+        index += run.length;
+    }
+
+    (index == REGISTERS).then_some(())
+}
+
+/// The registers of a sparse sketch that are not zero.
+fn read_set(bytes: &[u8]) -> Option<Set> {
+    let mut set = Set::new();
+    runs(bytes, |at, run| {
+        if run.value > 0 {
+            set.extend((at..at + run.length).map(|at| (at, run.value)));
+        }
+    })?;
+    Some(set)
+}
+
+/// What came of raising a register of a sparse sketch.
+#[derive(Debug, PartialEq)]
+enum Raised {
+    /// It was no lower.
+    Not,
+    /// The sketch has changed.
+    Yes,
+    /// It is too much for a sparse sketch, which is as it was.
+    TooMuch,
+}
+
+/// Equal registers next to each other, however many runs they are written as.
+#[derive(Clone, Copy, Default)]
+struct Stretch {
+    /// Where it is among the bytes.
+    from: usize,
+    to: usize,
+    value: u8,
+    length: usize,
+}
+
+/// The stretch written at `from`, if anything is.
+fn stretch(bytes: &[u8], from: usize) -> Option<Option<Stretch>> {
+    let mut rest = &bytes[from..];
+
+    if rest.is_empty() {
+        return Some(None);
+    }
+
+    let Run { value, mut length } = next_run(&mut rest)?;
+    let mut to = bytes.len() - rest.len();
+
+    while !rest.is_empty() {
+        let run = next_run(&mut rest)?;
+
+        if run.value != value {
+            break;
+        }
+
+        length += run.length;
+        to = bytes.len() - rest.len();
+    }
+
+    Some(Some(Stretch {
+        from,
+        to,
+        value,
+        length,
+    }))
+}
+
+/// Raises one register where it is written. Only its stretch and the two beside
+/// it can change. `None` if the sketch is broken.
+fn raise_sparse(sketch: &mut Vec<u8>, index: usize, run: u8) -> Option<Raised> {
+    let bytes = &sketch[HEADER..];
+    let mut rest = bytes;
+    let mut before = Stretch::default();
+    let mut here = Stretch::default();
+    let mut start = 0;
+
+    let after = loop {
+        let from = bytes.len() - rest.len();
+
+        if rest.is_empty() {
+            break None;
+        }
+
+        let Run { value, length } = next_run(&mut rest)?;
+        let to = bytes.len() - rest.len();
+
+        if value == here.value {
+            here.length += length;
+            here.to = to;
+        } else if index < start + here.length {
+            break stretch(bytes, from)?;
+        } else {
+            start += here.length;
+            before = here;
+            here = Stretch {
+                from,
+                to,
+                value,
+                length,
+            };
+        }
+    };
+
+    if index >= start + here.length || start + here.length > REGISTERS {
+        return None;
+    }
+
+    if here.value >= run {
+        return Some(Raised::Not);
+    }
+
+    if run > SPARSE_VALUE_MAX {
+        return Some(Raised::TooMuch);
+    }
+
+    let after = after.unwrap_or(Stretch {
+        from: here.to,
+        to: here.to,
+        ..Stretch::default()
+    });
+    let left = index - start;
+    let mut new = Vec::with_capacity(16);
+    let mut open = Run {
+        value: before.value,
+        length: before.length,
+    };
+
+    for (value, length) in [
+        (here.value, left),
+        (run, 1),
+        (here.value, here.length - left - 1),
+        (after.value, after.length),
+    ] {
+        if length > 0 && value != open.value {
+            push_run(&mut new, open);
+            open = Run { value, length };
+        } else {
+            open.length += length;
         }
     }
 
-    (index == REGISTERS).then_some(set)
+    if open.length > REGISTERS {
+        return None;
+    }
+
+    push_run(&mut new, open);
+    let (from, to) = (before.from, after.to);
+
+    if sketch.len() - (to - from) + new.len() > SPARSE_MAX {
+        return Some(Raised::TooMuch);
+    }
+
+    sketch.splice(HEADER + from..HEADER + to, new);
+    Some(Raised::Yes)
 }
 
 fn header(form: u8) -> Vec<u8> {
@@ -239,6 +430,19 @@ fn push_zeroes(sketch: &mut Vec<u8>, length: usize) {
     }
 }
 
+/// Appends registers that all hold the same.
+fn push_run(sketch: &mut Vec<u8>, Run { value, mut length }: Run) {
+    if value == 0 {
+        return push_zeroes(sketch, length);
+    }
+
+    while length > 0 {
+        let now = length.min(VALUE_RUN_MAX);
+        sketch.push(0x80 | (value - 1) << 2 | (now - 1) as u8);
+        length -= now;
+    }
+}
+
 /// The sparse sketch of `set`, unless it is too much for one.
 fn sparse(set: &[(usize, u8)]) -> Option<Vec<u8>> {
     let mut sketch = header(SPARSE);
@@ -246,17 +450,16 @@ fn sparse(set: &[(usize, u8)]) -> Option<Vec<u8>> {
     let neighbours = |a: &(usize, u8), b: &(usize, u8)| a.0 + 1 == b.0 && a.1 == b.1;
 
     for equal in set.chunk_by(neighbours) {
-        for run in equal.chunks(VALUE_RUN_MAX) {
-            let (at, value) = run[0];
+        let (at, value) = equal[0];
 
-            if value > SPARSE_VALUE_MAX {
-                return None;
-            }
-
-            push_zeroes(&mut sketch, at - next);
-            sketch.push(0x80 | (value - 1) << 2 | (run.len() - 1) as u8);
-            next = at + run.len();
+        if value > SPARSE_VALUE_MAX {
+            return None;
         }
+
+        push_zeroes(&mut sketch, at - next);
+        let length = equal.len();
+        push_run(&mut sketch, Run { value, length });
+        next = at + length;
     }
 
     push_zeroes(&mut sketch, REGISTERS - next);
@@ -264,32 +467,33 @@ fn sparse(set: &[(usize, u8)]) -> Option<Vec<u8>> {
 }
 
 /// The dense sketch of every register's value.
-fn dense(values: &[u8]) -> Vec<u8> {
+fn dense(values: &[u8; REGISTERS]) -> Vec<u8> {
     let mut sketch = header(DENSE);
-    sketch.reserve_exact(BYTES - HEADER);
+    sketch.resize(BYTES, 0);
+    let threes = sketch[HEADER..].as_chunks_mut::<3>().0;
 
-    for four in values.as_chunks::<4>().0 {
-        let packed = four
-            .iter()
-            .rev()
-            .fold(0u32, |all, &v| all << REGISTER_BITS | u32::from(v));
-        sketch.extend_from_slice(&packed.to_le_bytes()[..3]);
+    for (three, &[a, b, c, d]) in threes.iter_mut().zip(values.as_chunks::<4>().0) {
+        *three = [a | b << 6, b >> 2 | c << 4, c >> 4 | d << 2];
     }
 
     sketch
 }
 
 /// Every register's value, of which `set` are those that are not zero.
-fn spread(set: &[(usize, u8)]) -> Vec<u8> {
-    let mut values = vec![0; REGISTERS];
+fn spread(set: &[(usize, u8)]) -> [u8; REGISTERS] {
+    let mut values = [0; REGISTERS];
     set.iter().for_each(|&(at, value)| values[at] = value);
     values
 }
 
+/// For a sparse sketch whose runs do not add up.
+const BROKEN: Error = Error::Other("INVALIDOBJ Corrupted HLL object detected");
+
 /// A sketch as it is read.
 enum Sketch<'a> {
     Dense(&'a [u8]),
-    Sparse(Set),
+    /// Its runs, which may be broken.
+    Sparse(&'a [u8]),
 }
 
 /// The header and the registers of `value`, if it looks like a sketch.
@@ -310,13 +514,11 @@ fn parts(value: &[u8]) -> std::result::Result<(&[u8; HEADER], &[u8]), Error> {
 fn sketch(value: &[u8]) -> std::result::Result<Sketch<'_>, Error> {
     let (header, registers) = parts(value)?;
 
-    if header[4] == DENSE {
-        return Ok(Sketch::Dense(registers));
-    }
-
-    runs(registers)
-        .map(Sketch::Sparse)
-        .ok_or(Error::Other("INVALIDOBJ Corrupted HLL object detected"))
+    Ok(if header[4] == DENSE {
+        Sketch::Dense(registers)
+    } else {
+        Sketch::Sparse(registers)
+    })
 }
 
 /// The count kept in a header, unless a register has changed since.
@@ -336,13 +538,22 @@ fn count(ctx: &mut Context, key: &[u8]) -> std::result::Result<u64, Error> {
         return Ok(count);
     }
 
-    let count = match sketch(value)? {
-        Sketch::Dense(registers) => estimate(unpack(registers)),
-        Sketch::Sparse(set) => {
-            let zeroes = std::iter::repeat_n(0, REGISTERS - set.len());
-            estimate(set.into_iter().map(|(_, value)| value).chain(zeroes))
+    let held = match sketch(value)? {
+        Sketch::Dense(registers) => {
+            let mut all = [0; REGISTERS];
+            raise_all(&mut all, registers);
+            tally(&all)
+        }
+        Sketch::Sparse(bytes) => {
+            let mut held = [0; 64];
+            runs(bytes, |_, run| {
+                held[usize::from(run.value)] += run.length as u32;
+            })
+            .ok_or(BROKEN)?;
+            held
         }
     };
+    let count = estimate(&held);
     value.edit(|bytes| bytes[COUNT].copy_from_slice(&count.to_le_bytes()));
     Ok(count)
 }
@@ -354,21 +565,24 @@ fn read<'a>(ctx: &'a mut Context, key: &[u8]) -> std::result::Result<Option<Sket
 
 /// The largest of each register over the sketches in `keys`, and whether any
 /// of them is dense.
-fn union(ctx: &mut Context, keys: &[Bytes]) -> std::result::Result<(Vec<u8>, bool), Error> {
-    let mut all = vec![0; REGISTERS];
+fn union(ctx: &mut Context, keys: &[Bytes]) -> std::result::Result<([u8; REGISTERS], bool), Error> {
+    let mut all = [0; REGISTERS];
     let mut any_dense = false;
 
     for key in keys {
         match read(ctx, key)? {
             None => {}
-            Some(Sketch::Sparse(set)) => set
-                .into_iter()
-                .for_each(|(at, value)| all[at] = all[at].max(value)),
+            Some(Sketch::Sparse(bytes)) => runs(bytes, |at, run| {
+                if run.value > 0 {
+                    all[at..at + run.length]
+                        .iter_mut()
+                        .for_each(|held| *held = run.value.max(*held));
+                }
+            })
+            .ok_or(BROKEN)?,
             Some(Sketch::Dense(registers)) => {
                 any_dense = true;
-                all.iter_mut()
-                    .zip(unpack(registers))
-                    .for_each(|(held, value)| *held = (*held).max(value));
+                raise_all(&mut all, registers);
             }
         }
     }
@@ -392,37 +606,87 @@ fn write(ctx: &mut Context, key: &[u8], mut sketch: Vec<u8>) -> std::result::Res
 
 /// `PFADD`. True if the sketch is new or one of its registers rose.
 fn add(ctx: &mut Context, key: &[u8], elements: &[Bytes]) -> std::result::Result<bool, Error> {
-    let places = elements.iter().map(|element| place(element));
-    let (mut set, held) = match read(ctx, key)? {
-        None => (Set::new(), false),
-        Some(Sketch::Sparse(set)) => (set, true),
-        // Changed where it is, without reading all of it.
-        Some(Sketch::Dense(_)) => {
-            let mut changed = false;
+    let mut places = elements.iter().map(|element| place(element));
+    let is_sparse = match read(ctx, key)? {
+        None => {
+            let mut set = Set::new();
+            places.for_each(|(index, run)| {
+                raise_in(&mut set, index, run);
+            });
+            write_set(ctx, key, &set)?;
+            return Ok(true);
+        }
+        Some(sketch) => matches!(sketch, Sketch::Sparse(_)),
+    };
+    let mut changed = false;
+
+    if is_sparse {
+        // What is still to be added once it is too much for a sparse sketch.
+        let mut left = None;
+
+        if elements.len() <= FEW {
+            let mut broken = false;
             typed_or_insert!(ctx, key, Str).edit(|bytes| {
-                for (index, run) in places {
-                    changed |= raise(&mut bytes[HEADER..], index, run);
+                for (index, run) in places.by_ref() {
+                    match raise_sparse(bytes, index, run) {
+                        None => broken = true,
+                        Some(Raised::Not) => {}
+                        Some(Raised::Yes) => changed = true,
+                        Some(Raised::TooMuch) => left = Some((index, run)),
+                    }
+
+                    if broken || left.is_some() {
+                        break;
+                    }
                 }
 
                 if changed {
                     bytes[HEADER - 1] |= NO_COUNT;
                 }
             });
-            return Ok(changed);
+
+            if broken {
+                return Err(BROKEN);
+            }
+
+            if left.is_none() {
+                return Ok(changed);
+            }
         }
-    };
-    let mut changed = !held;
 
-    for (index, run) in places {
-        changed |= raise_in(&mut set, index, run);
+        let Some(Sketch::Sparse(bytes)) = read(ctx, key)? else {
+            return Ok(changed);
+        };
+        let mut set = read_set(bytes).ok_or(BROKEN)?;
+
+        for (index, run) in left.into_iter().chain(places) {
+            changed |= raise_in(&mut set, index, run);
+        }
+
+        if changed {
+            write_set(ctx, key, &set)?;
+        }
+
+        return Ok(changed);
     }
 
-    if changed {
-        let sketch = sparse(&set).unwrap_or_else(|| dense(&spread(&set)));
-        write(ctx, key, sketch)?;
-    }
+    // Changed where it is, without reading all of it.
+    typed_or_insert!(ctx, key, Str).edit(|bytes| {
+        for (index, run) in places {
+            changed |= raise(&mut bytes[HEADER..], index, run);
+        }
 
+        if changed {
+            bytes[HEADER - 1] |= NO_COUNT;
+        }
+    });
     Ok(changed)
+}
+
+/// Makes a sketch of `set` the value of `key`: sparse, unless that is too much.
+fn write_set(ctx: &mut Context, key: &[u8], set: &Set) -> std::result::Result<(), Error> {
+    let sketch = sparse(set).unwrap_or_else(|| dense(&spread(set)));
+    write(ctx, key, sketch)
 }
 
 /// Runs one command of this group.
@@ -440,20 +704,19 @@ pub(super) fn execute(ctx: &mut Context, command: HllCmd, args: &[Bytes]) -> Res
         (HllCmd::Pfcount, [_, key]) => count(ctx, key).map(Reply::count),
         (HllCmd::Pfcount, [_, keys @ ..]) if !keys.is_empty() => {
             let (all, _) = union(ctx, keys)?;
-            Ok(Reply::count(estimate(all.into_iter())))
+            Ok(Reply::count(estimate(&tally(&all))))
         }
         (HllCmd::Pfmerge, [_, to, ..]) => {
             // The destination counts among what is merged.
             let (all, any_dense) = union(ctx, &args[1..])?;
             // It has been counted there.
             ctx.db.lookups.counting = false;
-            let set: Set = all
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|&(_, value)| value > 0)
-                .collect();
-            let merged = (!any_dense).then(|| sparse(&set)).flatten();
+            let merged = if any_dense {
+                None
+            } else {
+                let held = all.iter().copied().enumerate();
+                sparse(&held.filter(|&(_, value)| value > 0).collect::<Set>())
+            };
             write(ctx, to, merged.unwrap_or_else(|| dense(&all)))?;
             ctx.record(args);
             Ok(Reply::ok())
@@ -474,7 +737,8 @@ mod tests {
             assert!(raise(&mut registers, i, (i % 51) as u8 + 1));
         }
 
-        let values: Vec<u8> = unpack(&registers).collect();
+        let mut values = [0; REGISTERS];
+        raise_all(&mut values, &registers);
         assert_eq!(dense(&values)[HEADER..], registers);
 
         for (i, &value) in values.iter().enumerate() {
@@ -486,14 +750,19 @@ mod tests {
     #[test]
     fn the_estimate_is_close() {
         let mut registers = vec![0; BYTES - HEADER];
-        assert_eq!(estimate(unpack(&registers)), 0);
+        let count = |registers: &[u8]| {
+            let mut values = [0; REGISTERS];
+            raise_all(&mut values, registers);
+            estimate(&tally(&values))
+        };
+        assert_eq!(count(&registers), 0);
 
         for n in 1..=200_000u32 {
             let (index, run) = place(&n.to_le_bytes());
             raise(&mut registers, index, run);
 
             if [10, 1000, 200_000].contains(&n) {
-                let count = estimate(unpack(&registers));
+                let count = count(&registers);
                 let error = (count as f64 / f64::from(n) - 1.0).abs();
                 assert!(error < 0.03, "{n}: {count}");
             }
@@ -519,14 +788,79 @@ mod tests {
 
             if let Some(sketch) = sparse(&set) {
                 assert!(sketch.len() <= SPARSE_MAX);
-                assert_eq!(runs(&sketch[HEADER..]), Some(set.clone()));
+                assert_eq!(read_set(&sketch[HEADER..]), Some(set.clone()));
             }
         }
 
         let size = sparse(&set).map(|sketch| sketch.len());
         assert_eq!(size, None, "{} registers", set.len());
         assert_eq!(sparse(&[(0, SPARSE_VALUE_MAX + 1)]), None);
-        assert_eq!(runs(&[0x7f]), None);
-        assert_eq!(runs(&[0x00]), None);
+        assert_eq!(read_set(&[0x7f]), None);
+        assert_eq!(read_set(&[0x00]), None);
+    }
+
+    #[test]
+    fn raising_one_register_writes_what_writing_all_does() {
+        for spread_over in [40, 700, REGISTERS] {
+            let mut set = Set::new();
+            let mut sketch = sparse(&set).unwrap();
+            let mut state = 7usize;
+
+            for step in 0..4000 {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let at = (state >> 9) % spread_over;
+                // Both ends are met as well.
+                let at = if state.is_multiple_of(5) {
+                    REGISTERS - 1 - at
+                } else {
+                    at
+                };
+                let value = ((state >> 24) % 35) as u8 / 8 + 1;
+                let before = sketch.clone();
+                let raised = raise_sparse(&mut sketch, at, value).unwrap();
+                assert_eq!(raised != Raised::Not, raise_in(&mut set, at, value));
+
+                if raised == Raised::TooMuch {
+                    assert_eq!((sparse(&set), sketch), (None, before));
+                    break;
+                }
+
+                // Writing all of it takes long.
+                if step < 200 || step % 32 == 0 {
+                    assert_eq!(sparse(&set).as_ref(), Some(&sketch));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_sketch_is_told_and_not_followed() {
+        let broken: [&[u8]; 6] = [
+            &[],
+            &[0x7f],
+            &[0x00],
+            &[0x80, 0x7f, 0xff],
+            &[0x7f, 0xff, 0x7f, 0xff],
+            &[0x7f, 0xff, 0x80],
+        ];
+
+        for bytes in broken {
+            assert_eq!(read_set(bytes), None, "{bytes:?}");
+
+            for index in [0, 1, 5000, REGISTERS - 1] {
+                let mut sketch = header(SPARSE);
+                sketch.extend_from_slice(bytes);
+                // Told or not, as only part of it is read, but without a panic.
+                raise_sparse(&mut sketch, index, 3);
+            }
+        }
+
+        let mut value = header(SPARSE);
+        value.push(0x00);
+        assert_eq!(raise_sparse(&mut value, 9, 3), None);
+        assert_eq!(
+            raise_sparse(&mut value, 0, SPARSE_VALUE_MAX + 1),
+            Some(Raised::TooMuch)
+        );
     }
 }
