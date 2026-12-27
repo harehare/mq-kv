@@ -325,6 +325,11 @@ impl Acl {
         Ok(())
     }
 
+    /// Whether a user may use the key `key`.
+    pub fn allows_key(&self, name: &str, key: &[u8]) -> bool {
+        self.users.get(name).is_some_and(|u| u.allows_key(key))
+    }
+
     /// One `user NAME RULE...` line per user.
     pub fn to_file(&self) -> String {
         self.users

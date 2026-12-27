@@ -3,7 +3,9 @@
 use std::fmt::Write as _;
 
 use super::Store;
+use crate::aof::Aof;
 use crate::db::now_ms;
+use crate::resp::Reply;
 
 impl Store {
     fn server_info(&self) -> String {
@@ -18,13 +20,15 @@ impl Store {
 
     fn clients_info(&self) -> String {
         format!(
-            "connected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{}\r\n",
+            "connected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{}\r\n\
+             tracking_clients:{}\r\n",
             self.sessions.len() - self.replicas.len(),
             self.config.max_clients,
             self.sessions
                 .values()
                 .filter(|s| s.blocked.is_some())
                 .count(),
+            self.tracking.clients(),
         )
     }
 
@@ -34,6 +38,37 @@ impl Store {
             self.used_memory(),
             self.config.max_memory.map_or(0, |n| n.get()),
             self.config.policy.name()
+        )
+    }
+
+    /// `MEMORY STATS`: what is known here, under the names Valkey has for it.
+    pub(in crate::server) fn memory_stats(&self) -> Reply {
+        let keys: usize = self.dbs.iter().map(|(_, db)| db.dict.len()).sum();
+        let data = self.used_memory();
+        let parts = [
+            ("total.allocated", crate::memory::used()),
+            (
+                "replication.backlog",
+                self.backlog.as_ref().map_or(0, |b| b.size()),
+            ),
+            (
+                "replicas.repl.buffer",
+                self.replicas.values().map(|r| r.stream.capacity()).sum(),
+            ),
+            (
+                "clients.normal",
+                self.client_bytes + self.pubsub.pending_bytes(),
+            ),
+            ("aof.buffer", self.aof.as_ref().map_or(0, Aof::buffered)),
+            ("keys.count", keys),
+            ("keys.bytes-per-key", data.checked_div(keys).unwrap_or(0)),
+            ("dataset.bytes", data),
+        ];
+        let fields = parts.into_iter();
+        Reply::Map(
+            fields
+                .flat_map(|(name, n)| [Reply::Bulk(name.into()), Reply::count(n as u64)])
+                .collect(),
         )
     }
 
@@ -68,14 +103,15 @@ impl Store {
         format!(
             "total_connections_received:{}\r\nrejected_connections:{}\r\n\
              total_commands_processed:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
-             sync_full:{}\r\nsync_partial_ok:{}\r\n",
+             sync_full:{}\r\nsync_partial_ok:{}\r\ntracking_total_keys:{}\r\n",
             self.stats.connections,
             self.stats.rejected,
             self.stats.commands,
             self.dbs.iter().map(|(_, db)| db.expired).sum::<u64>(),
             self.stats.evicted,
             self.stats.sync_full,
-            self.stats.sync_partial
+            self.stats.sync_partial,
+            self.tracking.keys()
         )
     }
 

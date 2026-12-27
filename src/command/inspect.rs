@@ -52,6 +52,7 @@ fn memory(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
     if subcommand.eq_ignore_ascii_case(b"HELP") && rest.is_empty() {
         return Ok(bulks([
             "MEMORY USAGE <key> [SAMPLES <count>]",
+            "MEMORY STATS",
             "MEMORY HELP",
         ]));
     }

@@ -61,6 +61,7 @@ impl Store {
             ("maxmemory", size(c.max_memory).to_string()),
             ("maxmemory-policy", c.policy.name().to_string()),
             ("maxclients", c.max_clients.to_string()),
+            ("tracking-table-max-keys", size(c.tracked_keys).to_string()),
             ("timeout", seconds(c.idle_timeout)),
             ("slowlog-log-slower-than", micros(c.slower_than)),
             ("slowlog-max-len", c.slowlog_max.to_string()),
@@ -187,6 +188,10 @@ impl Store {
             "maxclients" => {
                 let n = usize::try_from(number()?).ok().filter(|&n| n > 0)?;
                 Box::new(move |s| s.config.max_clients = n)
+            }
+            "tracking-table-max-keys" => {
+                let n = usize::try_from(number()?).ok()?;
+                Box::new(move |s| s.config.tracked_keys = NonZeroUsize::new(n))
             }
             "timeout" => {
                 let n = time(number()?, Duration::from_secs);

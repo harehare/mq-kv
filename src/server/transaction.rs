@@ -211,8 +211,10 @@ impl Store {
             });
         }
 
+        self.tell_changes(self.log.commands().len());
         self.in_exec = false;
         self.log.wrap_in_transaction();
+        self.tracking.skip_to(self.log.commands().len());
         self.drain_log();
         Ok(Reply::Array(replies))
     }

@@ -763,7 +763,9 @@ pub fn classify(args: &[Vec<u8>]) -> Option<Spec> {
 
     match spec.command {
         Command::Server(ServerCmd::Client)
-            if ["LIST", "KILL", "PAUSE", "UNPAUSE"].into_iter().any(sub) =>
+            if ["LIST", "KILL", "PAUSE", "UNPAUSE", "UNBLOCK"]
+                .into_iter()
+                .any(sub) =>
         {
             spec.category = Category::Admin;
             spec.dangerous = true;

@@ -252,7 +252,10 @@ impl Connection {
 
         if let Some(reply) = store.execute(self.id, args)? {
             let before = self.output.len();
-            reply.encode(&mut self.output, store.protocol(self.id));
+
+            if !store.is_silent(self.id) {
+                reply.encode(&mut self.output, store.protocol(self.id));
+            }
 
             if let Some(offset) = store.take_hold() {
                 self.hold(before, offset);
@@ -525,7 +528,10 @@ impl Server {
                 };
 
                 let before = connection.output.len();
-                reply.encode(&mut connection.output, self.store.protocol(id));
+
+                if !self.store.is_silent(id) {
+                    reply.encode(&mut connection.output, self.store.protocol(id));
+                }
 
                 if let Some(offset) = hold {
                     connection.hold(before, offset);
@@ -598,8 +604,12 @@ impl Server {
             self.push(id, &mut stream, None);
         }
 
+        self.store.tell_broadcasters();
+
         for (id, mut messages) in self.store.pubsub.take_all() {
-            self.push(id, &mut messages, Some(MAX_PENDING_MESSAGES));
+            // One that tracks keys also gets replies, which may be larger.
+            let limit = (!self.store.tracking.is_on(id)).then_some(MAX_PENDING_MESSAGES);
+            self.push(id, &mut messages, limit);
         }
     }
 

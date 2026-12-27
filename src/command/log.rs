@@ -231,6 +231,11 @@ impl Log {
         self.commands = buffer;
     }
 
+    /// Hands back what `take` gave, as it was.
+    pub fn put_back(&mut self, commands: Vec<Logged>) {
+        self.commands = commands;
+    }
+
     fn push(&mut self, command: impl FnOnce() -> Args) {
         if self.enabled {
             let args = command();

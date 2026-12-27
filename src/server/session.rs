@@ -93,6 +93,18 @@ impl Subscriptions {
     }
 }
 
+/// Whether a client gets replies, as set with `CLIENT REPLY`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) enum Replies {
+    #[default]
+    On,
+    Off,
+    /// `CLIENT REPLY SKIP` itself is running.
+    Skipping,
+    /// The next one is left out.
+    SkipNext,
+}
+
 /// State of one connection.
 pub(super) struct Session {
     pub addr: String,
@@ -110,6 +122,7 @@ pub(super) struct Session {
     pub watch: Watch,
     pub subscriptions: Subscriptions,
     pub blocked: Option<Blocked>,
+    pub replies: Replies,
     pub protocol: Protocol,
     /// Where the last of its writes ends.
     pub written: Written,
@@ -136,6 +149,7 @@ impl Session {
             watch: Watch::default(),
             subscriptions: Subscriptions::default(),
             blocked: None,
+            replies: Replies::On,
             protocol: Protocol::Resp2,
             written: Written::default(),
         }

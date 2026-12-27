@@ -353,3 +353,75 @@ fn large_commands_and_replies_are_logged_apart() {
     assert_eq!(c.run("LATENCY LATEST"), "[]");
     assert_eq!(c.run("LATENCY RESET"), ":0");
 }
+
+#[test]
+fn connections_are_found_by_what_they_are() {
+    let addr = start(Config::default);
+    let mut admin = Client::new(addr);
+    let (mut named, mut listener) = (Client::new(addr), Client::new(addr));
+    admin.run("ACL SETUSER bob on >pw ~* &* +@all");
+    let mut bob = Client::new(addr);
+    bob.run("AUTH bob pw");
+    named.run("CLIENT SETNAME job");
+    named.run("SELECT 3");
+    listener.run("SUBSCRIBE c");
+    let mut found = |filter: &str| {
+        let list = admin.run(&format!("CLIENT LIST {filter}"));
+        assert!(!list.starts_with("-ERR"), "{filter}: {list}");
+        list.lines().filter(|line| line.starts_with("id=")).count()
+    };
+
+    assert_eq!(found("SKIPME NO"), 4);
+    assert_eq!(found("SKIPME YES"), 3);
+    assert_eq!(found("NAME job"), 1);
+    assert_eq!(found("NOT-NAME job"), 3);
+    assert_eq!(found("DB 3"), 1);
+    assert_eq!(found("USER bob"), 1);
+    assert_eq!(found("TYPE pubsub"), 1);
+    assert_eq!(found("TYPE normal USER bob"), 1);
+    assert_eq!(found("TYPE replica"), 0);
+    assert_eq!(found("MAXAGE 1000"), 0);
+    assert_eq!(found("NAME job USER bob"), 0);
+
+    for wrong in [
+        "TYPE x",
+        "ID",
+        "ID 0",
+        "ID x",
+        "USER none",
+        "MAXAGE 0",
+        "WHAT 1",
+        "NAME",
+    ] {
+        for command in ["CLIENT LIST", "CLIENT KILL"] {
+            let reply = admin.run(&format!("{command} {wrong} SKIPME YES"));
+            assert!(reply.starts_with('-'), "{command} {wrong}: {reply}");
+        }
+    }
+
+    // Without saying so, no one closes their own connection this way.
+    assert_eq!(admin.run("CLIENT KILL USER bob"), ":1");
+    assert!(bob.closed());
+    assert_eq!(admin.run("CLIENT KILL TYPE normal"), ":1");
+    assert!(named.closed());
+    assert_eq!(admin.run("CLIENT KILL 1.2.3.4:5"), "-ERR No such client");
+    assert_eq!(admin.run("CLIENT KILL TYPE normal SKIPME no"), ":1");
+    assert!(admin.closed());
+    assert_eq!(
+        Client::new(addr)
+            .run("CLIENT LIST TYPE pubsub")
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn memory_is_accounted_for() {
+    let addr = start(Config::default);
+    let mut c = Client::new(addr);
+    c.run("SET k v");
+    let stats = c.run("MEMORY STATS");
+    assert!(stats.contains("keys.count :1 "), "{stats}");
+    assert!(stats.contains("dataset.bytes :"), "{stats}");
+}

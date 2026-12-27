@@ -5,10 +5,13 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::replica::join_address;
+use super::session::Replies;
 use super::{ClientId, Store, resp3};
 use crate::command;
 use crate::command::script::{self, Gate};
-use crate::command::table::{self, Category, Command, ConnectionCmd, Spec, TransactionCmd};
+use crate::command::table::{
+    self, Category, Command, ConnectionCmd, InspectCmd, ServerCmd, Spec, TransactionCmd,
+};
 use crate::db::{Bytes, Databases, Db, DbIndex};
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Entry, LogKind};
@@ -77,6 +80,7 @@ impl Store {
         };
 
         let now = self.clock.now_ms();
+        self.running = Some(id);
 
         if let Some(session) = self.sessions.get_mut(&id) {
             session.last_command = spec.name;
@@ -109,6 +113,12 @@ impl Store {
         };
 
         self.serve_blocked();
+        self.running = None;
+
+        // What it said is for the command after it.
+        if spec.command != Command::Server(ServerCmd::Client) {
+            self.end_caching(id);
+        }
 
         // Reading the clock costs enough to skip when the slow log is off.
         let micros = if self.config.slower_than.is_some() || self.config.latency_threshold.is_some()
@@ -317,6 +327,7 @@ impl Store {
     ) -> io::Result<Option<Reply>> {
         let reply = self.run_quietly(id, spec, args)?;
         self.show_to_monitors(id, spec, args);
+        self.remember_reads(id, spec, args);
         Ok(reply)
     }
 
@@ -349,6 +360,11 @@ impl Store {
                 Reply::Array(vec![Reply::Bulk(b"pong".to_vec()), Reply::Bulk(message)])
             }
             Command::Script(_) => self.run_script(id, args),
+            Command::Inspect(InspectCmd::MemoryOf)
+                if args.len() == 2 && args[1].eq_ignore_ascii_case(b"STATS") =>
+            {
+                self.memory_stats()
+            }
             Command::Connection(ConnectionCmd::Hello) => self.hello(id, args),
             data => self.run_on_data(self.db_of(id), data, args),
         };
@@ -380,9 +396,17 @@ impl Store {
 
         // What it ran is told of as if the client had run it.
         for call in calls {
-            self.notify_logged(db, call.spec.command, &call.args, &call.reply, call.logged);
+            self.notify_logged(
+                db,
+                call.spec.command,
+                &call.args,
+                &call.reply,
+                call.logged.clone(),
+            );
             self.stats.count(&call.spec, 0);
             self.show_to_monitors(id, &call.spec, &call.args);
+            self.tell_changes(call.logged.end);
+            self.remember_reads(id, &call.spec, &call.args);
         }
 
         // So that the writes are replayed together or not at all.
@@ -487,7 +511,10 @@ impl Store {
             session.name.clear();
             session.user = user;
             session.db = DbIndex::FIRST;
+            session.replies = Replies::On;
         }
+
+        self.tracking.stop(id);
 
         Reply::Simple("RESET")
     }
@@ -549,7 +576,7 @@ impl Store {
 
 impl Command {
     /// `WATCH` reads keys, so access rules apply to it.
-    fn is_watch(self) -> bool {
+    pub(super) fn is_watch(self) -> bool {
         self == Command::Transaction(TransactionCmd::Watch)
     }
 }

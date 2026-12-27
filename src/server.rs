@@ -22,6 +22,7 @@ mod resp3;
 mod session;
 mod sync;
 mod term;
+mod tracking;
 mod transaction;
 mod wait;
 
@@ -80,6 +81,9 @@ pub struct Config {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Most clients connected at once.
     pub max_clients: usize,
+    /// Most keys for which it is remembered who read them, for `CLIENT TRACKING`;
+    /// `None` for no limit.
+    pub tracked_keys: Option<NonZeroUsize>,
     /// How long a client may be idle before it is closed; `None` for ever.
     pub idle_timeout: Option<Duration>,
     /// Keys from which on commands sent together have theirs loaded at once.
@@ -142,6 +146,7 @@ impl Default for Config {
             policy: Policy::default(),
             tls: None,
             max_clients: 10_000,
+            tracked_keys: NonZeroUsize::new(1_000_000),
             idle_timeout: None,
             prefetch_from: 200_000,
             slower_than: Some(Duration::from_millis(10)),
@@ -225,6 +230,9 @@ pub struct Store {
     group: Option<election::Group>,
     pings: quorum::Pings,
     pauses: pause::Pauses,
+    tracking: tracking::Tracking,
+    /// Whose command is running.
+    running: Option<ClientId>,
     failover: Option<failover::Failover>,
     /// Where this server listens, once it does.
     port: Option<u16>,
@@ -286,6 +294,8 @@ impl Store {
             group: None,
             pings: Default::default(),
             pauses: Default::default(),
+            tracking: Default::default(),
+            running: None,
             failover: None,
             port: None,
             unsynced: Default::default(),
@@ -407,6 +417,7 @@ impl Store {
             || self.backlog.is_some()
             || !self.file_copies.is_empty()
             || !self.watchers.is_empty()
+            || !self.tracking.is_idle()
             || !self.blocking.is_idle()
             || self.config.notify != 0
     }
@@ -423,12 +434,14 @@ impl Store {
         // Those not announced by a command: found by the cycle, a watch or
         // eviction.
         self.publish_removals();
+        self.tell_changes(self.log.commands().len());
 
         if self.in_exec || self.log.is_empty() {
             return;
         }
 
         let commands = self.log.take();
+        self.tracking.start_over();
         let replica = self.is_replica();
 
         for command in &commands {
@@ -475,6 +488,7 @@ impl Store {
         self.sessions.remove(&id);
         self.replicas.remove(&id);
         self.drop_postponed(id);
+        self.tracking.stop(id);
     }
 
     /// Removes some of what has expired in one database.

@@ -627,6 +627,7 @@ impl Store {
         }
 
         self.mark_all_watched();
+        self.tell_all_trackers();
 
         // As one, so that a crash halfway leaves the old data, and not a part of
         // the new under the old name.
@@ -687,6 +688,7 @@ impl Store {
                 self.append(&command);
                 self.follow_file_copies(std::slice::from_ref(&command));
                 self.mark_watched(&command);
+                self.tell_trackers(&command);
             }
             _ => {}
         }

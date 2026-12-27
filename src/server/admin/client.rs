@@ -1,9 +1,13 @@
 //! `CLIENT`.
 
+use super::filter::Filter;
 use super::{ClientId, Store, bulk, error, subcommand, text};
+use crate::command::parse_int;
 use crate::db::{Bytes, now_ms};
 use crate::resp::Reply;
 use crate::server::Session;
+use crate::server::session::Replies;
+use mio::Token;
 
 impl Store {
     fn describe(&self, id: ClientId, session: &Session, now: u64) -> String {
@@ -55,46 +59,120 @@ impl Store {
                     .get(&id)
                     .map_or(String::new(), |s| self.describe(id, s, now)),
             ),
-            (b"LIST", []) => {
-                let mut sessions: Vec<_> = self.sessions.iter().collect();
-                sessions.sort_by_key(|(id, _)| **id);
-                let lines = sessions.into_iter();
-                bulk(
-                    lines
-                        .map(|(&id, s)| self.describe(id, s, now))
-                        .collect::<String>(),
-                )
+            (b"LIST", rest) => match Filter::parse(self, rest, false) {
+                Ok(filter) => {
+                    let ids = self.matching(id, &filter, now);
+                    let found = ids
+                        .iter()
+                        .filter_map(|id| Some((*id, self.sessions.get(id)?)));
+                    let lines = found.map(|(id, session)| self.describe(id, session, now));
+                    bulk(lines.collect::<String>())
+                }
+                Err(refused) => refused,
+            },
+            (b"REPLY", [how]) => self.set_replies(id, how),
+            // No client is closed to save memory.
+            (b"NO-EVICT", [switch])
+                if switch.eq_ignore_ascii_case(b"ON") || switch.eq_ignore_ascii_case(b"OFF") =>
+            {
+                Reply::ok()
             }
+            (b"UNBLOCK", [target, how @ ..]) if how.len() <= 1 => {
+                self.unblock_command(target, how.first())
+            }
+            (b"TRACKING", rest) => self.track(id, rest),
+            (b"TRACKINGINFO", []) => self.tracking_info(id),
+            (b"CACHING", [answer]) => self.set_caching(id, answer),
+            (b"GETREDIR", []) => self.redirection(id),
             (b"PAUSE", rest) => self.pause(rest),
             (b"UNPAUSE", []) => self.unpause(),
-            (b"KILL", [filter, value]) => self.kill(filter, &text(value)),
+            // The old form, with which clients can close their own connection.
+            (b"KILL", [addr]) => {
+                let ids = self.matching(id, &Filter::by_addr(addr), now);
+                let found = !ids.is_empty();
+                self.doomed.extend(ids);
+
+                if !found {
+                    error("ERR No such client")
+                } else {
+                    Reply::ok()
+                }
+            }
+            (b"KILL", rest @ [_, ..]) => match Filter::parse(self, rest, true) {
+                Ok(filter) => {
+                    let ids = self.matching(id, &filter, now);
+                    let killed = Reply::count(ids.len() as u64);
+                    self.doomed.extend(ids);
+                    killed
+                }
+                Err(refused) => refused,
+            },
             _ => error("ERR unsupported CLIENT subcommand"),
         }
     }
 
-    /// `CLIENT KILL ID n` or `CLIENT KILL ADDR host:port`
-    fn kill(&mut self, filter: &[u8], value: &str) -> Reply {
-        let by_id = filter.eq_ignore_ascii_case(b"ID");
+    /// The client that `CLIENT ID` gave this number, if it is there.
+    pub(in crate::server) fn numbered(&self, number: &[u8]) -> Result<Option<ClientId>, Reply> {
+        let number = parse_int(number).map_err(|e| error(e.message()))?;
+        let id = usize::try_from(number)
+            .ok()
+            .map(|n| ClientId::from(Token(n)));
+        Ok(id.filter(|id| self.sessions.contains_key(id)))
+    }
 
-        if !by_id && !filter.eq_ignore_ascii_case(b"ADDR") {
-            return error("ERR CLIENT KILL takes ID or ADDR");
-        }
+    /// `CLIENT REPLY ON|OFF|SKIP`
+    fn set_replies(&mut self, id: ClientId, how: &[u8]) -> Reply {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return error("ERR no session");
+        };
 
-        let mut killed = 0;
+        session.replies = match how.to_ascii_uppercase().as_slice() {
+            b"ON" => Replies::On,
+            b"OFF" => Replies::Off,
+            b"SKIP" if session.replies == Replies::Off => Replies::Off,
+            b"SKIP" => Replies::Skipping,
+            _ => return error("ERR syntax error"),
+        };
+        Reply::ok()
+    }
 
-        for (id, session) in &self.sessions {
-            let hit = if by_id {
-                id.number().to_string() == value
-            } else {
-                session.addr == value
-            };
+    /// Whether the reply to the command just run is left out.
+    pub(in crate::server) fn is_silent(&mut self, id: ClientId) -> bool {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        let now = session.replies;
 
-            if hit {
-                self.doomed.push(*id);
-                killed += 1;
-            }
-        }
+        session.replies = match now {
+            Replies::Skipping => Replies::SkipNext,
+            Replies::SkipNext => Replies::On,
+            other => other,
+        };
+        now != Replies::On
+    }
 
-        Reply::Int(killed)
+    /// `CLIENT UNBLOCK id [TIMEOUT|ERROR]`
+    fn unblock_command(&mut self, target: &[u8], how: Option<&Bytes>) -> Reply {
+        let fail = match how {
+            None => false,
+            Some(how) if how.eq_ignore_ascii_case(b"TIMEOUT") => false,
+            Some(how) if how.eq_ignore_ascii_case(b"ERROR") => true,
+            Some(_) => return error("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"),
+        };
+        let id = match self.numbered(target) {
+            Ok(id) => id,
+            Err(refused) => return refused,
+        };
+        let Some((id, blocked)) = id.and_then(|id| Some((id, self.unblock(id)?))) else {
+            return Reply::Int(0);
+        };
+
+        let reply = if fail {
+            error("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+        } else {
+            self.timed_out(id, blocked)
+        };
+        self.blocking.replies.push((id, reply));
+        Reply::Int(1)
     }
 }

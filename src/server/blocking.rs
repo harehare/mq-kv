@@ -197,6 +197,7 @@ impl Store {
         };
 
         self.note_writes(id, before);
+        self.remember_reads(id, &spec, &args);
 
         if !matches!(reply, Reply::Null | Reply::NullArray) && self.unblock(id).is_some() {
             if let Some(offset) = self.hold_for(&spec, &args, noted) {

@@ -3,6 +3,7 @@
 mod acl;
 mod client;
 pub mod config;
+mod filter;
 mod info;
 mod persistence;
 mod slowlog;

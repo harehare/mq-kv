@@ -105,7 +105,12 @@ impl PubSub {
     }
 
     fn post(&mut self, id: ClientId, fields: &[&[u8]]) {
-        let message = Reply::Push(fields.iter().map(|f| Reply::Bulk(f.to_vec())).collect());
+        self.push(id, fields.iter().map(|f| Reply::Bulk(f.to_vec())).collect());
+    }
+
+    /// Sends a client something it did not just ask for.
+    pub fn push(&mut self, id: ClientId, fields: Vec<Reply>) {
+        let message = Reply::Push(fields);
         let protocol = if self.resp3.contains(&id) {
             Protocol::Resp3
         } else {
