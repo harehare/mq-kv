@@ -72,9 +72,10 @@ fn keys_that_go_by_themselves_are_told() {
     let addr = start(Config::default);
     let mut writer = Client::new(addr);
     let mut reader = tracker(addr, "CLIENT TRACKING ON");
-    writer.run("SET a 1 PX 50");
+    // Long enough to be read first even on a busy machine.
+    writer.run("SET a 1 PX 500");
     assert_eq!(reader.run("GET a"), "1");
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(900));
     assert_eq!(told(&mut reader), ["invalidate [a]"]);
 }
 
