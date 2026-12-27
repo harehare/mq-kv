@@ -201,6 +201,7 @@ impl Store {
         let member = member.map(|m| String::from_utf8_lossy(m).into_owned());
         let history = number(3).flatten().map(HistoryId::new);
         let place = history.zip(number(4).flatten().map(Offset::new));
+        let theirs = theirs.filter(|term| term.is_in_reach_of(self.terms.heard));
         let Some(theirs) = theirs else {
             return Some(Reply::Error("ERR invalid term".into()));
         };

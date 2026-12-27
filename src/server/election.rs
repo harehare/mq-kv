@@ -159,6 +159,11 @@ impl Store {
         Ok(())
     }
 
+    /// A term that another server tells of, unless it cannot be true.
+    fn term(&self, arg: &[u8]) -> Option<Term> {
+        number::<Term>(arg).filter(|term| term.is_in_reach_of(self.terms.heard))
+    }
+
     /// Periodic work: calls an election when due, or tells of this primary.
     pub(super) fn tend_group(&mut self) {
         let connected = self.replicas.len();
@@ -242,6 +247,10 @@ impl Store {
         while let Some(group) = &mut self.group
             && let Ok(answer) = group.answers.try_recv()
         {
+            if !answer.term.is_in_reach_of(self.terms.heard) {
+                continue;
+            }
+
             if answer.term > self.terms.heard {
                 self.hear_of(answer.term);
                 continue;
@@ -319,11 +328,9 @@ impl Store {
         let [_, term, candidate, data, offset, kind] = args else {
             return Reply::Error("ERR syntax error".into());
         };
-        let (Some(term), Some(data), Some(offset)) = (
-            number::<Term>(term),
-            number::<Term>(data),
-            number::<Offset>(offset),
-        ) else {
+        let (Some(term), Some(data), Some(offset)) =
+            (self.term(term), self.term(data), number::<Offset>(offset))
+        else {
             return Reply::Error("ERR syntax error".into());
         };
         let candidate = String::from_utf8_lossy(candidate).into_owned();
@@ -371,7 +378,7 @@ impl Store {
             return Reply::Error("ERR syntax error".into());
         };
         let leader = String::from_utf8_lossy(leader).into_owned();
-        let (Some(term), Some(target)) = (number(term), split_address(&leader)) else {
+        let (Some(term), Some(target)) = (self.term(term), split_address(&leader)) else {
             return Reply::Error("ERR syntax error".into());
         };
 

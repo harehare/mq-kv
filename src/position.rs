@@ -63,9 +63,18 @@ number! {
 }
 
 impl Term {
+    /// How far ahead another server can be. Terms are counted up one by one, so
+    /// one further on is made up, and taking it would leave none for the next.
+    const REACH: u64 = 1 << 32;
+
     /// The one after.
     pub fn next(self) -> Self {
-        Self(self.0 + 1)
+        Self(self.0.saturating_add(1))
+    }
+
+    /// Whether this can have been reached while another server is at `known`.
+    pub fn is_in_reach_of(self, known: Self) -> bool {
+        self.0.saturating_sub(known.0) <= Self::REACH
     }
 }
 
@@ -88,12 +97,28 @@ impl Add<u64> for Offset {
     type Output = Self;
 
     fn add(self, bytes: u64) -> Self {
-        Self(self.0 + bytes)
+        // The bytes may be what another server says.
+        Self(self.0.saturating_add(bytes))
     }
 }
 
 impl AddAssign<u64> for Offset {
     fn add_assign(&mut self, bytes: u64) {
-        self.0 += bytes;
+        *self = *self + bytes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_from_others_neither_wrap_nor_run_away() {
+        let last = Term::new(u64::MAX);
+        assert_eq!(last.next(), last);
+        assert!(!last.is_in_reach_of(Term::new(5)));
+        assert!(Term::new(3).is_in_reach_of(Term::new(5)));
+        assert!(Term::new(1000).is_in_reach_of(Term::new(5)));
+        assert_eq!(Offset::new(5) + u64::MAX, Offset::MAX);
     }
 }

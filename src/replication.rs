@@ -247,10 +247,19 @@ fn follow(
         let mut used = 0;
         let mut commands = Vec::new();
 
-        while let Some((args, n)) = partial
-            .parse(&input[used..])
-            .map_err(|e| io::Error::other(e.0))?
-        {
+        loop {
+            // Anything else would be run as a line typed by hand.
+            if input.get(used).is_some_and(|&first| first != b'*') {
+                return Err(io::Error::other("primary sent something not a command"));
+            }
+
+            let Some((args, n)) = partial
+                .parse(&input[used..])
+                .map_err(|e| io::Error::other(e.0))?
+            else {
+                break;
+            };
+
             // What takes them in counts on every command having a name.
             if args.is_empty() {
                 return Err(io::Error::other("primary sent an empty command"));
