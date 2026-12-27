@@ -135,6 +135,13 @@ struct KeyPattern {
     access: Access,
 }
 
+/// Takes a glob pattern unless it has spaces. In a file, what comes after one
+/// would be a rule, or after a line break even a user, of its own.
+fn pattern(glob: &str) -> Option<String> {
+    let splits = |c: char| c.is_whitespace() || c == '\0';
+    (!glob.contains(splits)).then(|| glob.to_string())
+}
+
 impl KeyPattern {
     /// Reads `~glob`, `%R~glob`, `%W~glob` or `%RW~glob`.
     fn parse(rule: &str) -> Option<Self> {
@@ -145,8 +152,10 @@ impl KeyPattern {
             "%W" => Access::WRITE,
             _ => return None,
         };
-        let glob = glob.to_string();
-        Some(Self { glob, access })
+        Some(Self {
+            glob: pattern(glob)?,
+            access,
+        })
     }
 
     fn is_all(&self) -> bool {
@@ -324,6 +333,11 @@ impl GrantSet {
             let mut selector = Grants::default();
 
             for rule in rules.split_whitespace() {
+                // Read back, it would close the parentheses.
+                if rule.ends_with(')') {
+                    return Err(SYNTAX);
+                }
+
                 selector.apply(rule)?;
             }
 
@@ -388,16 +402,23 @@ impl Grants {
     fn allow_keys(&mut self, rule: &str) -> Result<(), &'static str> {
         let new = KeyPattern::parse(rule).ok_or(SYNTAX)?;
 
-        if new.is_all() {
-            self.keys.clear();
-        }
-
-        match self.keys.iter_mut().find(|k| k.glob == new.glob) {
-            Some(held) => {
+        let held = match self.keys.iter().position(|k| k.glob == new.glob) {
+            Some(at) => {
+                let held = &mut self.keys[at];
                 held.access.read |= new.access.read;
                 held.access.write |= new.access.write;
+                at
             }
-            None => self.keys.push(new),
+            None => {
+                self.keys.push(new);
+                self.keys.len() - 1
+            }
+        };
+
+        // Nothing is left for the others to allow.
+        if self.keys[held].is_all() {
+            self.keys.swap(0, held);
+            self.keys.truncate(1);
         }
 
         Ok(())
@@ -420,11 +441,13 @@ impl Grants {
                 match kind {
                     "~" | "%" => self.allow_keys(rule)?,
                     "&" => {
+                        let new = pattern(rest).ok_or(SYNTAX)?;
+
                         if rest == "*" {
                             self.channels.clear();
                         }
 
-                        self.channels.push(rest.into());
+                        self.channels.push(new);
                     }
                     "+" | "-" => {
                         let target = target(rest)?;
@@ -1016,6 +1039,56 @@ fn sort_reaches_further(args: &[Vec<u8>]) -> bool {
 mod tests {
     use super::*;
     use crate::command::docs;
+
+    #[test]
+    fn a_rule_cannot_turn_into_others_in_a_file() {
+        let mut acl = Acl::default();
+        let before = acl.to_file();
+
+        for rule in [
+            "~a +@all",
+            "%R~a\nuser y on nopass ~* +@all",
+            "&a\tb",
+            "~a\u{3000}+@all",
+            "~a\0",
+            "(~a) +get)",
+            "(&a) ~b)",
+        ] {
+            assert!(acl.set_user("eve", &[rule.into()]).is_err(), "{rule:?}");
+            assert!(acl.set_role("r", &[rule.into()]).is_err(), "{rule:?}");
+        }
+
+        assert_eq!(acl.to_file(), before);
+
+        for rule in ["~a)", "~(a", "(~(a &b(c)", "&\"a\\"] {
+            acl.set_user("eve", &["reset".into(), rule.into()]).unwrap();
+            let again = Acl::from_file(&acl.to_file()).unwrap();
+            assert_eq!(again.to_file(), acl.to_file());
+        }
+    }
+
+    #[test]
+    fn reading_and_writing_every_key_leaves_no_other_pattern() {
+        let mut grants = Grants::default();
+
+        for rule in ["%W~a*", "%R~*", "~b", "%W~*"] {
+            grants.allow_keys(rule).unwrap();
+        }
+
+        let globs: Vec<_> = grants.keys.iter().map(|k| (&*k.glob, k.access)).collect();
+        assert_eq!(globs, [("*", Access::ALL)]);
+    }
+
+    #[test]
+    fn watching_and_info_are_in_the_categories_of_valkey() {
+        let held = |group: &str, command: &str| {
+            let group = table::GROUPS.iter().find(|g| g.name == group).unwrap();
+            group.commands().iter().any(|c| c == command)
+        };
+        assert!(!held("read", "watch") && held("transaction", "watch"));
+        assert!(!held("admin", "info") && held("dangerous", "info"));
+        assert!(held("read", "get") && held("admin", "monitor"));
+    }
 
     #[test]
     fn it_is_known_how_every_command_uses_its_keys() {

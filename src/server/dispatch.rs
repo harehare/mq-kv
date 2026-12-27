@@ -701,7 +701,7 @@ impl Store {
 
 impl Command {
     /// `WATCH` reads keys, so access rules apply to it.
-    pub(super) fn is_watch(self) -> bool {
+    pub(crate) fn is_watch(self) -> bool {
         self == Command::Transaction(TransactionCmd::Watch)
     }
 }

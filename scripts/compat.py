@@ -530,6 +530,18 @@ ACL DRYRUN cu SET a:1 1
 ACL DRYRUN cu SET a:1
 ACL DRYRUN cu NOPE
 ACL DRYRUN none GET a
+ACL SETUSER cats on ~* +@read
+ACL DRYRUN cats WATCH a
+ACL DRYRUN cats GET a
+ACL SETUSER cats -@all +@transaction
+ACL DRYRUN cats WATCH a
+ACL SETUSER cats -@all +@admin
+ACL DRYRUN cats INFO
+ACL SETUSER cats +@all -@admin
+ACL DRYRUN cats INFO
+ACL SETUSER cats -@dangerous
+ACL DRYRUN cats INFO
+ACL DELUSER cats
 DEL xs xz xk xh xl
 SADD xs a
 SISMEMBER xs a XX

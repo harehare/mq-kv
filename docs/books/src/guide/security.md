@@ -14,6 +14,9 @@ Categories are `@read`, `@write`, `@admin`, `@pubsub`, `@connection`, `@dangerou
 `%R~pattern` only lets keys be read and `%W~pattern` only be changed; a command that does
 both, such as `GETDEL` or `INCR`, needs both.
 
+As in Valkey, `WATCH` is in `@transaction`, not in `@read`, and `INFO` is in `@dangerous`,
+not in `@admin`.
+
 Rules in parentheses are a set of their own next to the others:
 
 ```

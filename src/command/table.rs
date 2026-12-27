@@ -870,9 +870,15 @@ pub static GROUPS: &[Group] = {
     }
 
     &[
-        group("@read", |c| c.category == Category::Read),
+        // As in Valkey, `WATCH` and `INFO` have to be allowed apart from these.
+        group("@read", |c| {
+            c.category == Category::Read && !c.command.is_watch()
+        }),
         group("@write", |c| c.category == Category::Write),
-        group("@admin", |c| c.category == Category::Admin),
+        group("@admin", |c| {
+            let info = matches!(c.command, Command::Server(ServerCmd::Info));
+            c.category == Category::Admin && !info
+        }),
         group("@pubsub", |c| c.category == Category::PubSub),
         group("@connection", |c| c.category == Category::Connection),
         group("@dangerous", |c| c.dangerous),
