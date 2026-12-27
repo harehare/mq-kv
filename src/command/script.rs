@@ -221,6 +221,7 @@ fn call(values: Vec<RuntimeValue>) -> HostFnResult {
 
         let from = running.log.commands().len();
         let mut ctx = Context::new(&mut running.db, running.now, &mut running.log);
+        ctx.db.lookups.counting = spec.counts_lookups(&args);
         let reply = super::run(&mut ctx, spec.command, &args);
         let logged = from..running.log.commands().len();
         let value = value_of(&reply);

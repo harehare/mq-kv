@@ -396,6 +396,8 @@ pub(super) fn execute(ctx: &mut Context, command: HllCmd, args: &[Bytes]) -> Res
         (HllCmd::Pfmerge, [_, to, ..]) => {
             // The destination counts among what is merged.
             let (all, any_dense) = union(ctx, &args[1..])?;
+            // It has been counted there.
+            ctx.db.lookups.counting = false;
             let set: Set = all
                 .iter()
                 .copied()

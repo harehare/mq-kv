@@ -14,10 +14,8 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         KeyCmd::Exists | KeyCmd::Touch => exists(ctx, args),
         KeyCmd::Type => match args {
             [_, key] => {
-                ctx.expire_if_due(key);
-                Ok(Reply::Simple(
-                    ctx.db.value(key).map_or("none", |v| v.kind().name()),
-                ))
+                let kind = ctx.look(key).map(|o| o.value.kind().name());
+                Ok(Reply::Simple(kind.unwrap_or("none")))
             }
             _ => Err(Error::Arity),
         },
@@ -70,9 +68,7 @@ fn expire_time(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
         return Err(Error::Arity);
     };
 
-    ctx.expire_if_due(key);
-
-    let reply = if ctx.db.value(key).is_none() {
+    let reply = if ctx.look(key).is_none() {
         TimeReply::Missing
     } else {
         let at = ctx.db.expiry(key);
@@ -288,7 +284,7 @@ fn copy(ctx: &mut Context, args: &[Bytes]) -> Result {
         return Ok(Reply::Int(0));
     }
 
-    let Some(value) = ctx.db.value(from).cloned() else {
+    let Some(value) = ctx.look(from).map(|o| o.value.clone()) else {
         return Ok(Reply::Int(0));
     };
     let expiry = ctx.db.expiry(from);
@@ -427,9 +423,7 @@ fn ttl(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
         return Err(Error::Arity);
     };
 
-    ctx.expire_if_due(key);
-
-    let reply = if ctx.db.value(key).is_none() {
+    let reply = if ctx.look(key).is_none() {
         TimeReply::Missing
     } else {
         let at = ctx.db.expiry(key);

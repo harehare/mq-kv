@@ -547,6 +547,26 @@ impl Databases {
     }
 }
 
+/// How often keys that were asked for were there.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Lookups {
+    /// Whether what runs now counts.
+    pub counting: bool,
+    /// Those that were there.
+    pub hits: u64,
+    /// Those that were not.
+    pub misses: u64,
+}
+
+impl Lookups {
+    /// Counts one, if what runs now counts.
+    pub fn note(&mut self, found: bool) {
+        // Without a branch, as every `GET` comes here.
+        self.hits += u64::from(self.counting && found);
+        self.misses += u64::from(self.counting && !found);
+    }
+}
+
 /// The data set of one database.
 #[derive(Default)]
 pub struct Db {
@@ -563,6 +583,8 @@ pub struct Db {
     field_cursor: u64,
     /// Keys removed because their time passed.
     pub expired: u64,
+    /// Of the keys that commands asked for.
+    pub lookups: Lookups,
     /// Whether what runs now does not count as a use of the keys.
     pub unseen: bool,
 }
@@ -658,9 +680,10 @@ impl Db {
 
     /// Deletes every key.
     pub fn clear(&mut self) {
-        let expired = self.expired;
+        let (expired, lookups) = (self.expired, self.lookups);
         *self = Self::default();
         self.expired = expired;
+        self.lookups = lookups;
     }
 
     /// Removes expired keys for about `budget`.

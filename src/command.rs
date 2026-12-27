@@ -32,7 +32,7 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use crate::collections::Cell;
-use crate::db::{Bytes, Databases, Db, Value};
+use crate::db::{Bytes, Databases, Db, Object, Value};
 use crate::resp::Reply;
 pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
 pub use databases::run_in;
@@ -139,13 +139,23 @@ impl<'a> Context<'a> {
     /// The value of a live key, counting this as a use.
     pub fn value(&mut self, key: &[u8]) -> Option<&mut Value> {
         self.expire_if_due(key);
-        let object = self.db.dict.get_mut(key)?;
+        let object = self.db.dict.get_mut(key);
+        self.db.lookups.note(object.is_some());
+        let object = object?;
 
         if !self.db.unseen {
             object.access.touch(self.now, &mut self.db.rng);
         }
 
         Some(&mut object.value)
+    }
+
+    /// The object at a live key, which does not count as a use.
+    pub fn look(&mut self, key: &[u8]) -> Option<&Object> {
+        self.expire_if_due(key);
+        let object = self.db.dict.peek(key);
+        self.db.lookups.note(object.is_some());
+        object
     }
 
     /// Logs a command as it was received.

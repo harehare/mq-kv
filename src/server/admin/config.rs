@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use super::{Store, bulk, error, subcommand, text};
-use crate::db::Bytes;
+use crate::db::{Bytes, Lookups};
 use crate::eviction::Policy;
 use crate::glob::matches;
 use crate::resp::Reply;
@@ -304,6 +304,12 @@ impl Store {
             }
             (b"RESETSTAT", []) => {
                 self.stats.reset();
+
+                for index in DbIndex::all() {
+                    self.dbs[index].expired = 0;
+                    self.dbs[index].lookups = Lookups::default();
+                }
+
                 Reply::ok()
             }
             _ => error("ERR CONFIG takes GET, SET or RESETSTAT"),

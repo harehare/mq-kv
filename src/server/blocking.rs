@@ -190,7 +190,7 @@ impl Store {
 
         let reply = match self.check_access(id, &spec, &args) {
             Ok(()) => {
-                let reply = self.run_on_data(db, spec.command, &args);
+                let reply = self.run_on_data(db, &spec, &args);
                 self.shaped(id, spec.command, &args, reply)
             }
             Err(refused) => refused,

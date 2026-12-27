@@ -149,6 +149,7 @@ impl Store {
         format!(
             "total_connections_received:{}\r\nrejected_connections:{}\r\n\
              total_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\ntotal_error_replies:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
+             keyspace_hits:{}\r\nkeyspace_misses:{}\r\n\
              sync_full:{}\r\nsync_partial_ok:{}\r\ntracking_total_keys:{}\r\n",
             self.stats.connections,
             self.stats.rejected,
@@ -157,6 +158,11 @@ impl Store {
             self.stats.errors,
             self.dbs.iter().map(|(_, db)| db.expired).sum::<u64>(),
             self.stats.evicted,
+            self.dbs.iter().map(|(_, db)| db.lookups.hits).sum::<u64>(),
+            self.dbs
+                .iter()
+                .map(|(_, db)| db.lookups.misses)
+                .sum::<u64>(),
             self.stats.sync_full,
             self.stats.sync_partial,
             self.tracking.keys()

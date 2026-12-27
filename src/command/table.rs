@@ -156,6 +156,18 @@ pub enum Channels {
     Patterns,
 }
 
+/// Whether the keys that a command looks up count as hits and misses. As in
+/// Valkey, they do where it reads them, and not where it only changes them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CountsLookups {
+    Ignored,
+    Counted,
+    /// Only with this word after the key and the value.
+    With(&'static str),
+    /// Only without any of these after the key.
+    Without(&'static [&'static str]),
+}
+
 /// What is known about a command before running it.
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
@@ -178,6 +190,7 @@ pub struct Spec {
     pub dangerous: bool,
     /// Whether it may wait when it finds nothing, and where it says how long.
     pub blocks: Option<Blocks>,
+    lookups: CountsLookups,
 }
 
 /// Where a command's keys are among its arguments.
@@ -194,6 +207,21 @@ pub struct KeyPositions {
 }
 
 impl Spec {
+    /// Whether the keys it looks up count as hits and misses.
+    pub fn counts_lookups(&self, args: &[Vec<u8>]) -> bool {
+        let has = |from: usize, word: &str| {
+            let mut options = args.iter().skip(from);
+            options.any(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+        };
+
+        match self.lookups {
+            CountsLookups::Ignored => false,
+            CountsLookups::Counted => true,
+            CountsLookups::With(word) => has(3, word),
+            CountsLookups::Without(words) => !words.iter().any(|word| has(2, word)),
+        }
+    }
+
     /// Whether `count` arguments, the name included, are acceptable.
     pub fn accepts(&self, count: usize) -> bool {
         let wanted = usize::from(self.arity.unsigned_abs());
@@ -308,6 +336,7 @@ struct Shape {
     grows: bool,
     dangerous: bool,
     blocks: Option<Blocks>,
+    lookups: CountsLookups,
 }
 
 impl Shape {
@@ -320,7 +349,16 @@ impl Shape {
             grows: false,
             dangerous: matches!(category, Category::Admin),
             blocks: None,
+            lookups: match category {
+                Category::Read => CountsLookups::Counted,
+                _ => CountsLookups::Ignored,
+            },
         }
+    }
+
+    const fn lookups(mut self, lookups: CountsLookups) -> Self {
+        self.lookups = lookups;
+        self
     }
 
     const fn keys(mut self, keys: Keys) -> Self {
@@ -360,6 +398,7 @@ impl Shape {
             grows: self.grows,
             dangerous: self.dangerous,
             blocks: self.blocks,
+            lookups: self.lookups,
         }
     }
 }
@@ -506,18 +545,18 @@ commands! {
         Expiretime = "EXPIRETIME": read(2),
         Pexpiretime = "PEXPIRETIME": read(2),
         Randomkey = "RANDOMKEY": read(1).keys(Keys::None),
-        Copy = "COPY": write(-3).keys(Keys::Two).grows(),
+        Copy = "COPY": write(-3).keys(Keys::Two).grows().lookups(CountsLookups::Counted),
         Dump = "DUMP": read(2),
         Restore = "RESTORE": write(-4).grows().dangerous(),
     }
     String(StringCmd) {
         Get = "GET": read(2),
-        Set = "SET": write(-3).grows(),
+        Set = "SET": write(-3).grows().lookups(CountsLookups::With("GET")),
         Setnx = "SETNX": write(3).grows(),
         Setex = "SETEX": write(4).grows(),
         Psetex = "PSETEX": write(4).grows(),
-        Getset = "GETSET": write(3).grows(),
-        Getdel = "GETDEL": write(2),
+        Getset = "GETSET": write(3).grows().lookups(CountsLookups::Counted),
+        Getdel = "GETDEL": write(2).lookups(CountsLookups::Counted),
         Getrange = "GETRANGE": read(4),
         Setrange = "SETRANGE": write(4).grows(),
         Mget = "MGET": read(-2).keys(Keys::All),
@@ -531,7 +570,7 @@ commands! {
         Msetnx = "MSETNX": write(-3).keys(Keys::Pairs).grows(),
         Msetex = "MSETEX": write(-4).keys(Keys::CountedPairs).grows(),
         Substr = "SUBSTR": read(4),
-        Getex = "GETEX": write(-2),
+        Getex = "GETEX": write(-2).lookups(CountsLookups::Counted),
         Lcs = "LCS": read(-3).keys(Keys::Two),
         Delex = "DELEX": write(4),
         Increx = "INCREX": write(-2).grows(),
@@ -565,7 +604,7 @@ commands! {
         Hpexpiretime = "HPEXPIRETIME": read(-5),
         Hpersist = "HPERSIST": write(-5),
         Hsetex = "HSETEX": write(-5).grows(),
-        Hgetex = "HGETEX": write(-4),
+        Hgetex = "HGETEX": write(-4).lookups(CountsLookups::Counted),
         Hincrbyfloat = "HINCRBYFLOAT": write(4).grows(),
     }
     List(ListCmd) {
@@ -597,17 +636,17 @@ commands! {
         Geopos = "GEOPOS": read(-2),
         Geohash = "GEOHASH": read(-2),
         Geodist = "GEODIST": read(-4),
-        Georadius = "GEORADIUS": write(-6).keys(Keys::Radius(6)).grows(),
+        Georadius = "GEORADIUS": write(-6).keys(Keys::Radius(6)).grows().lookups(CountsLookups::Counted),
         GeoradiusRo = "GEORADIUS_RO": read(-6),
-        Georadiusbymember = "GEORADIUSBYMEMBER": write(-5).keys(Keys::Radius(5)).grows(),
+        Georadiusbymember = "GEORADIUSBYMEMBER": write(-5).keys(Keys::Radius(5)).grows().lookups(CountsLookups::Counted),
         GeoradiusbymemberRo = "GEORADIUSBYMEMBER_RO": read(-5),
         Geosearch = "GEOSEARCH": read(-7),
-        Geosearchstore = "GEOSEARCHSTORE": write(-8).keys(Keys::Two).grows(),
+        Geosearchstore = "GEOSEARCHSTORE": write(-8).keys(Keys::Two).grows().lookups(CountsLookups::Counted),
     }
     Hll(HllCmd) {
         Pfadd = "PFADD": write(-2).grows(),
         Pfcount = "PFCOUNT": read(-2).keys(Keys::All),
-        Pfmerge = "PFMERGE": write(-2).keys(Keys::All).grows(),
+        Pfmerge = "PFMERGE": write(-2).keys(Keys::All).grows().lookups(CountsLookups::Counted),
     }
     Set(SetCmd) {
         Sadd = "SADD": write(-3).grows(),
@@ -624,9 +663,9 @@ commands! {
         Sintercard = "SINTERCARD": read(-3).keys(Keys::Counted(1)),
         Smismember = "SMISMEMBER": read(-3),
         Smove = "SMOVE": write(4).keys(Keys::Two),
-        Sinterstore = "SINTERSTORE": write(-3).keys(Keys::All).grows(),
-        Sunionstore = "SUNIONSTORE": write(-3).keys(Keys::All).grows(),
-        Sdiffstore = "SDIFFSTORE": write(-3).keys(Keys::All).grows(),
+        Sinterstore = "SINTERSTORE": write(-3).keys(Keys::All).grows().lookups(CountsLookups::Counted),
+        Sunionstore = "SUNIONSTORE": write(-3).keys(Keys::All).grows().lookups(CountsLookups::Counted),
+        Sdiffstore = "SDIFFSTORE": write(-3).keys(Keys::All).grows().lookups(CountsLookups::Counted),
     }
     ZSet(ZSetCmd) {
         Zadd = "ZADD": write(-4).grows(),
@@ -646,9 +685,9 @@ commands! {
         Zunion = "ZUNION": read(-3).keys(Keys::Counted(1)),
         Zinter = "ZINTER": read(-3).keys(Keys::Counted(1)),
         Zdiff = "ZDIFF": read(-3).keys(Keys::Counted(1)),
-        Zunionstore = "ZUNIONSTORE": write(-4).keys(Keys::Stored).grows(),
-        Zinterstore = "ZINTERSTORE": write(-4).keys(Keys::Stored).grows(),
-        Zdiffstore = "ZDIFFSTORE": write(-4).keys(Keys::Stored).grows(),
+        Zunionstore = "ZUNIONSTORE": write(-4).keys(Keys::Stored).grows().lookups(CountsLookups::Counted),
+        Zinterstore = "ZINTERSTORE": write(-4).keys(Keys::Stored).grows().lookups(CountsLookups::Counted),
+        Zdiffstore = "ZDIFFSTORE": write(-4).keys(Keys::Stored).grows().lookups(CountsLookups::Counted),
         Zrevrange = "ZREVRANGE": read(-4),
         Zrevrank = "ZREVRANK": read(-3),
         Zremrangebyrank = "ZREMRANGEBYRANK": write(4),
@@ -658,7 +697,7 @@ commands! {
         Zmpop = "ZMPOP": write(-4).keys(Keys::Counted(1)),
         Bzmpop = "BZMPOP": write(-5).keys(Keys::Counted(2)).blocks(Blocks::First),
         Zrandmember = "ZRANDMEMBER": read(-2),
-        Zrangestore = "ZRANGESTORE": write(-5).keys(Keys::Two).grows(),
+        Zrangestore = "ZRANGESTORE": write(-5).keys(Keys::Two).grows().lookups(CountsLookups::Counted),
         Zlexcount = "ZLEXCOUNT": read(4),
         Zrangebylex = "ZRANGEBYLEX": read(-4),
         Zrevrangebylex = "ZREVRANGEBYLEX": read(-4),
@@ -677,11 +716,11 @@ commands! {
         Xsetid = "XSETID": write(-3),
         Xread = "XREAD": read(-4).keys(Keys::Streams).blocks(Blocks::Option),
         Xgroup = "XGROUP": write(-2).keys(Keys::Second).grows(),
-        Xreadgroup = "XREADGROUP": write(-7).keys(Keys::Streams).blocks(Blocks::Option),
-        Xack = "XACK": write(-4),
+        Xreadgroup = "XREADGROUP": write(-7).keys(Keys::Streams).blocks(Blocks::Option).lookups(CountsLookups::Counted),
+        Xack = "XACK": write(-4).lookups(CountsLookups::Counted),
         Xpending = "XPENDING": read(-3),
-        Xclaim = "XCLAIM": write(-6),
-        Xautoclaim = "XAUTOCLAIM": write(-6),
+        Xclaim = "XCLAIM": write(-6).lookups(CountsLookups::Counted),
+        Xautoclaim = "XAUTOCLAIM": write(-6).lookups(CountsLookups::Counted),
         Xinfo = "XINFO": read(-2).keys(Keys::Second),
     }
     Bitmap(BitCmd) {
@@ -689,8 +728,8 @@ commands! {
         Getbit = "GETBIT": read(3),
         Bitcount = "BITCOUNT": read(-2),
         Bitpos = "BITPOS": read(-3),
-        Bitop = "BITOP": write(-4).keys(Keys::AllFromSecond).grows(),
-        Bitfield = "BITFIELD": write(-2).grows(),
+        Bitop = "BITOP": write(-4).keys(Keys::AllFromSecond).grows().lookups(CountsLookups::Counted),
+        Bitfield = "BITFIELD": write(-2).grows().lookups(CountsLookups::Without(&["SET", "INCRBY"])),
         BitfieldRo = "BITFIELD_RO": read(-2),
     }
     Inspect(InspectCmd) {
@@ -698,7 +737,7 @@ commands! {
         MemoryOf = "MEMORY": read(-2).keys(Keys::Second),
     }
     Sort(SortCmd) {
-        Sort = "SORT": write(-2).keys(Keys::Sorted).grows().dangerous(),
+        Sort = "SORT": write(-2).keys(Keys::Sorted).grows().dangerous().lookups(CountsLookups::Counted),
         SortRo = "SORT_RO": read(-2).dangerous(),
     }
     Markdown(MarkdownCmd) {

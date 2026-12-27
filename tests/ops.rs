@@ -505,3 +505,58 @@ fn uses_can_be_kept_from_counting() {
     other.run("GET k");
     assert_eq!(quiet.run("OBJECT IDLETIME k"), ":0");
 }
+
+#[test]
+fn hits_and_misses_are_counted() {
+    let addr = start(Config::default);
+    let mut client = Client::new(addr);
+    let counted = |client: &mut Client, command: &str| {
+        client.run("CONFIG RESETSTAT");
+        client.run(command);
+        let info = client.run("INFO stats");
+        let field = |name: &str| -> u64 {
+            let line = info.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+            line.trim().parse().unwrap()
+        };
+        (field("keyspace_hits:"), field("keyspace_misses:"))
+    };
+    client.run("SET k 5");
+    client.run("SADD s a");
+
+    for (command, hits, misses) in [
+        ("GET k", 1, 0),
+        ("GET none", 0, 1),
+        // It was there, if not of the right type.
+        ("GET s", 1, 0),
+        ("MGET k none k", 2, 1),
+        ("TTL k", 1, 0),
+        ("OBJECT ENCODING k", 1, 0),
+        // What only changes a key does not read it.
+        ("SET k 5", 0, 0),
+        ("INCR k", 0, 0),
+        ("DEL none", 0, 0),
+        // What does both reads it once.
+        ("SET k 5 GET", 1, 0),
+        ("SET none2 5 GET", 0, 1),
+        ("GETSET k 5", 1, 0),
+        ("COPY k k2 DB 3", 1, 0),
+        ("BITFIELD k GET u8 0", 1, 0),
+        ("BITFIELD k SET u8 0 1", 0, 0),
+        ("SUNIONSTORE to s none", 1, 1),
+        // The word is not an option here.
+        ("SET k GET", 0, 0),
+        ("SET k GET XX", 0, 0),
+        ("SET k 5 XX GET", 1, 0),
+        (r#"MQ.EVAL kv_call("GET",["k"]) 1 k"#, 1, 0),
+        (r#"MQ.EVAL kv_call("SET",["k","1"]) 1 k"#, 0, 0),
+        // The counts outlive the data.
+        ("FLUSHALL", 0, 0),
+    ] {
+        assert_eq!(counted(&mut client, command), (hits, misses), "{command}");
+    }
+
+    client.run("GET none");
+    client.run("SWAPDB 0 1");
+    client.run("FLUSHALL");
+    assert!(client.run("INFO stats").contains("keyspace_misses:1"));
+}

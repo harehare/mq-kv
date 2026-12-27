@@ -618,12 +618,17 @@ impl Store {
         upstream.count = 0;
         upstream.synced = 0;
         upstream.syncing = None;
-        // How many keys have expired goes on being counted.
-        let expired: Vec<_> = self.dbs.iter().map(|(_, db)| db.expired).collect();
+        // How many keys have expired or were found goes on being counted.
+        let counts: Vec<_> = self
+            .dbs
+            .iter()
+            .map(|(_, db)| (db.expired, db.lookups))
+            .collect();
         self.dbs = db;
 
-        for (index, expired) in DbIndex::all().zip(expired) {
+        for (index, (expired, lookups)) in DbIndex::all().zip(counts) {
             self.dbs[index].expired = expired;
+            self.dbs[index].lookups = lookups;
         }
 
         self.mark_all_watched();

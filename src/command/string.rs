@@ -422,13 +422,23 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
         None
     };
 
-    let exists = ctx.value(key).is_some();
+    // Looked up no more than is needed, as nearly every `SET` has no condition.
+    let mut exists = || match &old {
+        Some(old) => *old != Reply::Null,
+        None => ctx.value(key).is_some(),
+    };
 
     let refused = match &options.condition {
-        Condition::Always => false,
-        Condition::IfMissing => exists,
-        Condition::IfPresent => !exists,
-        Condition::IfEqual(expected) => typed!(ctx, key, Str).is_none_or(|v| **v != **expected),
+        Condition::Always => {
+            ctx.expire_if_due(key);
+            false
+        }
+        Condition::IfMissing => exists(),
+        Condition::IfPresent => !exists(),
+        Condition::IfEqual(expected) => match &old {
+            Some(old) => !matches!(old, Reply::Bulk(v) if *v == **expected),
+            None => typed!(ctx, key, Str).is_none_or(|v| **v != **expected),
+        },
     };
 
     if refused {

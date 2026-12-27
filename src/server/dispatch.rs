@@ -390,8 +390,8 @@ impl Store {
             {
                 self.memory_stats()
             }
-            Command::Connection(ConnectionCmd::Hello) => self.hello(id, args),
-            data => self.run_on_data(self.db_of(id), data, args),
+            Command::Connection(ConnectionCmd::Hello) => self.hello(id, spec, args),
+            _ => self.run_on_data(self.db_of(id), spec, args),
         };
 
         Ok(Some(self.shaped(id, spec.command, args, reply)))
@@ -448,7 +448,7 @@ impl Store {
         reply
     }
 
-    pub(super) fn run_on_data(&mut self, db: DbIndex, command: Command, args: &[Bytes]) -> Reply {
+    pub(super) fn run_on_data(&mut self, db: DbIndex, spec: &Spec, args: &[Bytes]) -> Reply {
         let now = self.clock.now_ms();
         self.log.set_enabled(self.logging());
         let from = self.log.commands().len();
@@ -456,8 +456,11 @@ impl Store {
         let unseen =
             !self.unseen.is_empty() && self.running.is_some_and(|id| self.unseen.contains(&id));
         self.dbs[db].unseen = unseen;
-        let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, command, args);
-        self.notify(db, command, args, &reply, from);
+        self.dbs[db].lookups.counting = spec.counts_lookups(args);
+        let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, spec.command, args);
+        // What a replica is told to run does not count.
+        self.dbs[db].lookups.counting = false;
+        self.notify(db, spec.command, args, &reply, from);
         self.drain_log();
         reply
     }
@@ -502,10 +505,9 @@ impl Store {
     }
 
     /// `HELLO [2|3]`
-    fn hello(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
+    fn hello(&mut self, id: ClientId, spec: &Spec, args: &[Bytes]) -> Reply {
         let replica = self.is_replica() || self.primary.is_some();
-        let hello = Command::Connection(ConnectionCmd::Hello);
-        let mut reply = self.run_on_data(self.db_of(id), hello, args);
+        let mut reply = self.run_on_data(self.db_of(id), spec, args);
 
         // Not an error, so the version asked for is one we speak.
         if matches!(reply, Reply::Map(_)) {

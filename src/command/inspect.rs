@@ -33,7 +33,7 @@ fn object(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
         return Err(Error::Arity);
     };
     let now = ctx.now;
-    let Some(object) = peek(ctx, key) else {
+    let Some(object) = ctx.look(key) else {
         return Ok(Reply::Null);
     };
 

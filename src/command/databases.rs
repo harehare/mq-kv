@@ -134,7 +134,9 @@ fn copy(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[Bytes
         return Ok(Reply::Int(0));
     }
 
-    let Some(value) = dbs[at].value(wanted.from).cloned() else {
+    let value = dbs[at].value(wanted.from).cloned();
+    dbs[at].lookups.note(value.is_some());
+    let Some(value) = value else {
         return Ok(Reply::Int(0));
     };
     let expiry = dbs[at].expiry(wanted.from);

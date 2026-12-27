@@ -195,17 +195,14 @@ pub(in crate::command::stream) fn acknowledge(
     ids: &[Bytes],
 ) -> Result {
     // Without the group, the IDs are not looked at.
-    if typed!(ctx, key, Stream).is_none_or(|s| !s.groups.contains_key(name)) {
+    let Some(group) = typed!(ctx, key, Stream).and_then(|s| s.groups.get_mut(name)) else {
         return Ok(Reply::Int(0));
-    }
+    };
 
     let ids = ids
         .iter()
         .map(|id| parse_id(id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let Some(group) = typed!(ctx, key, Stream).and_then(|s| s.groups.get_mut(name)) else {
-        return Ok(Reply::Int(0));
-    };
     let count = ids.into_iter().filter(|&id| group.acknowledge(id)).count();
 
     if count > 0 {
