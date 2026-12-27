@@ -1086,3 +1086,69 @@ fn a_kept_count_is_not_used_once_the_sketch_changes() {
     c.run("PING");
     assert!(c.run("EXEC").contains("PONG"));
 }
+
+#[test]
+fn every_command_with_subcommands_explains_them() {
+    let mut c = Client::new(start(Config::default));
+
+    for spec in mq_kv::command::table::COMMANDS {
+        let subs = spec.command.subcommands();
+
+        if subs.is_empty() {
+            continue;
+        }
+
+        let help = c.run(&format!("{} help", spec.name));
+        assert!(help.contains("Subcommands are:"), "{}: {help}", spec.name);
+
+        for sub in subs {
+            assert!(help.contains(sub), "{} {sub}", spec.name);
+        }
+    }
+
+    // A key may be called that.
+    c.run("SET HELP me");
+    assert_eq!(c.run("GET HELP"), "me");
+}
+
+#[test]
+fn how_long_commands_take_is_told() {
+    let mut c = Client::new(start(Config::default));
+
+    for _ in 0..5 {
+        c.run("GET a");
+    }
+
+    let times = c.run("LATENCY HISTOGRAM get nope");
+    assert!(
+        times.starts_with("[get [calls :5 histogram_usec ["),
+        "{times}"
+    );
+    assert!(times.contains(" :5]"), "{times}");
+    let all = c.run("INFO latencystats");
+    assert!(all.contains("latency_percentiles_usec_get:p50="), "{all}");
+    assert!(!c.run("INFO").contains("latency_percentiles"));
+
+    assert!(c.run("LATENCY DOCTOR").contains("is off"));
+    c.run("CONFIG SET latency-monitor-threshold 100000");
+    assert!(c.run("LATENCY DOCTOR").contains("Nothing took"));
+
+    // Without a use for it, nothing is timed.
+    c.run("CONFIG SET latency-monitor-threshold 0 slowlog-log-slower-than -1");
+    c.run("CONFIG RESETSTAT");
+    c.run("GET a");
+    assert_eq!(c.run("LATENCY HISTOGRAM get"), "[]");
+}
+
+#[test]
+fn servers_with_the_same_users_have_the_same_digest() {
+    let mut one = Client::new(start(Config::default));
+    let mut two = Client::new(start(Config::default));
+    let same = one.run("ACL DIGEST");
+    assert_eq!((same.len(), &same), (64, &two.run("ACL DIGEST")));
+
+    one.run("ACL SETROLE r +get");
+    assert_ne!(one.run("ACL DIGEST"), same);
+    two.run("ACL SETROLE r +get");
+    assert_eq!(one.run("ACL DIGEST"), two.run("ACL DIGEST"));
+}

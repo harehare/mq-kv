@@ -264,17 +264,6 @@ impl Store {
 
                 Reply::ok()
             }
-            (b"HELP", []) => Reply::Array(
-                [
-                    "HOTKEYS GET",
-                    "    The keys used most in the last whole window, and how often a second.",
-                    "    Counting is off unless hotkeys-top-k is set.",
-                    "HOTKEYS RESET",
-                    "HOTKEYS HELP",
-                ]
-                .map(bulk)
-                .into(),
-            ),
             _ => Reply::Error("ERR HOTKEYS takes GET, RESET or HELP".into()),
         }
     }

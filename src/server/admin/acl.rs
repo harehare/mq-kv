@@ -7,31 +7,6 @@ use crate::command::wrong_arity;
 use crate::db::{Bytes, DbIndex};
 use crate::resp::Reply;
 
-const HELP: [&str; 22] = [
-    "ACL CAT [<category>]",
-    "ACL DELROLE <rolename> [<rolename> ...]",
-    "ACL DELUSER <username> [<username> ...]",
-    "ACL DRYRUN <username> <command> [<arg> ...]",
-    "ACL GENPASS [<bits>]",
-    "ACL GETROLE <rolename>",
-    "ACL GETUSER <username>",
-    "ACL LIST",
-    "ACL LOAD",
-    "ACL LOG [<count> | RESET]",
-    "ACL ROLES",
-    "ACL SAVE",
-    "ACL SETROLE <rolename> <rule> [<rule> ...]",
-    "ACL SETUSER <username> <rule> [<rule> ...]",
-    "ACL USERS",
-    "ACL WHOAMI",
-    "ACL HELP",
-    "Categories are written as +@<category> and -@<category>.",
-    "One subcommand is written as +<command>|<subcommand>.",
-    "Keys are allowed with ~<pattern>, or %R~<pattern> to read and %W~<pattern> to write.",
-    "Rules in parentheses are a set of their own, as in (+get ~<pattern>).",
-    "Databases are allowed with db=<n>[,<n>...], alldbs and resetdbs.",
-];
-
 impl Store {
     /// `ACL`
     pub(super) fn acl_command(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
@@ -52,7 +27,7 @@ impl Store {
                 Some(group) => Reply::Array(group.commands().into_iter().map(bulk).collect()),
                 None => error(format!("ERR Unknown category '{name}'")),
             },
-            (b"HELP", []) => Reply::Array(HELP.map(bulk).into()),
+            (b"DIGEST", []) => bulk(self.acl.digest()),
             (b"GETUSER", [name]) => self.acl.user(name).map_or(Reply::Null, user_reply),
             (b"DRYRUN", [name, _, ..]) => self.try_out(name, self.db_of(id), &args[3..]),
             (b"GENPASS", bits) if bits.len() <= 1 => new_password(bits.first()),

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::command::table::{COMMANDS, Command, ConnectionCmd, KeyCmd, ServerCmd, Spec};
 use crate::db::DbIndex;
 use crate::db::now_ms;
+use crate::histogram::Histogram;
 use crate::resp::Reply;
 
 /// Arguments and bytes per argument kept in the slow log.
@@ -103,6 +104,17 @@ impl Rate {
     }
 }
 
+/// The calls of one command.
+#[derive(Default)]
+pub struct Calls {
+    /// How many there were.
+    pub count: u64,
+    /// How long they took together, in microseconds.
+    pub micros: u64,
+    /// How long each took, from the first that was timed.
+    pub times: Option<Box<Histogram>>,
+}
+
 /// Counters for `INFO`.
 #[derive(Default)]
 pub struct Stats {
@@ -128,8 +140,8 @@ pub struct Stats {
     pub commands: u64,
     /// Keys evicted.
     pub evicted: u64,
-    /// Calls and microseconds, indexed like `COMMANDS`.
-    per_command: Vec<(u64, u64)>,
+    /// Indexed like `COMMANDS`.
+    per_command: Vec<Calls>,
     logs: [CommandLog; 3],
     /// By the name of the event.
     pub latency: BTreeMap<&'static str, Latency>,
@@ -218,7 +230,7 @@ impl Stats {
     pub fn new() -> Self {
         Self {
             started: now_ms(),
-            per_command: vec![(0, 0); COMMANDS.len()],
+            per_command: COMMANDS.iter().map(|_| Calls::default()).collect(),
             ..Self::default()
         }
     }
@@ -238,21 +250,23 @@ impl Stats {
         }
     }
 
-    /// Counts one call of a command.
-    pub fn count(&mut self, spec: &Spec, micros: u64) {
+    /// Counts one call of a command, which took `micros` if it was timed.
+    pub fn count(&mut self, spec: &Spec, micros: Option<u64>) {
         self.commands += 1;
-        let entry = &mut self.per_command[spec.index];
-        entry.0 += 1;
-        entry.1 += micros;
+        let calls = &mut self.per_command[spec.index];
+        calls.count += 1;
+
+        if let Some(micros) = micros {
+            calls.micros += micros;
+            calls.times.get_or_insert_default().add(micros);
+        }
     }
 
-    /// Name, calls and microseconds of each command called.
-    pub fn commands_called(&self) -> impl Iterator<Item = (&'static str, u64, u64)> {
-        COMMANDS
-            .iter()
-            .zip(&self.per_command)
-            .filter(|(_, (calls, _))| *calls > 0)
-            .map(|(spec, &(calls, micros))| (spec.name, calls, micros))
+    /// Each command called, by its name in lower case.
+    pub fn commands_called(&self) -> impl Iterator<Item = (String, &Calls)> {
+        let all = COMMANDS.iter().zip(&self.per_command);
+        all.filter(|(_, calls)| calls.count > 0)
+            .map(|(spec, calls)| (spec.name.to_lowercase(), calls))
     }
 
     /// The log of `kind`.
@@ -296,6 +310,6 @@ impl Stats {
         self.evicted = 0;
         self.errors = 0;
         self.errors_by_code.clear();
-        self.per_command.fill((0, 0));
+        self.per_command.fill_with(Calls::default);
     }
 }

@@ -980,15 +980,17 @@ impl Command {
                 "DOCS",
                 "GETKEYS",
                 "GETKEYSANDFLAGS",
+                "HELP",
                 "INFO",
                 "LIST",
             ],
-            Self::Connection(ConnectionCmd::Cluster) => &["KEYSLOT"],
+            Self::Connection(ConnectionCmd::Cluster) => &["HELP", "KEYSLOT"],
             Self::Server(ServerCmd::Client) => &[
                 "CACHING",
                 "CAPA",
                 "GETNAME",
                 "GETREDIR",
+                "HELP",
                 "ID",
                 "INFO",
                 "KILL",
@@ -1005,16 +1007,22 @@ impl Command {
                 "UNPAUSE",
             ],
             Self::Server(ServerCmd::Acl) => &[
-                "CAT", "DELROLE", "DELUSER", "DRYRUN", "GENPASS", "GETROLE", "GETUSER", "HELP",
-                "LIST", "LOAD", "LOG", "ROLES", "SAVE", "SETROLE", "SETUSER", "USERS", "WHOAMI",
+                "CAT", "DELROLE", "DELUSER", "DIGEST", "DRYRUN", "GENPASS", "GETROLE", "GETUSER",
+                "HELP", "LIST", "LOAD", "LOG", "ROLES", "SAVE", "SETROLE", "SETUSER", "USERS",
+                "WHOAMI",
             ],
-            Self::Server(ServerCmd::Config) => &["GET", "RESETSTAT", "SET"],
-            Self::Server(ServerCmd::Slowlog | ServerCmd::Commandlog) => &["GET", "LEN", "RESET"],
+            Self::Server(ServerCmd::Config) => &["GET", "HELP", "RESETSTAT", "SET"],
+            Self::Server(ServerCmd::Slowlog | ServerCmd::Commandlog) => {
+                &["GET", "HELP", "LEN", "RESET"]
+            }
             Self::Server(ServerCmd::Hotkeys) => &["GET", "HELP", "RESET"],
-            Self::Server(ServerCmd::Latency) => &["HISTORY", "LATEST", "RESET"],
-            Self::Server(ServerCmd::Module) => &["LIST"],
+            Self::Server(ServerCmd::Latency) => {
+                &["DOCTOR", "HELP", "HISTOGRAM", "HISTORY", "LATEST", "RESET"]
+            }
+            Self::Server(ServerCmd::Module) => &["HELP", "LIST"],
             Self::PubSub(PubSubCmd::Pubsub) => &[
                 "CHANNELS",
+                "HELP",
                 "NUMPAT",
                 "NUMSUB",
                 "SHARDCHANNELS",
@@ -1025,13 +1033,16 @@ impl Command {
                 "CREATECONSUMER",
                 "DELCONSUMER",
                 "DESTROY",
+                "HELP",
                 "SETID",
             ],
-            Self::Stream(StreamCmd::Xinfo) => &["CONSUMERS", "GROUPS", "STREAM"],
+            Self::Stream(StreamCmd::Xinfo) => &["CONSUMERS", "GROUPS", "HELP", "STREAM"],
             Self::Inspect(InspectCmd::Object) => {
                 &["ENCODING", "FREQ", "HELP", "IDLETIME", "REFCOUNT"]
             }
-            Self::Inspect(InspectCmd::MemoryOf) => &["DOCTOR", "HELP", "PURGE", "STATS", "USAGE"],
+            Self::Inspect(InspectCmd::MemoryOf) => {
+                &["DOCTOR", "HELP", "MALLOC-STATS", "PURGE", "STATS", "USAGE"]
+            }
             _ => &[],
         }
     }

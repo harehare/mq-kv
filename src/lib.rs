@@ -21,6 +21,7 @@ pub mod geohash;
 /// Glob matching for key and channel patterns.
 pub mod glob;
 pub mod hash;
+pub mod histogram;
 pub mod intset;
 pub mod keyspace;
 pub mod lazyfree;

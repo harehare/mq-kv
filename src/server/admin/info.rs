@@ -255,11 +255,22 @@ impl Store {
     fn command_info(&self) -> String {
         self.stats
             .commands_called()
-            .map(|(name, calls, micros)| {
+            .map(|(name, calls)| {
+                let (count, micros) = (calls.count, calls.micros);
+                let each = micros as f64 / count as f64;
+                format!("cmdstat_{name}:calls={count},usec={micros},usec_per_call={each:.2}\r\n")
+            })
+            .collect()
+    }
+
+    fn latency_info(&self) -> String {
+        let timed = self.stats.commands_called();
+        let timed = timed.filter_map(|(name, calls)| Some((name, calls.times.as_ref()?)));
+        timed
+            .map(|(name, times)| {
+                let [p50, p99, p999] = [50.0, 99.0, 99.9].map(|p| times.percentile(p));
                 format!(
-                    "cmdstat_{}:calls={calls},usec={micros},usec_per_call={:.2}\r\n",
-                    name.to_lowercase(),
-                    micros as f64 / calls as f64
+                    "latency_percentiles_usec_{name}:p50={p50}.000,p99={p99}.000,p99.9={p999}.000\r\n"
                 )
             })
             .collect()
@@ -278,8 +289,9 @@ impl Store {
 
     /// `sections` limit the output; command statistics appear only on request.
     pub(super) fn info(&self, sections: &[String]) -> String {
+        const ON_REQUEST: [&str; 2] = ["Commandstats", "Latencystats"];
         type Section = (&'static str, fn(&Store) -> String);
-        const SECTIONS: [Section; 10] = [
+        const SECTIONS: [Section; 11] = [
             ("Server", Store::server_info),
             ("Clients", Store::clients_info),
             ("Memory", Store::memory_info),
@@ -289,20 +301,21 @@ impl Store {
             ("Cluster", |_| "cluster_enabled:0\r\n".into()),
             ("Errorstats", Store::error_info),
             ("Commandstats", Store::command_info),
+            ("Latencystats", Store::latency_info),
             ("Keyspace", Store::keyspace_info),
         ];
         let names = |name: &str| {
             sections
                 .iter()
                 .any(|s| match s.to_ascii_lowercase().as_str() {
-                    "default" => name != "Commandstats",
+                    "default" => !ON_REQUEST.contains(&name),
                     "all" | "everything" => true,
                     s => name.eq_ignore_ascii_case(s),
                 })
         };
         SECTIONS
             .iter()
-            .filter(|(name, _)| names(name) || (sections.is_empty() && *name != "Commandstats"))
+            .filter(|(name, _)| names(name) || (sections.is_empty() && !ON_REQUEST.contains(name)))
             .map(|(name, body)| format!("# {name}\r\n{}\r\n", body(self)))
             .collect()
     }

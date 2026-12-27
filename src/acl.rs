@@ -960,6 +960,11 @@ impl Acl {
             .collect()
     }
 
+    /// A hash of all of it, the same on servers with the same users and roles.
+    pub fn digest(&self) -> String {
+        hash(self.to_file().as_bytes())
+    }
+
     /// Reads what `to_file` wrote.
     pub fn from_file(text: &str) -> Result<Self, String> {
         let mut acl = Self::default();
@@ -1037,7 +1042,7 @@ mod tests {
                     _ => writes,
                 };
 
-                let keyless = ["HELP", "DOCTOR", "PURGE", "STATS"];
+                let keyless = ["HELP", "DOCTOR", "MALLOC-STATS", "PURGE", "STATS"];
 
                 if !sub.is_some_and(|sub| keyless.contains(&sub))
                     && (uses.is_empty() || writes != expected)

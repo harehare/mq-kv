@@ -77,12 +77,71 @@ impl Store {
         }
     }
 
-    /// `LATENCY LATEST | HISTORY event | RESET [event...]`
+    /// What `LATENCY DOCTOR` says.
+    fn latency_report(&self) -> String {
+        let Some(threshold) = self.config.latency_threshold else {
+            return "The latency monitor is off. CONFIG SET latency-monitor-threshold <ms> has it \
+                    note what takes that long."
+                .into();
+        };
+        let mut found: Vec<String> = Vec::new();
+
+        for (event, series) in &self.stats.latency {
+            found.push(format!(
+                "{event}: {} seen, {} ms on average and {} ms at most.",
+                series.count,
+                series.sum / series.count.max(1),
+                series.max
+            ));
+        }
+
+        if found.is_empty() {
+            return format!("Nothing took {} ms or more.", threshold.as_millis());
+        }
+
+        found.push(
+            "SLOWLOG GET tells which commands were slow. One that goes through much data at once, \
+             such as KEYS or SMEMBERS of a large set, holds up all others: SCAN and SSCAN do it in \
+             steps, and UNLINK deletes without waiting."
+                .into(),
+        );
+        found.join(" ")
+    }
+
+    /// How long calls of the commands `names` took, or of all.
+    fn times(&self, names: &[Bytes]) -> Reply {
+        let wanted = |name: &str| {
+            let is = |n: &Bytes| n.eq_ignore_ascii_case(name.as_bytes());
+            names.is_empty() || names.iter().any(is)
+        };
+        let mut out = Vec::new();
+
+        for (name, calls) in self.stats.commands_called() {
+            let Some(times) = calls.times.as_ref().filter(|_| wanted(&name)) else {
+                continue;
+            };
+            let powers = times.up_to_powers().into_iter();
+            let powers = powers.flat_map(|(micros, n)| [Reply::count(micros), Reply::count(n)]);
+            out.push(bulk(name));
+            out.push(Reply::Map(vec![
+                bulk("calls"),
+                Reply::count(times.total()),
+                bulk("histogram_usec"),
+                Reply::Map(powers.collect()),
+            ]));
+        }
+
+        Reply::Map(out)
+    }
+
+    /// `LATENCY LATEST | HISTORY event | HISTOGRAM [command...] | DOCTOR | RESET [event...]`
     pub(super) fn latency(&mut self, args: &[Bytes]) -> Reply {
         let (sub, rest) = subcommand(args);
         let latency = &mut self.stats.latency;
 
         match (sub.as_slice(), rest) {
+            (b"DOCTOR", []) => bulk(self.latency_report()),
+            (b"HISTOGRAM", names) => self.times(names),
             (b"LATEST", []) => Reply::Array(
                 latency
                     .iter()
@@ -120,7 +179,7 @@ impl Store {
 
                 Reply::count(before - latency.len())
             }
-            _ => error("ERR LATENCY takes LATEST, HISTORY or RESET"),
+            _ => error("ERR LATENCY takes LATEST, HISTORY, HISTOGRAM, DOCTOR or RESET"),
         }
     }
 }

@@ -1,5 +1,6 @@
 //! `COMMAND DOCS`: what commands do and what they take, read from `docs.txt`.
 
+use std::collections::HashMap;
 use std::iter::Peekable;
 use std::sync::LazyLock;
 
@@ -49,10 +50,17 @@ impl Entry {
     }
 
     fn of(command: &str, sub: Option<&str>) -> Option<&'static Self> {
-        ENTRIES.iter().find(|entry| {
-            let mut words = entry.name.split(' ');
-            words.next() == Some(command) && words.next() == sub
-        })
+        static BY_NAME: LazyLock<HashMap<(&str, Option<&str>), &Entry>> =
+            LazyLock::new(|| ENTRIES.iter().map(|e| (e.words(), e)).collect());
+        BY_NAME.get(&(command, sub)).copied()
+    }
+
+    /// The command and the subcommand.
+    fn words(&self) -> (&'static str, Option<&'static str>) {
+        match self.name.split_once(' ') {
+            Some((command, sub)) => (command, Some(sub)),
+            None => (self.name, None),
+        }
     }
 
     fn reply(&self, group: &str) -> Vec<Reply> {
@@ -385,6 +393,30 @@ fn whole(spec: &Spec) -> Vec<Reply> {
     }
 
     vec![text(&spec.name.to_lowercase()), Reply::Map(out)]
+}
+
+/// What `HELP` of a command with subcommands tells.
+pub(crate) fn help(spec: &Spec) -> Reply {
+    let title = format!(
+        "{} <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+        spec.name
+    );
+    let mut lines = vec![title];
+
+    for entry in ENTRIES.iter() {
+        let (command, Some(sub)) = entry.words() else {
+            continue;
+        };
+
+        if command == spec.name {
+            // What type an argument has is for programs.
+            let syntax = entry.syntax.replace(":integer", "").replace(":string", "");
+            lines.push(format!("{sub} {syntax}").trim_end().to_string());
+            lines.push(format!("    {}", entry.summary));
+        }
+    }
+
+    Reply::Array(lines.iter().map(|line| text(line)).collect())
 }
 
 fn of_subcommand(spec: &Spec, sub: &str) -> Vec<Reply> {

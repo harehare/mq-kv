@@ -126,12 +126,8 @@ impl Store {
         }
 
         // Reading the clock costs enough to skip when the slow log is off.
-        let micros = if self.config.slower_than.is_some() || self.config.latency_threshold.is_some()
-        {
-            self.clock.lap()
-        } else {
-            0
-        };
+        let timed = self.config.slower_than.is_some() || self.config.latency_threshold.is_some();
+        let micros = timed.then(|| self.clock.lap());
 
         self.stats.count(&spec, micros);
 
@@ -139,6 +135,7 @@ impl Store {
             self.stats.count_error(reply);
         }
 
+        let micros = micros.unwrap_or_default();
         self.note_outliers(id, &spec, &args, reply.as_ref(), micros);
         Ok(reply)
     }
@@ -382,6 +379,13 @@ impl Store {
         spec: &Spec,
         args: &[Bytes],
     ) -> io::Result<Option<Reply>> {
+        if let [_, sub] = args
+            && sub.eq_ignore_ascii_case(b"HELP")
+            && spec.command.subcommands().contains(&"HELP")
+        {
+            return Ok(Some(command::docs::help(spec)));
+        }
+
         let reply = match spec.command {
             Command::Server(c) => {
                 let reply = self.server_command(id, c, args)?;
@@ -410,6 +414,9 @@ impl Store {
                 match args[1].to_ascii_uppercase().as_slice() {
                     b"STATS" => self.memory_stats(),
                     b"DOCTOR" => Reply::Bulk(self.memory_report().into()),
+                    b"MALLOC-STATS" => {
+                        Reply::Bulk(b"Stats not supported for the current allocator".to_vec())
+                    }
                     b"PURGE" => {
                         crate::memory::purge();
                         Reply::ok()
@@ -464,7 +471,7 @@ impl Store {
                 &call.reply,
                 call.logged.clone(),
             );
-            self.stats.count(&call.spec, 0);
+            self.stats.count(&call.spec, None);
 
             if let Some(hot) = &mut self.hot_keys {
                 hot.note(db, &call.spec, &call.args, &call.reply);

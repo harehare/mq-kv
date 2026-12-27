@@ -2,7 +2,7 @@
 //! that asking does not change what is evicted.
 
 use super::table::InspectCmd;
-use super::{Context, Error, Result, bulks, parse_int};
+use super::{Context, Error, Result, parse_int};
 use crate::db::{Bytes, Object};
 use crate::entry::Entry;
 use crate::expiry::Expiries;
@@ -21,13 +21,6 @@ fn peek<'a>(ctx: &'a mut Context, key: &[u8]) -> Option<&'a Object> {
 /// whatever the eviction policy.
 fn object(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
     let sub = subcommand.to_ascii_uppercase();
-
-    if sub == b"HELP" && rest.is_empty() {
-        return Ok(bulks([
-            "OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ <key>",
-            "OBJECT HELP",
-        ]));
-    }
 
     let [key] = rest else {
         return Err(Error::Arity);
@@ -49,16 +42,6 @@ fn object(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
 
 /// `MEMORY USAGE key [SAMPLES count]`
 fn memory(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
-    if subcommand.eq_ignore_ascii_case(b"HELP") && rest.is_empty() {
-        return Ok(bulks([
-            "MEMORY USAGE <key> [SAMPLES <count>]",
-            "MEMORY STATS",
-            "MEMORY DOCTOR",
-            "MEMORY PURGE",
-            "MEMORY HELP",
-        ]));
-    }
-
     if !subcommand.eq_ignore_ascii_case(b"USAGE") {
         return Err(Error::Other("ERR unknown subcommand. Try MEMORY HELP."));
     }

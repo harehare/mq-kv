@@ -19,9 +19,11 @@ COMMAND COUNT # Counts the commands.
 COMMAND DOCS [command-name]... # Tells what commands do and what they take.
 COMMAND GETKEYS command [arg]... # Finds the keys in a command.
 COMMAND GETKEYSANDFLAGS command [arg]... # Finds the keys in a command, and how it uses them.
+COMMAND HELP # Lists the subcommands.
 COMMAND INFO [command-name]... # Describes some of the commands, or all.
 COMMAND LIST [FILTERBY <MODULE module-name | ACLCAT category | PATTERN pattern>] # Lists the names of commands.
 CLUSTER # Answers what clients made for clusters ask.
+CLUSTER HELP # Lists the subcommands.
 CLUSTER KEYSLOT key:string # Computes the hash slot of a key.
 ASKING # Only of use in a cluster, which this is not.
 READONLY # Does nothing, as a replica may always be read.
@@ -33,6 +35,7 @@ CLIENT CACHING <YES | NO> # Says whether the next command's keys are to be track
 CLIENT CAPA capability... # Says what the client is capable of.
 CLIENT GETNAME # Tells the name of the connection.
 CLIENT GETREDIR # Tells which connection hears of changed keys.
+CLIENT HELP # Lists the subcommands.
 CLIENT ID # Tells the number of the connection.
 CLIENT INFO # Describes the connection.
 CLIENT KILL <ip:port | {<ID client-id:integer... | TYPE <NORMAL | MASTER | PRIMARY | SLAVE | REPLICA | PUBSUB> | USER username | ADDR ip:port | LADDR ip:port | SKIPME <YES | NO> | MAXAGE maxage:integer>}...> # Closes the connections that match every filter.
@@ -51,6 +54,7 @@ ACL # Manages users and what they may do.
 ACL CAT [category] # Lists the categories of commands, or the commands in one.
 ACL DELROLE rolename... # Deletes roles, unless a user has one of them.
 ACL DELUSER username... # Deletes users and closes their connections.
+ACL DIGEST # Tells a hash of all roles and users, to compare servers.
 ACL DRYRUN username command [arg]... # Tells whether a user could run a command.
 ACL GENPASS [bits:integer] # Makes up a password.
 ACL GETROLE rolename # Tells the rules of a role and who has it.
@@ -62,17 +66,19 @@ ACL LOG [count:integer | RESET] # Tells what was refused lately, or forgets it.
 ACL ROLES # Lists the names of the roles.
 ACL SAVE # Writes the roles and users to the ACL file.
 ACL SETROLE rolename [rule]... # Creates a role, or changes its rules for all who have it.
-ACL SETUSER username [rule]... # Creates a user, or changes its rules.
+ACL SETUSER username [rule]... # Creates a user, or changes its rules, such as on, >password, +get, -@dangerous, +config|get, ~keys:*, %R~keys:*, &channel, db=0,1, role=name and (+set ~other:*).
 ACL USERS # Lists the names of the users.
 ACL WHOAMI # Tells the user of the connection.
 CONFIG # Manages the settings.
 CONFIG GET parameter... # Tells the settings that match the patterns.
+CONFIG HELP # Lists the subcommands.
 CONFIG RESETSTAT # Starts the statistics over.
 CONFIG SET {parameter value}... # Changes settings, all of them or none.
 INFO [section]... # Tells about the server and its statistics.
 TIME # Tells the server's time.
 SLOWLOG # Manages the log of slow commands.
 SLOWLOG GET [count:integer] # Tells the latest slow commands.
+SLOWLOG HELP # Lists the subcommands.
 SLOWLOG LEN # Counts the slow commands kept.
 SLOWLOG RESET # Forgets the slow commands.
 HOTKEYS # Tells which keys are used most.
@@ -81,9 +87,13 @@ HOTKEYS HELP # Lists the subcommands.
 HOTKEYS RESET # Starts counting over.
 COMMANDLOG # Manages the logs of commands that were slow or large.
 COMMANDLOG GET count:integer <SLOW | LARGE-REQUEST | LARGE-REPLY> # Tells the latest commands in a log.
+COMMANDLOG HELP # Lists the subcommands.
 COMMANDLOG LEN <SLOW | LARGE-REQUEST | LARGE-REPLY> # Counts the commands in a log.
 COMMANDLOG RESET <SLOW | LARGE-REQUEST | LARGE-REPLY> # Empties a log.
 LATENCY # Tells what held up the server.
+LATENCY DOCTOR # Sums up what held up the server, and what to do about it.
+LATENCY HELP # Lists the subcommands.
+LATENCY HISTOGRAM [command]... # Tells how many calls of commands took how long.
 LATENCY HISTORY event # Tells the latest delays of one kind.
 LATENCY LATEST # Tells the latest and the longest delay of each kind.
 LATENCY RESET [event]... # Forgets the delays, of some kinds or of all.
@@ -92,6 +102,7 @@ SAVE # Writes a snapshot, while everyone waits.
 BGSAVE [SCHEDULE | CANCEL] # Writes a snapshot in the background.
 LASTSAVE # Tells when a snapshot was last written.
 MODULE # Is there for the sake of clients; there are no modules.
+MODULE HELP # Lists the subcommands.
 MODULE LIST # Lists no modules.
 BGREWRITEAOF # Rewrites the append-only file in the background.
 REPLICAOF <host port:integer | NO ONE> # Makes the server a replica of another, or a primary.
@@ -113,6 +124,7 @@ PUNSUBSCRIBE [pattern]... # Stops listening to patterns, or to all.
 PUBLISH channel message # Sends a message to a channel.
 PUBSUB # Tells about channels.
 PUBSUB CHANNELS [pattern] # Lists the channels that someone listens to.
+PUBSUB HELP # Lists the subcommands.
 PUBSUB NUMPAT # Counts the patterns that someone listens to.
 PUBSUB NUMSUB [channel]... # Counts who listens to each channel.
 PUBSUB SHARDCHANNELS [pattern] # Lists the shard channels that someone listens to.
@@ -329,6 +341,7 @@ XGROUP CREATE key group <id | $> [MKSTREAM] [ENTRIESREAD entries-read:integer] #
 XGROUP CREATECONSUMER key group consumer # Creates a consumer in a group. # RW insert
 XGROUP DELCONSUMER key group consumer # Deletes a consumer from a group. # RW delete
 XGROUP DESTROY key group # Deletes a group. # RW delete
+XGROUP HELP # Lists the subcommands.
 XGROUP SETID key group <id | $> [ENTRIESREAD entries-read:integer] # Sets the last entry that was given to a group. # RW update
 XREADGROUP {GROUP group consumer} [COUNT count:integer] [BLOCK milliseconds:integer] [NOACK] {STREAMS key... id...} # Gives a consumer entries that no other in the group was given. # RO access
 XACK key group id... # Marks entries as done. # RW update
@@ -338,6 +351,7 @@ XAUTOCLAIM key group consumer min-idle-time start [COUNT count:integer] [JUSTID]
 XINFO # Tells about a stream.
 XINFO CONSUMERS key group # Lists the consumers of a group. # RO access
 XINFO GROUPS key # Lists the groups of a stream. # RO access
+XINFO HELP # Lists the subcommands.
 XINFO STREAM key [FULL [COUNT count:integer]] # Describes a stream. # RO access
 
 # Bitmaps
@@ -359,6 +373,7 @@ OBJECT REFCOUNT key # Is always 1 for a key that exists. # RO
 MEMORY # Tells about memory.
 MEMORY DOCTOR # Tells what is wrong with the use of memory.
 MEMORY HELP # Lists the subcommands.
+MEMORY MALLOC-STATS # Is there for the sake of clients; the allocator tells nothing.
 MEMORY PURGE # Gives memory that was freed back to the system.
 MEMORY STATS # Tells what memory is used for.
 MEMORY USAGE key [SAMPLES count:integer] # Estimates how many bytes a key takes. # RO
