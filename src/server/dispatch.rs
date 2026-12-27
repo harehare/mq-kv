@@ -406,10 +406,16 @@ impl Store {
             }
             Command::Script(_) => self.run_script(id, args),
             Command::Keys(KeyCmd::Migrate) => self.migrate(self.db_of(id), args),
-            Command::Inspect(InspectCmd::MemoryOf)
-                if args.len() == 2 && args[1].eq_ignore_ascii_case(b"STATS") =>
-            {
-                self.memory_stats()
+            Command::Inspect(InspectCmd::MemoryOf) if args.len() == 2 => {
+                match args[1].to_ascii_uppercase().as_slice() {
+                    b"STATS" => self.memory_stats(),
+                    b"DOCTOR" => Reply::Bulk(self.memory_report().into()),
+                    b"PURGE" => {
+                        crate::memory::purge();
+                        Reply::ok()
+                    }
+                    _ => self.run_on_data(self.db_of(id), spec, args),
+                }
             }
             Command::Connection(ConnectionCmd::Hello) => self.hello(id, spec, args),
             _ => self.run_on_data(self.db_of(id), spec, args),

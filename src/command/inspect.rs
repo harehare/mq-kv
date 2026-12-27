@@ -53,6 +53,8 @@ fn memory(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
         return Ok(bulks([
             "MEMORY USAGE <key> [SAMPLES <count>]",
             "MEMORY STATS",
+            "MEMORY DOCTOR",
+            "MEMORY PURGE",
             "MEMORY HELP",
         ]));
     }

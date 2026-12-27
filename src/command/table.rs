@@ -1031,7 +1031,7 @@ impl Command {
             Self::Inspect(InspectCmd::Object) => {
                 &["ENCODING", "FREQ", "HELP", "IDLETIME", "REFCOUNT"]
             }
-            Self::Inspect(InspectCmd::MemoryOf) => &["HELP", "USAGE"],
+            Self::Inspect(InspectCmd::MemoryOf) => &["DOCTOR", "HELP", "PURGE", "STATS", "USAGE"],
             _ => &[],
         }
     }

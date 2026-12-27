@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use super::Store;
 use crate::aof::Aof;
 use crate::db::now_ms;
+use crate::eviction::Policy;
 use crate::resp::Reply;
 
 /// A number of bytes, short enough to read.
@@ -66,15 +67,87 @@ impl Store {
             self.config.max_memory.map_or(0, |n| n.get()),
         );
         let peak = self.stats.peak_memory.max(used);
+        let resident = crate::memory::resident().unwrap_or(0);
+        let ratio = resident as f64 / crate::memory::used().max(1) as f64;
         format!(
-            "used_memory:{used}\r\nused_memory_human:{}\r\nused_memory_peak:{peak}\r\n\
+            "used_memory:{used}\r\nused_memory_human:{}\r\n\
+             used_memory_rss:{resident}\r\nused_memory_rss_human:{}\r\n\
+             mem_fragmentation_ratio:{ratio:.2}\r\nused_memory_peak:{peak}\r\n\
              used_memory_peak_human:{}\r\nmaxmemory:{max}\r\nmaxmemory_human:{}\r\n\
              maxmemory_policy:{}\r\n",
             human(used),
+            human(resident),
             human(peak),
             human(max),
             self.config.policy.name()
         )
+    }
+
+    /// `MEMORY DOCTOR`: what stands out, and what can be done about it.
+    pub(in crate::server) fn memory_report(&self) -> String {
+        const MB: usize = 1024 * 1024;
+
+        let (used, all) = (self.used_memory(), crate::memory::used());
+        let peak = self.stats.peak_memory.max(used);
+        let resident = crate::memory::resident().unwrap_or(0);
+        let clients = self.client_bytes + self.pubsub.pending_bytes();
+        let mut found = Vec::new();
+
+        if let Some(max) = self.config.max_memory
+            && used > max.get() / 10 * 9
+            && self.config.policy == Policy::NoEviction
+        {
+            found.push(format!(
+                "Nearly full: {} of {} are used, and maxmemory-policy is noeviction, so \
+                 writes are about to be refused. Raise maxmemory, or choose a policy.",
+                human(used),
+                human(max.get())
+            ));
+        }
+
+        // The rest is about what matters only once there is something.
+        if resident > all.saturating_add(10 * MB) && resident > all / 10 * 14 {
+            let mut text = format!(
+                "Freed but kept: {} are in use, and the system has given {}.",
+                human(all),
+                human(resident)
+            );
+
+            if peak > used / 2 * 3 {
+                text.push_str(&format!(" At its peak {} were used.", human(peak)));
+            }
+
+            text.push_str(
+                " It is used again when data comes in. MEMORY PURGE gives back what it can, \
+                 but not pages that still hold something; those only a restart packs together.",
+            );
+            found.push(text);
+        }
+
+        let connected = self.sessions.len().max(1);
+
+        if clients > 10 * MB && clients / connected > 200 * 1024 {
+            found.push(format!(
+                "Large client buffers: {} for {connected} clients. Some may ask for more than \
+                 they read; see tot-mem in CLIENT LIST.",
+                human(clients)
+            ));
+        }
+
+        let replicas: usize = self.replicas.values().map(|r| r.stream.capacity()).sum();
+
+        if replicas > 10 * MB {
+            found.push(format!(
+                "Slow replicas: {} wait to be sent to them.",
+                human(replicas)
+            ));
+        }
+
+        if found.is_empty() {
+            return "Nothing stands out in the use of memory.".into();
+        }
+
+        found.join("\n")
     }
 
     /// `MEMORY STATS`: what is known here, under the names Valkey has for it.

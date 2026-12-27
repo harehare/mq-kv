@@ -968,3 +968,19 @@ fn commands_are_described() {
         "[[notes [+RW +insert]]]"
     );
 }
+
+#[test]
+fn the_use_of_memory_is_judged() {
+    let mut c = Client::new(start(Config::default));
+    let info = c.run("INFO memory");
+    let resident = info.split("used_memory_rss:").nth(1).unwrap();
+    let resident: String = resident.chars().take_while(char::is_ascii_digit).collect();
+    assert!(resident.parse::<usize>().unwrap() > 0);
+
+    assert_eq!(c.run("MEMORY PURGE"), "+OK");
+    c.run("CONFIG SET maxmemory 1000");
+    assert!(c.run("MEMORY DOCTOR").contains("Nearly full"));
+    c.run("CONFIG SET maxmemory-policy allkeys-lru");
+    assert!(!c.run("MEMORY DOCTOR").contains("Nearly full"));
+    assert!(c.run("MEMORY NOPE").starts_with("-ERR unknown subcommand"));
+}

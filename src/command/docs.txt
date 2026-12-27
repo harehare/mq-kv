@@ -353,7 +353,10 @@ OBJECT HELP # Lists the subcommands.
 OBJECT IDLETIME key # Tells for how many seconds a key was not used. # RO
 OBJECT REFCOUNT key # Is always 1 for a key that exists. # RO
 MEMORY # Tells about memory.
+MEMORY DOCTOR # Tells what is wrong with the use of memory.
 MEMORY HELP # Lists the subcommands.
+MEMORY PURGE # Gives memory that was freed back to the system.
+MEMORY STATS # Tells what memory is used for.
 MEMORY USAGE key [SAMPLES count:integer] # Estimates how many bytes a key takes. # RO
 SORT key [BY pattern] [LIMIT offset:integer count:integer] [GET pattern]... [ASC | DESC] [ALPHA] [STORE destination] # Sorts the elements of a list, a set or a sorted set, and may store them. # RO access; OW update
 SORT_RO key [BY pattern] [LIMIT offset:integer count:integer] [GET pattern]... [ASC | DESC] [ALPHA] # Sorts the elements of a list, a set or a sorted set. # RO access
