@@ -153,3 +153,62 @@ fn channels_may_each_come_from_another_role() {
     admin.run("ACL SETROLE news resetchannels");
     assert!(bot.closed());
 }
+
+#[test]
+fn keys_may_be_only_read_or_only_written() {
+    let file = temp("acl-access").join("users.acl");
+    let addr = with_password(file);
+    let mut admin = Client::new(addr);
+    admin.run("AUTH root");
+    admin.run("MSET in:a 1 out:a 1 log:a 1");
+    let rules = "on >pw +@all -@admin %R~in:* %W~out:* (+append ~log:*)";
+    assert_eq!(admin.run(&format!("ACL SETUSER bot {rules}")), "+OK");
+    // Written to the file and read back, it is the same.
+    let before = admin.run("ACL LIST");
+    assert_eq!(admin.run("ACL SAVE"), "+OK");
+    assert_eq!(admin.run("ACL LOAD"), "+OK");
+    assert_eq!(admin.run("ACL LIST"), before);
+
+    let mut bot = Client::new(addr);
+    bot.run("AUTH bot pw");
+
+    for allowed in [
+        "GET in:a",
+        "SET out:a 1",
+        "COPY in:a out:b",
+        "TYPE out:a",
+        "APPEND log:a x",
+        "SORT in:none STORE out:s",
+        "GETRANGE in:a 0 -1",
+        "EXEC",
+    ] {
+        assert!(!bot.run(allowed).starts_with("-NOPERM"), "{allowed}");
+    }
+
+    for refused in [
+        "SET in:a 1",
+        "GET out:a",
+        "SET out:a 1 GET",
+        "GETDEL out:a",
+        "INCR out:a",
+        "COPY out:a in:b",
+        "RENAME in:a out:c",
+        "MGET in:a out:a",
+        "GET log:a",
+        "SET log:a 1",
+        "SORT in:none BY x* STORE out:s",
+    ] {
+        assert!(bot.run(refused).starts_with("-NOPERM"), "{refused}");
+    }
+
+    // A broken list of rules changes nothing.
+    assert!(admin.run("ACL SETUSER bot (+get ~*").starts_with("-ERR"));
+    assert_eq!(admin.run("ACL LIST"), before);
+
+    // Of several refusals, the one that comes closest is told.
+    admin.run("ACL SETUSER two on >pw +get ~a (+set ~b) (+strlen ~* db=1)");
+    let mut two = Client::new(addr);
+    two.run("AUTH two pw");
+    assert!(two.run("GET b").contains("access a key"));
+    assert!(two.run("STRLEN a").contains("'strlen' command"));
+}

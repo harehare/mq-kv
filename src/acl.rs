@@ -1,6 +1,7 @@
 //! Users, their passwords and roles, and which commands and keys each may use.
 
 use crate::command::databases::reached;
+use crate::command::docs::keys_used;
 use crate::command::sort;
 use crate::command::table::Command;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,14 +33,14 @@ enum Target {
 pub enum Reason {
     /// The password, or the user.
     Auth,
+    /// They may not use the database.
+    Database,
     /// They may not run the command.
     Command,
     /// They may not use the key.
     Key,
     /// They may not use the channel.
     Channel,
-    /// They may not use the database.
-    Database,
 }
 
 /// Why someone may not do something.
@@ -61,18 +62,104 @@ pub struct User {
     nopass: bool,
     passwords: BTreeSet<String>,
     /// What it may do by itself.
-    pub grants: Grants,
+    pub grants: GrantSet,
     /// The names of its roles, each of which is there.
     roles: Vec<String>,
 }
 
-/// What a user or a role may do. A command has to be allowed by one of them
+/// What a user or a role may do. A command has to be allowed by one of these
 /// alone: the commands of one do not go with the keys of another.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GrantSet {
+    /// What rules outside of parentheses are about.
+    pub own: Grants,
+    /// One for each `(rule ...)`.
+    pub selectors: Vec<Grants>,
+}
+
+/// What a command does with a key, or a pattern allows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Access {
+    read: bool,
+    write: bool,
+}
+
+impl Access {
+    const READ: Self = Self {
+        read: true,
+        write: false,
+    };
+    const WRITE: Self = Self {
+        read: false,
+        write: true,
+    };
+    const ALL: Self = Self {
+        read: true,
+        write: true,
+    };
+
+    /// What a command needs, from how `docs::keys_used` says it uses the key.
+    /// One that neither tells nor changes what the key holds, such as `TYPE`,
+    /// needs nothing but a pattern for the key.
+    fn needed(uses: &str) -> Self {
+        // Not known, so that nothing is let through for want of an entry.
+        if uses.is_empty() {
+            return Self::ALL;
+        }
+
+        let has = |word: &str| uses.split_whitespace().any(|w| w == word);
+        Self {
+            read: has("access"),
+            write: has("update") || has("insert") || has("delete"),
+        }
+    }
+
+    fn covers(self, needed: Self) -> bool {
+        self.read >= needed.read && self.write >= needed.write
+    }
+
+    /// How a rule starts that allows this.
+    fn sign(self) -> &'static str {
+        match (self.read, self.write) {
+            (true, true) => "~",
+            (true, false) => "%R~",
+            (false, _) => "%W~",
+        }
+    }
+}
+
+/// Keys as a glob pattern, and what may be done with them.
+#[derive(Debug, Clone, PartialEq)]
+struct KeyPattern {
+    glob: String,
+    access: Access,
+}
+
+impl KeyPattern {
+    /// Reads `~glob`, `%R~glob`, `%W~glob` or `%RW~glob`.
+    fn parse(rule: &str) -> Option<Self> {
+        let (sign, glob) = rule.split_once('~')?;
+        let access = match sign.to_ascii_uppercase().as_str() {
+            "" | "%RW" | "%WR" => Access::ALL,
+            "%R" => Access::READ,
+            "%W" => Access::WRITE,
+            _ => return None,
+        };
+        let glob = glob.to_string();
+        Some(Self { glob, access })
+    }
+
+    fn is_all(&self) -> bool {
+        self.glob == "*" && self.access == Access::ALL
+    }
+}
+
+/// The rules of a user, of a role, or in one pair of parentheses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grants {
     /// Applied in order; the last that matches decides.
     rules: Vec<(bool, Target)>,
-    keys: Vec<String>,
+    keys: Vec<KeyPattern>,
     /// Pub/Sub channels, as glob patterns.
     channels: Vec<String>,
     dbs: DbSet,
@@ -229,10 +316,96 @@ impl User {
     }
 }
 
+impl GrantSet {
+    fn apply(&mut self, rule: &str) -> Result<(), &'static str> {
+        let inside = rule.strip_prefix('(').and_then(|r| r.strip_suffix(')'));
+
+        if let Some(rules) = inside {
+            let mut selector = Grants::default();
+
+            for rule in rules.split_whitespace() {
+                selector.apply(rule)?;
+            }
+
+            self.selectors.push(selector);
+            return Ok(());
+        }
+
+        if rule.eq_ignore_ascii_case("clearselectors") {
+            self.selectors.clear();
+            return Ok(());
+        }
+
+        self.own.apply(rule)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Grants> {
+        std::iter::once(&self.own).chain(&self.selectors)
+    }
+
+    /// The rules that recreate them.
+    fn describe(&self) -> Vec<String> {
+        let mut out = self.own.describe();
+        let selectors = self.selectors.iter();
+        out.extend(selectors.map(|s| format!("({})", s.describe().join(" "))));
+        out
+    }
+}
+
+/// Puts what was split at the spaces in a pair of parentheses together again.
+fn grouped(rules: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    // The rule that a parenthesis was opened in, and not closed yet.
+    let mut open: Option<&String> = None;
+
+    for rule in rules {
+        match out.last_mut().filter(|_| open.is_some()) {
+            Some(last) => {
+                last.push(' ');
+                last.push_str(rule);
+            }
+            None => {
+                out.push(rule.clone());
+                open = rule.starts_with('(').then_some(rule);
+            }
+        }
+
+        if rule.ends_with(')') {
+            open = None;
+        }
+    }
+
+    match open {
+        None => Ok(out),
+        Some(rule) => Err(format!(
+            "ERR Unmatched parenthesis in acl selector starting at '{rule}'."
+        )),
+    }
+}
+
 impl Grants {
+    /// Adds a pattern, or what it allows to the same one.
+    fn allow_keys(&mut self, rule: &str) -> Result<(), &'static str> {
+        let new = KeyPattern::parse(rule).ok_or(SYNTAX)?;
+
+        if new.is_all() {
+            self.keys.clear();
+        }
+
+        match self.keys.iter_mut().find(|k| k.glob == new.glob) {
+            Some(held) => {
+                held.access.read |= new.access.read;
+                held.access.write |= new.access.write;
+            }
+            None => self.keys.push(new),
+        }
+
+        Ok(())
+    }
+
     fn apply(&mut self, rule: &str) -> Result<(), &'static str> {
         match rule.to_ascii_lowercase().as_str() {
-            "allkeys" => self.keys = vec!["*".into()],
+            "allkeys" => self.allow_keys("~*")?,
             "resetkeys" => self.keys.clear(),
             "allchannels" => self.channels = vec!["*".into()],
             "resetchannels" => self.channels.clear(),
@@ -245,13 +418,7 @@ impl Grants {
                 let (kind, rest) = rule.split_at_checked(1).ok_or(SYNTAX)?;
 
                 match kind {
-                    "~" => {
-                        if rest == "*" {
-                            self.keys.clear();
-                        }
-
-                        self.keys.push(rest.into());
-                    }
+                    "~" | "%" => self.allow_keys(rule)?,
                     "&" => {
                         if rest == "*" {
                             self.channels.clear();
@@ -344,12 +511,12 @@ impl Grants {
         // Its patterns name keys that cannot be told before it runs.
         let sorts = matches!(spec.command, Command::Sort(_));
 
-        if sorts && !self.allows_every_key() && sort_reaches_further(args) {
+        if sorts && !self.reads_every_key() && sort_reaches_further(args) {
             let message = "NOPERM BY and GET of SORT need access to all keys".into();
             return denied(Reason::Key, b"*", message);
         }
 
-        if let Some(key) = spec.keys(args).find(|k| !self.allows_key(k)) {
+        if let Some(key) = self.refused_key(spec, args) {
             return denied(
                 Reason::Key,
                 key,
@@ -368,8 +535,30 @@ impl Grants {
         Ok(())
     }
 
-    fn allows_key(&self, key: &[u8]) -> bool {
-        self.keys.iter().any(|p| matches(p.as_bytes(), key))
+    fn allows_key(&self, key: &[u8], needed: Access) -> bool {
+        self.keys
+            .iter()
+            .any(|p| p.access.covers(needed) && matches(p.glob.as_bytes(), key))
+    }
+
+    /// The first key of a command that may not be used the way it does.
+    fn refused_key<'a>(&self, spec: &Spec, args: &'a [Vec<u8>]) -> Option<&'a [u8]> {
+        // The most that a command of its category does with a key.
+        let most = match spec.category {
+            Category::Read => Access::READ,
+            _ => Access::ALL,
+        };
+        let refused = spec.keys(args).find(|k| !self.allows_key(k, most))?;
+
+        // It only takes looking up how keys are used if that matters.
+        if self.keys.iter().all(|p| p.access == Access::ALL) {
+            return Some(refused);
+        }
+
+        keys_used(spec, args)
+            .into_iter()
+            .find(|(key, uses)| !self.allows_key(key, Access::needed(uses)))
+            .map(|(key, _)| key)
     }
 
     /// Whether there is a command they allow.
@@ -377,8 +566,10 @@ impl Grants {
         self.rules.iter().any(|&(allow, _)| allow)
     }
 
-    fn allows_every_key(&self) -> bool {
-        self.keys.iter().any(|p| p == "*")
+    /// Whether they allow reading whatever key there is.
+    fn reads_every_key(&self) -> bool {
+        let mut keys = self.keys.iter();
+        keys.any(|p| p.glob == "*" && p.access.covers(Access::READ))
     }
 
     /// The first channel of a command that is not allowed.
@@ -402,7 +593,10 @@ impl Grants {
 
     /// Its keys, as rules.
     pub fn key_rules(&self) -> Vec<String> {
-        self.keys.iter().map(|k| format!("~{k}")).collect()
+        self.keys
+            .iter()
+            .map(|k| format!("{}{}", k.access.sign(), k.glob))
+            .collect()
     }
 
     /// Its channels, as rules.
@@ -472,7 +666,7 @@ impl Grants {
 /// All the users of a server, and the roles they can have.
 pub struct Acl {
     users: BTreeMap<String, User>,
-    roles: BTreeMap<String, Grants>,
+    roles: BTreeMap<String, GrantSet>,
 }
 
 impl Default for Acl {
@@ -480,11 +674,14 @@ impl Default for Acl {
         let user = User {
             enabled: true,
             nopass: true,
-            grants: Grants {
-                rules: vec![(true, Target::All)],
-                keys: vec!["*".into()],
-                channels: vec!["*".into()],
-                ..Grants::default()
+            grants: GrantSet {
+                own: Grants {
+                    rules: vec![(true, Target::All)],
+                    keys: KeyPattern::parse("~*").into_iter().collect(),
+                    channels: vec!["*".into()],
+                    ..Grants::default()
+                },
+                selectors: Vec::new(),
             },
             ..User::default()
         };
@@ -519,7 +716,7 @@ impl Acl {
 
         let mut user = self.users.get(name).cloned().unwrap_or_default();
 
-        for rule in rules {
+        for rule in &grouped(rules)? {
             self.apply(&mut user, rule)
                 .map_err(|why| format!("ERR Error in ACL SETUSER modifier '{rule}': {why}"))?;
         }
@@ -588,7 +785,7 @@ impl Acl {
 
         let mut role = self.roles.get(name).cloned().unwrap_or_default();
 
-        for rule in rules {
+        for rule in &grouped(rules)? {
             role.apply(rule)
                 .map_err(|why| format!("ERR Error in ACL SETROLE modifier '{rule}': {why}"))?;
         }
@@ -610,7 +807,7 @@ impl Acl {
     }
 
     /// The role called `name`.
-    pub fn role(&self, name: &str) -> Option<&Grants> {
+    pub fn role(&self, name: &str) -> Option<&GrantSet> {
         self.roles.get(name)
     }
 
@@ -631,7 +828,9 @@ impl Acl {
     /// What a user may do by itself, then by each of its roles.
     fn grants_of<'a>(&'a self, user: &'a User) -> impl Iterator<Item = &'a Grants> {
         let roles = user.roles.iter().filter_map(|name| self.roles.get(name));
-        std::iter::once(&user.grants).chain(roles)
+        std::iter::once(&user.grants)
+            .chain(roles)
+            .flat_map(GrantSet::all)
     }
 
     /// Sets `requirepass`: the password of the default user, or none when empty.
@@ -712,12 +911,12 @@ impl Acl {
     ) -> Result<(), Denial> {
         // What everyone needs, unless the user is refused it by name.
         let basic = spec.category == Category::Connection
-            && user.grants.decides(spec, args).unwrap_or(true);
+            && user.grants.own.decides(spec, args).unwrap_or(true);
         let mut denial = None;
 
         for grants in self.grants_of(user) {
-            // A role that allows nothing does not open databases to `SELECT`.
-            let basic = basic && (std::ptr::eq(grants, &user.grants) || grants.allows_any());
+            // One that allows nothing does not open databases to `SELECT`.
+            let basic = basic && (std::ptr::eq(grants, &user.grants.own) || grants.allows_any());
             let Err(new) = grants.check(name, spec, at, args, basic) else {
                 return Ok(());
             };
@@ -739,10 +938,10 @@ impl Acl {
         self.any_grants(name, |grants| grants.dbs.holds(db))
     }
 
-    /// Whether a user may use the key `key` of database `db`.
-    pub fn allows_key(&self, name: &str, db: DbIndex, key: &[u8]) -> bool {
+    /// Whether a user may read the key `key` of database `db`.
+    pub fn may_read(&self, name: &str, db: DbIndex, key: &[u8]) -> bool {
         self.any_grants(name, |grants| {
-            grants.dbs.holds(db) && grants.allows_key(key)
+            grants.dbs.holds(db) && grants.allows_key(key, Access::READ)
         })
     }
 
@@ -806,4 +1005,48 @@ fn sort_reaches_further(args: &[Vec<u8>]) -> bool {
     let options = args.get(2..).map(sort::Options::parse);
     // One that does not parse does not run.
     options.is_some_and(|o| o.is_ok_and(|o| o.reads_other_keys()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::docs;
+
+    #[test]
+    fn it_is_known_how_every_command_uses_its_keys() {
+        // `refused_key` relies on commands that read not writing.
+        // As in Valkey: it moves the group on, but not what the key holds.
+        const ONLY_READS: [&str; 1] = ["XREADGROUP"];
+        let mut wrong = Vec::new();
+
+        for spec in table::COMMANDS {
+            if matches!(spec.keys, table::Keys::None) {
+                continue;
+            }
+
+            let subs = spec.command.subcommands();
+            let mut all: Vec<_> = subs.iter().map(|sub| Some(*sub)).collect();
+            all.extend(subs.is_empty().then_some(None));
+
+            for sub in all {
+                let uses = docs::uses(spec, sub);
+                let writes = uses.iter().any(|uses| Access::needed(uses).write);
+                let expected = match spec.category {
+                    Category::Write => !ONLY_READS.contains(&spec.name),
+                    Category::Read => false,
+                    _ => writes,
+                };
+
+                let keyless = ["HELP", "DOCTOR", "PURGE", "STATS"];
+
+                if !sub.is_some_and(|sub| keyless.contains(&sub))
+                    && (uses.is_empty() || writes != expected)
+                {
+                    wrong.push((spec.name, sub, uses));
+                }
+            }
+        }
+
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

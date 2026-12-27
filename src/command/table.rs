@@ -209,7 +209,7 @@ pub struct Spec {
     arity: i8,
     /// What it does, for access control.
     pub category: Category,
-    pub(super) keys: Keys,
+    pub(crate) keys: Keys,
     /// Which arguments are channels.
     pub channels: Channels,
     /// Refused while memory is full.

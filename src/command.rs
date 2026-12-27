@@ -4,7 +4,7 @@
 mod bits;
 mod connection;
 pub mod databases;
-mod docs;
+pub(crate) mod docs;
 mod dump;
 mod hash;
 mod inspect;

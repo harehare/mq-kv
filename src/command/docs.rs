@@ -396,7 +396,7 @@ fn of_subcommand(spec: &Spec, sub: &str) -> Vec<Reply> {
 }
 
 /// The keys in `args` and how each is used, as in `RW access update`.
-pub(super) fn keys_used<'a>(spec: &Spec, args: &'a [Bytes]) -> Vec<(&'a [u8], &'static str)> {
+pub(crate) fn keys_used<'a>(spec: &Spec, args: &'a [Bytes]) -> Vec<(&'a [u8], &'static str)> {
     let mut keys: Vec<_> = spec.keys(args).collect();
 
     // Where it stores comes first there, but last among the arguments.
@@ -461,7 +461,7 @@ pub(super) fn subcommand_arity(spec: &Spec, sub: &str) -> i64 {
 
 /// How the keys of a command are used, one after the other; the last goes for
 /// those that follow, too. Empty if it takes none.
-pub(super) fn uses(spec: &Spec, sub: Option<&str>) -> Vec<&'static str> {
+pub(crate) fn uses(spec: &Spec, sub: Option<&str>) -> Vec<&'static str> {
     let uses = Entry::of(spec.name, sub).map_or("", |e| e.uses);
     uses.split("; ").filter(|u| !u.is_empty()).collect()
 }

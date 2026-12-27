@@ -1,13 +1,13 @@
 //! `ACL`.
 
 use super::{ClientId, Store, bulk, error, subcommand, text};
-use crate::acl::{Acl, Grants, Reason, User};
+use crate::acl::{Acl, GrantSet, Grants, Reason, User};
 use crate::command::table::{self, GROUPS, Group};
 use crate::command::wrong_arity;
 use crate::db::{Bytes, DbIndex};
 use crate::resp::Reply;
 
-const HELP: [&str; 20] = [
+const HELP: [&str; 22] = [
     "ACL CAT [<category>]",
     "ACL DELROLE <rolename> [<rolename> ...]",
     "ACL DELUSER <username> [<username> ...]",
@@ -27,6 +27,8 @@ const HELP: [&str; 20] = [
     "ACL HELP",
     "Categories are written as +@<category> and -@<category>.",
     "One subcommand is written as +<command>|<subcommand>.",
+    "Keys are allowed with ~<pattern>, or %R~<pattern> to read and %W~<pattern> to write.",
+    "Rules in parentheses are a set of their own, as in (+get ~<pattern>).",
     "Databases are allowed with db=<n>[,<n>...], alldbs and resetdbs.",
 ];
 
@@ -243,7 +245,14 @@ fn user_reply(user: &User) -> Reply {
 }
 
 /// What a user and a role have in common, as names and values.
-fn grants_reply(grants: &Grants) -> Vec<Reply> {
+fn grants_reply(grants: &GrantSet) -> Vec<Reply> {
+    let mut fields = rules_reply(&grants.own);
+    let selectors = grants.selectors.iter().map(rules_reply).map(Reply::Map);
+    fields.extend([bulk("selectors"), Reply::Array(selectors.collect())]);
+    fields
+}
+
+fn rules_reply(grants: &Grants) -> Vec<Reply> {
     vec![
         bulk("commands"),
         bulk(grants.command_rules().join(" ")),
@@ -253,8 +262,6 @@ fn grants_reply(grants: &Grants) -> Vec<Reply> {
         bulk(grants.channel_rules().join(" ")),
         bulk("databases"),
         bulk(grants.database_rule()),
-        bulk("selectors"),
-        Reply::Array(Vec::new()),
     ]
 }
 

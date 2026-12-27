@@ -11,7 +11,14 @@ ACL SETUSER bot on >pw ~bot:* &events:* +@read
 
 Categories are `@read`, `@write`, `@admin`, `@pubsub`, `@connection`, `@dangerous` and
 `@all`. `~pattern` grants keys and `&pattern` grants channels; new users have neither.
-There are no `%R~` key patterns.
+`%R~pattern` only lets keys be read and `%W~pattern` only be changed; a command that does
+both, such as `GETDEL` or `INCR`, needs both.
+
+Rules in parentheses are a set of their own next to the others:
+
+```
+ACL SETUSER bot +@read ~bot:* (+set ~log:*)
+```
 
 A role is a set of rules for several users. Changing it changes what all of them may do,
 at once:
@@ -22,7 +29,7 @@ ACL SETUSER bot role=reader
 ```
 
 `role=a,b` replaces the roles a user had and `resetroles` takes them away. A command runs if
-the user's own rules or one of the roles allow all of it: the commands of one do not go with
+the user's own rules, one set in parentheses or one of the roles allow all of it: the commands of one do not go with
 the keys of another. So a role can only add to what a user may do.
 
 Use `--aclfile PATH` with `ACL SAVE` and `ACL LOAD` to keep users and roles across restarts. A
