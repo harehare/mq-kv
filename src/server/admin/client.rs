@@ -48,7 +48,11 @@ impl Store {
     }
 
     pub(in crate::server) fn describe(&self, id: ClientId, session: &Session, now: u64) -> String {
-        let queued = session.transaction.as_ref().map_or(0, |t| t.queued.len());
+        // -1 tells that there is no transaction, not that it is empty.
+        let queued = session
+            .transaction
+            .as_ref()
+            .map_or(-1, |t| i64::try_from(t.queued.len()).unwrap_or(i64::MAX));
         let redirect = match self.redirection(id) {
             Reply::Int(to) => to,
             _ => -1,

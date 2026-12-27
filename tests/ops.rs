@@ -574,6 +574,7 @@ fn connections_are_told_apart_by_state_and_library() {
     others[3].run("CLIENT TRACKING ON BCAST");
     others[3].run("CLIENT NO-TOUCH ON");
     others[3].run("CLIENT NO-EVICT ON");
+    assert!(others[3].run("CLIENT INFO").contains(" multi=-1 "));
 
     for (filter, count) in [
         ("LIB-NAME redis-py", 1),
