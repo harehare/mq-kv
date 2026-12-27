@@ -1,11 +1,13 @@
 //! Append-only file: every change as a RESP command, replayed at startup.
 
+mod check;
 mod checksum;
 mod rewrite;
 
 pub(crate) use rewrite::{Sink, write_value};
 
 use crate::position::{HistoryId, LogPos, Offset, Term};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use mio::Waker;
 
+pub use check::{Fix, Report, check, fix};
 pub use checksum::Checksum;
 pub use rewrite::{snapshot, write_entry};
 
@@ -162,11 +165,27 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn corrupt(what: &str, offset: u64) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("corrupt AOF at byte {offset}: {what}"),
-    )
+/// What is wrong with a log, as the cause of an `io::Error`.
+#[derive(Debug)]
+struct Damage {
+    /// Where in the log.
+    at: u64,
+    what: String,
+    /// How much of the log can be used without it.
+    cut: u64,
+}
+
+impl fmt::Display for Damage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "corrupt AOF at byte {}: {}", self.at, self.what)
+    }
+}
+
+impl std::error::Error for Damage {}
+
+fn corrupt(what: &str, at: u64) -> io::Error {
+    let what = what.to_string();
+    io::Error::new(io::ErrorKind::InvalidData, Damage { at, what, cut: at })
 }
 
 fn apply(dbs: &mut Databases, logged: &Logged, offset: u64) -> io::Result<()> {
@@ -194,7 +213,7 @@ const CHUNK: usize = 1024 * 1024;
 
 /// Commands read from a log a part at a time, as all of it may be far larger
 /// than the data it comes to.
-struct Commands<R> {
+struct Commands<'a, R> {
     file: R,
     /// Read and not parsed yet, from `used` on.
     buffer: Vec<u8>,
@@ -208,9 +227,15 @@ struct Commands<R> {
     last: usize,
     /// Where in the log the last checksum ends.
     checked: u64,
+    /// Goes on after a checksum that is wrong.
+    lenient: bool,
+    /// Gets each command, without the checksums.
+    copy: Option<&'a mut dyn Write>,
+    /// How many were read, without the checksums.
+    read: u64,
 }
 
-impl<R: Read> Commands<R> {
+impl<'a, R: Read> Commands<'a, R> {
     fn new(file: R) -> Self {
         Self {
             file,
@@ -221,6 +246,9 @@ impl<R: Read> Commands<R> {
             summed: 0,
             last: 0,
             checked: 0,
+            lenient: false,
+            copy: None,
+            read: 0,
         }
     }
 
@@ -264,6 +292,12 @@ impl<R: Read> Commands<R> {
                         continue;
                     }
 
+                    self.read += 1;
+
+                    if let Some(copy) = &mut self.copy {
+                        copy.write_all(&self.buffer[self.last..self.used])?;
+                    }
+
                     return Ok(Some(logged));
                 }
                 Err(resp::ProtocolError(e)) => return Err(refuse(e)),
@@ -279,6 +313,12 @@ impl<R: Read> Commands<R> {
     /// Compares the log so far with the checksum just read.
     fn check(&mut self, told: &[u8]) -> io::Result<()> {
         if !self.sum_up_to(self.last).is(told) {
+            // What comes next is right if it goes on from what was written.
+            if self.lenient && self.sum.go_on_from(told) {
+                self.sum_up_to(self.used).was_sealed();
+                return Ok(());
+            }
+
             return Err(corrupt(
                 "what follows it up to the next checksum was changed",
                 self.checked,
@@ -340,9 +380,32 @@ impl<R: Read> Commands<R> {
 /// of that much, and
 /// transactions.
 fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<(u64, Checksum)> {
-    let mut commands = Commands::new(log);
+    replay_from(dbs, &mut Commands::new(log))
+}
+
+fn replay_from<R: Read>(
+    dbs: &mut Databases,
+    commands: &mut Commands<R>,
+) -> io::Result<(u64, Checksum)> {
     let mut open: Option<Open> = None;
 
+    replay_with(dbs, commands, &mut open).map_err(|mut e| {
+        // Without its end, a transaction goes as a whole.
+        if let Some(transaction) = open
+            && let Some(damage) = e.get_mut().and_then(|e| e.downcast_mut::<Damage>())
+        {
+            damage.cut = transaction.start;
+        }
+
+        e
+    })
+}
+
+fn replay_with<R: Read>(
+    dbs: &mut Databases,
+    commands: &mut Commands<R>,
+    open: &mut Option<Open>,
+) -> io::Result<(u64, Checksum)> {
     loop {
         let next = commands.next()?;
 
@@ -352,14 +415,13 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<(u64, Checksum)> {
 
             if commands.goes_on() {
                 return Err(corrupt(
-                    "a command is cut short, yet others follow it. To start without all \
-                     from there on, cut the file off at that byte",
+                    "a command is cut short, yet others follow it",
                     offset,
                 ));
             }
 
             // An unfinished transaction is dropped as a whole.
-            return Ok(match open {
+            return Ok(match open.take() {
                 Some(transaction) => (transaction.start, transaction.sum),
                 None => (offset, commands.sum_up_to(commands.used).clone()),
             });
@@ -372,26 +434,28 @@ fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<(u64, Checksum)> {
                     return Err(corrupt("nested MULTI", offset));
                 }
 
-                open = Some(Open {
+                *open = Some(Open {
                     start: offset,
                     sum: commands.sum_up_to(commands.last).clone(),
                     commands: Vec::new(),
                 });
             }
             Some(Command::Transaction(TransactionCmd::Exec)) => {
-                let Some(transaction) = open.take() else {
+                let Some(transaction) = open else {
                     return Err(corrupt("EXEC without MULTI", offset));
                 };
 
                 for (offset, command) in &transaction.commands {
                     apply(dbs, command, *offset)?;
                 }
+
+                *open = None;
             }
             // Perhaps what was its end, and all after it would go with it.
             None if open.is_some() => {
                 return Err(corrupt("unknown command in a transaction", offset));
             }
-            _ => match &mut open {
+            _ => match open {
                 Some(transaction) => transaction.commands.push((offset, logged)),
                 None => apply(dbs, &logged, offset)?,
             },
@@ -415,7 +479,10 @@ impl Aof {
             _ => {}
         }
 
-        let (good, sum) = replay(dbs, &file)?;
+        let (good, sum) = replay(dbs, &file).map_err(|e| {
+            let help = "Look at it with --check-aof FILE, which can also mend it";
+            io::Error::new(e.kind(), format!("{e}. {help}"))
+        })?;
         let length = file.metadata()?.len();
 
         if good < length {

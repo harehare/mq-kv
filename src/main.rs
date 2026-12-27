@@ -1,11 +1,11 @@
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use mq_kv::acl::Acl;
-use mq_kv::aof::{Aof, AutoRewrite, Fsync};
+use mq_kv::aof::{self, Aof, AutoRewrite, Fix, Fsync};
 use mq_kv::eviction::{self, Policy};
 use mq_kv::server::{self, Config, Store, parse_bytes};
 use mq_kv::transport::{tls_client_config, tls_config};
@@ -13,6 +13,7 @@ use mq_kv::transport::{tls_client_config, tls_config};
 const USAGE: &str = "usage: mq-kv [options] [ADDR]
 persistence  --aof PATH  --appendfsync always|everysec|no
              --aof-rewrite-min-size BYTES  --aof-rewrite-percentage N
+             --check-aof FILE [--fix cut|keep], instead of starting a server
 backup       --backup-dir DIR  --backup-every SECONDS  --backup-keep N
 limits       --maxmemory BYTES[kb|mb|gb]  --maxmemory-policy NAME
              --maxmemory-samples N  --activedefrag yes|no
@@ -51,10 +52,29 @@ fn limit(text: &str) -> io::Result<Option<u64>> {
     Ok(u64::try_from(n).ok())
 }
 
+/// Looks over the log or backup at `path`, and mends it if asked to. Fails if it
+/// is left damaged.
+fn check_aof(path: &Path, fix: Option<Fix>) -> io::Result<()> {
+    if let Some(how) = fix
+        && let Some(original) = aof::fix(path, how)?
+    {
+        println!("mended; the original is {}", original.display());
+    }
+
+    let report = aof::check(path)?;
+    println!("{report}");
+
+    match report.damage {
+        Some(_) => Err(io::Error::other(format!("{} is damaged", path.display()))),
+        None => Ok(()),
+    }
+}
+
 fn run() -> io::Result<()> {
     let mut addr = "127.0.0.1:6380".to_string();
     let (mut group, mut group_me) = (None, None);
     let mut path = None;
+    let (mut to_check, mut fix) = (None, None);
     let mut policy = Fsync::default();
     let mut auto = AutoRewrite::default();
     let mut config = Config {
@@ -75,6 +95,11 @@ fn run() -> io::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--aof" => path = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "--check-aof" => to_check = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
+            "--fix" => {
+                let value = args.next().ok_or_else(usage)?;
+                fix = Some(value.parse().map_err(io::Error::other)?);
+            }
             "--appendfsync" => {
                 let value = args.next().ok_or_else(usage)?;
                 policy = value.parse().map_err(io::Error::other)?;
@@ -172,6 +197,14 @@ fn run() -> io::Result<()> {
             a if a.starts_with('-') => return Err(usage()),
             _ => addr = arg,
         }
+    }
+
+    if let Some(path) = to_check {
+        return check_aof(&path, fix);
+    }
+
+    if fix.is_some() {
+        return Err(io::Error::other("--fix needs --check-aof"));
     }
 
     if backup_every > 0 && backup_dir.is_none() {

@@ -8,13 +8,26 @@ With `--aof PATH`, every change is appended to the file and replayed on start.
 The file is rewritten as it grows, or on `BGREWRITEAOF`. A write cut short by a crash is
 dropped on load, as is an unfinished transaction. A file damaged anywhere else is refused, with
 the byte where it goes wrong: a server never starts with part of the data and throws away the
-rest. To start with what comes before that byte, keep a copy of the file and cut it off there
-(`truncate -s BYTE file`).
+rest. See [below](#a-damaged-file) for what to do then.
 
 Checksums are written between the commands, every 4 KB and a second after the last change, so
 that a value that was damaged is noticed on start too. What was written in the last second before
 a crash has none yet. Files without checksums are read as before, and get them with the first
 change or rewrite; versions of mq-kv from before cannot read a file that has them.
+
+### A damaged file
+
+`mq-kv --check-aof FILE` looks over a log or a backup without starting a server or changing
+anything. It tells what is wrong, and ends with status 1 if a server would not start with it. If
+there is a replica or a backup, prefer that; else the file can be mended, with the server stopped:
+
+| Option | What is lost |
+|---|---|
+| `--check-aof FILE --fix cut` | Everything from the damage on |
+| `--check-aof FILE --fix keep` | Nothing, but the damaged value stays wrong. Only if every command can still be read |
+
+The original stays beside it as `FILE.damaged`, which is never overwritten. The check loads the
+data as a start would, so it takes as much memory.
 
 ## Backups
 

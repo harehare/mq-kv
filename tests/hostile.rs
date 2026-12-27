@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use aws_lc_rs::digest;
-use mq_kv::aof::{Aof, Fsync};
+use mq_kv::aof::{self, Aof, Fix, Fsync};
 use mq_kv::command::{self, Log, Logged, table};
 use mq_kv::db::{Databases, DbIndex};
 use mq_kv::resp::{Reply, encode_command};
@@ -256,7 +256,7 @@ impl TempLog {
 
 impl Drop for TempLog {
     fn drop(&mut self) {
-        for suffix in ["", ".lock", ".cut"] {
+        for suffix in ["", ".lock", ".damaged"] {
             let mut path = self.0.clone().into_os_string();
             path.push(suffix);
             let _ = std::fs::remove_file(path);
@@ -447,4 +447,87 @@ fn a_log_is_the_same_however_often_it_is_opened() {
     }
 
     assert!(wanted.len() > 20);
+}
+
+#[test]
+fn a_damaged_log_can_be_mended() {
+    let mut random = Random::new();
+    let file = TempLog::new("mend");
+    let kept = file.0.with_file_name(format!(
+        "{}.damaged",
+        file.0.file_name().unwrap().to_str().unwrap()
+    ));
+    let mut aof = Aof::open(&file.0, Fsync::No, &mut Databases::default()).unwrap();
+
+    for n in 0..150 {
+        for line in [
+            "MULTI",
+            "INCR n",
+            "EXEC",
+            &format!("SET key:{n:03} {}", "v".repeat(90)),
+        ] {
+            aof.append(&Logged::first(split(line)));
+        }
+
+        aof.commit().unwrap();
+    }
+
+    aof.sync().unwrap();
+    drop(aof);
+    let sealed = std::fs::read(&file.0).unwrap();
+    let whole = dumps(&mut file.open().unwrap());
+    let report = aof::check(&file.0).unwrap();
+    assert!(report.damage.is_none() && report.good == report.size);
+    assert_eq!((report.commands, report.keys), (600, 151));
+    assert_eq!(aof::fix(&file.0, Fix::Cut).unwrap(), None);
+    assert!(!kept.exists());
+    let (mut cut, mut all) = (0, 0);
+
+    for round in 0..number("ROUNDS", 60) {
+        let mut broken = sealed.clone();
+        let at = random.below(broken.len());
+        broken[at] = broken[at].wrapping_add(1 + random.below(255) as u8);
+        std::fs::write(&file.0, &broken).unwrap();
+        let report = aof::check(&file.0).unwrap();
+        assert!(std::fs::read(&file.0).unwrap() == broken, "it only looks");
+        let how = *random.of(&[Fix::Cut, Fix::Keep]);
+
+        if how == Fix::Keep && report.damage.is_some() && !report.readable {
+            assert!(aof::fix(&file.0, how).is_err());
+            assert!(std::fs::read(&file.0).unwrap() == broken && !kept.exists());
+            continue;
+        }
+
+        assert!(aof::fix(&file.0, how).unwrap().is_some());
+        assert!(std::fs::read(&kept).unwrap() == broken);
+        // Not in place of the one before.
+        std::fs::write(&file.0, &broken).unwrap();
+        assert!(aof::fix(&file.0, how).is_err());
+        std::fs::remove_file(&kept).unwrap();
+        aof::fix(&file.0, how).unwrap();
+        std::fs::remove_file(&kept).unwrap();
+
+        let after = aof::check(&file.0).unwrap();
+        assert!(
+            after.damage.is_none() && after.good == after.size,
+            "{round}"
+        );
+        let held = dumps(&mut file.open().unwrap());
+
+        if how == Fix::Cut {
+            cut += 1;
+            assert_eq!((after.size, after.keys), (report.good, held.len()));
+            // What is left is as it was, but for what counts on.
+            let wrong = held.iter().filter(|k| k.1 != b"n" && !whole.contains(k));
+            assert_eq!(wrong.count(), 0, "round {round} at {at}");
+        } else {
+            all += 1;
+            // One value or one name, which may have been that of the counter.
+            let wrong = whole.iter().filter(|k| !held.contains(k)).count();
+            assert!(wrong <= 2, "round {round} at {at}: {wrong}");
+        }
+    }
+
+    println!("{cut} cut, {all} kept");
+    assert!(cut > 0 && all > 0);
 }

@@ -58,6 +58,18 @@ impl Checksum {
         self.told() == told
     }
 
+    /// Takes `told` for the checksum so far. `false` if it is not one.
+    pub(super) fn go_on_from(&mut self, told: &[u8]) -> bool {
+        let sum = std::str::from_utf8(told).ok();
+        let sum = sum.and_then(|told| u32::from_str_radix(told, 16).ok());
+
+        if let Some(sum) = sum {
+            self.sum = Hasher::new_with_initial(sum);
+        }
+
+        sum.is_some()
+    }
+
     /// Notes that one has been read, which `add` took in.
     pub(super) fn was_sealed(&mut self) {
         self.bare = 0;

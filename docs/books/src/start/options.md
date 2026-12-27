@@ -8,6 +8,7 @@
 | `--appendfsync always\|everysec\|no` | When writes reach the disk | `everysec` |
 | `--aof-rewrite-min-size BYTES` | No automatic rewrite below this | 64 MiB |
 | `--aof-rewrite-percentage N` | Growth that triggers a rewrite; 0 disables | 100 |
+| `--check-aof FILE [--fix cut\|keep]` | Looks over a log or backup, instead of starting | |
 | `--backup-dir DIR` | Where backups go | off |
 | `--backup-every SECONDS` | Automatic backups | off |
 | `--backup-keep N` | Backups kept | 7 |
