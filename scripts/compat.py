@@ -936,6 +936,12 @@ LPOP missing
 LPOP missing 2
 CONFIG GET maxmemory
 CONFIG GET maxmemory-policy
+CONFIG GET maxmemory-samples
+CONFIG SET maxmemory-samples 0
+CONFIG SET maxmemory-samples 65
+CONFIG SET maxmemory-samples 10
+CONFIG GET maxmemory-samples
+CONFIG SET maxmemory-samples 5
 MULTI
 HGETALL rh
 SMEMBERS missing

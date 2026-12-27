@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use mq_kv::acl::Acl;
 use mq_kv::aof::{Aof, AutoRewrite, Fsync};
-use mq_kv::eviction::Policy;
+use mq_kv::eviction::{self, Policy};
 use mq_kv::server::{self, Config, Store, parse_bytes};
 use mq_kv::transport::{tls_client_config, tls_config};
 
@@ -15,7 +15,7 @@ persistence  --aof PATH  --appendfsync always|everysec|no
              --aof-rewrite-min-size BYTES  --aof-rewrite-percentage N
 backup       --backup-dir DIR  --backup-every SECONDS  --backup-keep N
 limits       --maxmemory BYTES[kb|mb|gb]  --maxmemory-policy NAME
-             --maxclients N  --timeout SECONDS
+             --maxmemory-samples N  --maxclients N  --timeout SECONDS
              --slowlog-log-slower-than MICROS  --slowlog-max-len N
 events       --notify-keyspace-events FLAGS
 access       --requirepass PASSWORD  --aclfile PATH
@@ -92,6 +92,11 @@ fn run() -> io::Result<()> {
             "--maxmemory-policy" => {
                 let value = args.next().ok_or_else(usage)?;
                 config.policy = value.parse::<Policy>().map_err(io::Error::other)?;
+            }
+            "--maxmemory-samples" => {
+                let value = args.next().ok_or_else(usage)?;
+                let samples = value.parse().ok().and_then(eviction::samples);
+                config.samples = samples.ok_or_else(usage)?;
             }
             "--requirepass" => config.password = Some(args.next().ok_or_else(usage)?),
             "--maxclients" => config.max_clients = number(&args.next().ok_or_else(usage)?)?,

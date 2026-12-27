@@ -69,6 +69,30 @@ impl<V> Keyspace<V> {
         dict.fair_random(random.rotate_left(32))
     }
 
+    /// Shows `visit` `many` keys, for choosing among them. They are taken from as
+    /// few slots as hold that many: keys are spread over the slots by their
+    /// hash, so those of one are as good a sample as any.
+    pub fn sample(
+        &self,
+        many: usize,
+        mut draw: impl FnMut() -> u64,
+        mut visit: impl FnMut(&[u8], &V),
+    ) {
+        let mut left = many;
+
+        // With fewer keys than that, some are shown again.
+        while left > 0
+            && let Some(nth) = draw().checked_rem(self.len as u64)
+        {
+            let (slot, _) = self.counts.find(nth as usize);
+
+            for (key, value) in self.slots[slot.index()].neighbors(draw(), left) {
+                visit(key, value);
+                left -= 1;
+            }
+        }
+    }
+
     /// What stands for `key` where its name is not kept.
     pub fn place(&self, key: &[u8]) -> Place {
         Place::new(Slot::of(key), dict::hash(key))
@@ -76,8 +100,34 @@ impl<V> Keyspace<V> {
 
     /// The key that `place` stands for, if it is there.
     pub fn name_of(&self, place: Place) -> Option<&[u8]> {
+        self.entry_of(place).map(|(name, _)| name)
+    }
+
+    /// Like `name_of`, with its value.
+    pub fn entry_of(&self, place: Place) -> Option<(&[u8], &V)> {
         let dict = self.slots.get(place.slot().index())?;
-        dict.name_of(place.hash())
+        dict.entry_of(place.hash())
+    }
+
+    /// Loads what `entry_of` will read for each of `places`, all at once.
+    pub fn prefetch_places(&self, places: impl Iterator<Item = Place> + Clone) {
+        if self.is_empty() {
+            return;
+        }
+
+        let dict = |place: &Place| &self.slots[place.slot().index()];
+
+        for place in places.clone() {
+            prefetch(&raw const *dict(&place));
+        }
+
+        for place in places.clone() {
+            dict(&place).prefetch_buckets(place.hash());
+        }
+
+        for place in places {
+            dict(&place).prefetch_entries(place.hash());
+        }
     }
 
     /// Every entry, slot by slot.

@@ -1,8 +1,17 @@
 //! Which key to drop when memory is full. Sampled, as Valkey does it.
 
-use crate::db::{Bytes, Databases, Db, DbIndex, Object, now_ms};
+use std::num::NonZeroUsize;
 
-const SAMPLES: usize = 5;
+use crate::db::{Bytes, Databases, Db, DbIndex, now_ms};
+use crate::time::UnixMillis;
+
+/// How many keys are looked at for each that has to go, unless set otherwise.
+pub const SAMPLES: NonZeroUsize = NonZeroUsize::new(5).unwrap();
+
+/// `n` as a number of keys to look at, if it is one that makes sense.
+pub fn samples(n: u64) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(usize::try_from(n).ok().filter(|&n| n <= 64)?)
+}
 /// Keys kept from earlier samples, for the next time one has to go.
 const POOL: usize = 16;
 /// Longer names are not kept in between, as they would take memory themselves.
@@ -163,14 +172,10 @@ impl Access {
     }
 }
 
-/// How much rather `object`, which is at `key`, should go than others; `None`
-/// if it may not.
-fn rank(db: &Db, key: &[u8], object: &Object, policy: Policy, now: u64) -> Option<u64> {
-    let access = object.access;
-    // Only asked where it matters, as it is another search.
-    let expiry = policy.only_expiring().then(|| db.expiry(key));
-
-    if expiry == Some(None) {
+/// How much rather a key should go than others; `None` if it may not.
+/// `expiry` is only asked for by the policies that need it.
+fn rank(access: Access, expiry: Option<UnixMillis>, policy: Policy, now: u64) -> Option<u64> {
+    if policy.only_expiring() && expiry.is_none() {
         return None;
     }
 
@@ -181,17 +186,7 @@ fn rank(db: &Db, key: &[u8], object: &Object, policy: Policy, now: u64) -> Optio
         Policy::AllKeysLfu | Policy::VolatileLfu => {
             Some(u64::from(u8::MAX - access.frequency(now)))
         }
-        Policy::VolatileTtl => Some(u64::MAX - expiry??.get()),
-    }
-}
-
-/// A key that the policy may take, picked by `random`.
-fn draw(db: &Db, policy: Policy, random: u64) -> Option<(&[u8], &Object)> {
-    if policy.only_expiring() {
-        let key = db.random_expiring(random)?;
-        Some((key, db.dict.peek(key)?))
-    } else {
-        db.dict.random_entry(random)
+        Policy::VolatileTtl => Some(u64::MAX - expiry?.get()),
     }
 }
 
@@ -216,6 +211,7 @@ impl Pool {
         &mut self,
         dbs: &mut Databases,
         policy: Policy,
+        samples: NonZeroUsize,
         now: u64,
     ) -> Option<(DbIndex, Bytes)> {
         match policy {
@@ -234,7 +230,7 @@ impl Pool {
             let mut found = false;
 
             for at in DbIndex::all() {
-                found |= self.sample(&mut dbs[at], at, policy, now);
+                found |= self.sample(&mut dbs[at], at, policy, samples.get(), now);
             }
 
             if !found {
@@ -244,9 +240,11 @@ impl Pool {
             while let Some(best) = self.candidates.pop() {
                 // It may have been used or removed since it was seen.
                 let db = &dbs[best.db];
+                // Only asked where it matters, as it is another search.
+                let expiry = policy.only_expiring().then(|| db.expiry(&best.key));
                 let object = db.dict.peek(&best.key);
 
-                match object.and_then(|o| rank(db, &best.key, o, policy, now)) {
+                match object.and_then(|o| rank(o.access, expiry.flatten(), policy, now)) {
                     Some(rank) if rank >= best.rank => return Some((best.db, best.key)),
                     Some(rank) => self.offer(rank, best.db, &best.key),
                     None => {}
@@ -255,37 +253,76 @@ impl Pool {
         }
     }
 
-    /// Looks at a few keys of `db`; false if it has none to take.
-    fn sample(&mut self, db: &mut Db, at: DbIndex, policy: Policy, now: u64) -> bool {
+    /// Looks at `many` keys of `db`; false if it has none to take.
+    fn sample(&mut self, db: &mut Db, at: DbIndex, policy: Policy, many: usize, now: u64) -> bool {
+        if policy.only_expiring() {
+            return self.sample_expiring(db, at, policy, many, now);
+        }
+
         if db.dict.is_empty() {
             return false;
         }
 
-        for _ in 0..SAMPLES {
-            let random = db.rng.draw();
-            let Some((key, object)) = draw(db, policy, random) else {
-                return false;
+        let rng = &mut db.rng;
+        db.dict.sample(
+            many,
+            || rng.draw(),
+            |key, object| {
+                if let Some(rank) = rank(object.access, None, policy, now) {
+                    self.offer(rank, at, key);
+                }
+            },
+        );
+        true
+    }
+
+    fn sample_expiring(
+        &mut self,
+        db: &mut Db,
+        at: DbIndex,
+        policy: Policy,
+        many: usize,
+        now: u64,
+    ) -> bool {
+        let random = db.rng.draw();
+        let near = db.expiring_near(random, many);
+        // When a key expires is known without looking at it.
+        let by_time = policy == Policy::VolatileTtl;
+
+        if !by_time {
+            db.dict
+                .prefetch_places(near.iter().map(|&(place, _)| place));
+        }
+
+        for &(place, expiry) in &near {
+            if by_time && !self.has_room_for(u64::MAX - expiry.get()) {
+                continue;
+            }
+
+            let Some((key, object)) = db.dict.entry_of(place) else {
+                continue;
             };
 
-            if let Some(rank) = rank(db, key, object, policy, now) {
+            if let Some(rank) = rank(object.access, Some(expiry), policy, now) {
                 self.offer(rank, at, key);
             }
         }
 
-        true
+        !near.is_empty()
+    }
+
+    /// Whether a key of this rank is better than the worst one, or there is room.
+    fn has_room_for(&self, rank: u64) -> bool {
+        self.candidates.len() < POOL || self.candidates.first().is_some_and(|c| rank > c.rank)
     }
 
     /// Takes a key in if it is better than the worst one, or there is room.
     fn offer(&mut self, rank: u64, db: DbIndex, key: &[u8]) {
-        let full = self.candidates.len() >= POOL;
-
-        if full && self.candidates.first().is_some_and(|c| rank <= c.rank)
-            || self.candidates.iter().any(|c| c.db == db && c.key == key)
-        {
+        if !self.has_room_for(rank) || self.candidates.iter().any(|c| c.db == db && c.key == key) {
             return;
         }
 
-        if full {
+        if self.candidates.len() >= POOL {
             self.candidates.remove(0);
         }
 
@@ -310,7 +347,12 @@ fn any(dbs: &mut Databases, policy: Policy) -> Option<(DbIndex, Bytes)> {
         .take_while(|&(len, _)| len > 0)
         .find_map(|(_, at)| {
             let random = dbs[at].rng.draw();
-            let (key, _) = draw(&dbs[at], policy, random)?;
+            let db = &dbs[at];
+            let key = if policy.only_expiring() {
+                db.random_expiring(random)?
+            } else {
+                db.dict.random(random)?
+            };
             Some((at, key.to_vec()))
         })
 }

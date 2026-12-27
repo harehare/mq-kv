@@ -296,19 +296,45 @@ impl<V> Dict<V> {
         }
     }
 
+    /// Up to `many` entries that lie next to each other, from a place picked by
+    /// `random` on: much less to load than as many from all over.
+    pub fn neighbors(&self, random: u64, many: usize) -> impl Iterator<Item = (&[u8], &V)> {
+        let (old, new) = self.live();
+        let count = old.len() + new.len();
+        let start = random.checked_rem(count as u64).unwrap_or(0) as usize;
+        let bucket = move |i| old.get(i).unwrap_or_else(|| &new[i - old.len()]);
+        let entries = move || {
+            (start..count)
+                .chain(0..start)
+                .map(bucket)
+                .flat_map(Bucket::chain)
+                .flat_map(|bucket| &bucket.entries)
+                .flatten()
+                .take(many)
+        };
+
+        // All at once, as they do not need each other.
+        for entry in entries() {
+            prefetch(entry.address());
+        }
+
+        entries().map(|entry| (entry.name(), entry.value()))
+    }
+
     /// Every entry exactly once.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
         self.tables().flatten().flat_map(Bucket::iter)
     }
 
-    /// The name that hashes to `wanted`, if there is one.
-    pub fn name_of(&self, wanted: u64) -> Option<&[u8]> {
+    /// The entry whose name hashes to `wanted`, if there is one.
+    pub fn entry_of(&self, wanted: u64) -> Option<(&[u8], &V)> {
         self.tables()
             .flat_map(|table| table[index(wanted, table.len())].chain())
             .flat_map(|bucket| bucket.tags.iter().zip(&bucket.entries))
             .filter(|(t, _)| **t == tag(wanted))
-            .filter_map(|(_, entry)| entry.as_ref().map(Entry::name))
-            .find(|name| hash(name) == wanted)
+            .filter_map(|(_, entry)| entry.as_ref())
+            .find(|entry| hash(entry.name()) == wanted)
+            .map(|entry| (entry.name(), entry.value()))
     }
 
     /// Starts loading the buckets that a key with this hash may be in.

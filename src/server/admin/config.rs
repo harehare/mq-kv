@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::{Store, bulk, error, subcommand, text};
 use crate::db::{Bytes, Lookups};
-use crate::eviction::Policy;
+use crate::eviction::{self, Policy};
 use crate::glob::matches;
 use crate::resp::Reply;
 use crate::server::hotkeys::Settings;
@@ -61,6 +61,7 @@ impl Store {
         let mut out = vec![
             ("maxmemory", size(c.max_memory).to_string()),
             ("maxmemory-policy", c.policy.name().to_string()),
+            ("maxmemory-samples", c.samples.to_string()),
             ("maxclients", c.max_clients.to_string()),
             ("tracking-table-max-keys", size(c.tracked_keys).to_string()),
             ("timeout", seconds(c.idle_timeout)),
@@ -194,6 +195,10 @@ impl Store {
             "maxmemory-policy" => {
                 let policy: Policy = value.parse().ok()?;
                 Box::new(move |s| s.config.policy = policy)
+            }
+            "maxmemory-samples" => {
+                let n = eviction::samples(number()?)?;
+                Box::new(move |s| s.config.samples = n)
             }
             "maxclients" => {
                 let n = usize::try_from(number()?).ok().filter(|&n| n > 0)?;

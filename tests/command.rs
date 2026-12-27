@@ -28,7 +28,7 @@ impl Session {
     fn victim(&mut self, pool: &mut Pool, policy: Policy) -> Option<Vec<u8>> {
         let mut dbs = Databases::default();
         std::mem::swap(&mut dbs[DbIndex::FIRST], &mut self.db);
-        let victim = pool.victim(&mut dbs, policy, self.now);
+        let victim = pool.victim(&mut dbs, policy, mq_kv::eviction::SAMPLES, self.now);
         std::mem::swap(&mut dbs[DbIndex::FIRST], &mut self.db);
         victim.map(|(_, key)| key)
     }
@@ -175,17 +175,23 @@ fn active_expiry_removes_untouched_keys() {
 
 #[test]
 fn eviction_prefers_idle_and_rare_keys() {
-    for policy in [Policy::AllKeysLru, Policy::AllKeysLfu] {
+    for policy in [
+        Policy::AllKeysLru,
+        Policy::AllKeysLfu,
+        Policy::VolatileLru,
+        Policy::VolatileLfu,
+        Policy::VolatileTtl,
+    ] {
         let mut s = Session::new();
 
         for i in 0..100 {
-            s.run(&format!("SET old{i} v"));
+            s.run(&format!("SET old{i} v EX 9000"));
         }
 
         s.now += 3_600_000;
 
         for i in 0..100 {
-            s.run(&format!("SET new{i} v"));
+            s.run(&format!("SET new{i} v EX 9000"));
         }
 
         let mut old = 0;

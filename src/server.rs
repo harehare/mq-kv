@@ -79,6 +79,8 @@ pub struct Config {
     pub max_memory: Option<NonZeroUsize>,
     /// What to evict at `maxmemory`.
     pub policy: Policy,
+    /// Keys looked at for each that is evicted: more choose better, and take longer.
+    pub samples: NonZeroUsize,
     /// Set to serve TLS only.
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Most clients connected at once.
@@ -148,6 +150,7 @@ impl Default for Config {
             password: None,
             max_memory: None,
             policy: Policy::default(),
+            samples: eviction::SAMPLES,
             tls: None,
             max_clients: 10_000,
             tracked_keys: NonZeroUsize::new(1_000_000),
@@ -390,7 +393,9 @@ impl Store {
         while self.used_memory() > limit.get() {
             let now = now_ms();
 
-            let victim = self.eviction.victim(&mut self.dbs, self.config.policy, now);
+            let victim =
+                self.eviction
+                    .victim(&mut self.dbs, self.config.policy, self.config.samples, now);
             let Some((db, key)) = victim else {
                 return false;
             };
