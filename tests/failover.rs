@@ -174,6 +174,11 @@ fn one_that_may_have_taken_over_leaves_no_two_primaries() {
     // Only someone who knows better makes it the primary again.
     assert_eq!(admin.run("FAILOVER ABORT"), "+OK");
     assert_eq!(writer.run("SET k v"), "+OK");
+
+    // The other is not asked again, though that was about to be done.
+    std::thread::sleep(Duration::from_millis(1300));
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err());
 }
 
 #[test]

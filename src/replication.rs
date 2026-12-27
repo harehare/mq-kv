@@ -4,7 +4,8 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{channel, sync_channel};
 use std::time::Duration;
 
 use mio::Waker;
@@ -58,7 +59,7 @@ pub enum Event {
 }
 
 /// How far this replica is, counted in bytes of the stream since its copy.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ack {
     /// Applied.
     pub offset: u64,
@@ -181,6 +182,13 @@ fn follow(
 
     log_in(credentials, &mut hello);
     resp::encode_command(sync, &mut hello);
+
+    // Connecting may have taken long. A `SYNC` nobody waits for would cut off the
+    // link this server has by now, or have the other take over for nothing.
+    if acks.try_recv() == Err(TryRecvError::Disconnected) {
+        return Ok(());
+    }
+
     *asked = true;
     stream.write_all(&hello)?;
     stream.flush()?;
@@ -314,7 +322,12 @@ impl Link {
         let (acks, ack_receiver) = channel();
         let target = host.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(delay);
+            // Nothing is acknowledged yet, so this only waits, or ends early if the
+            // link is let go.
+            if ack_receiver.recv_timeout(delay) == Err(RecvTimeoutError::Disconnected) {
+                return;
+            }
+
             let mut asked = false;
             let ended = follow(
                 &target,
