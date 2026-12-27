@@ -200,6 +200,21 @@ fn a_prefix_covers_keys_never_read_but_only_those_allowed() {
 }
 
 #[test]
+fn keys_of_a_database_that_is_not_allowed_are_not_told_of() {
+    let addr = start(Config::default);
+    let mut writer = Client::new(addr);
+    writer.run("ACL SETUSER weak on >pw ~* +@all db=1");
+    let mut weak = tracker(addr, "AUTH weak pw");
+    assert_eq!(weak.run("CLIENT TRACKING ON BCAST"), "+OK");
+
+    writer.run("SET hidden a");
+    assert_eq!(told(&mut weak), [""; 0]);
+    writer.run("SELECT 1");
+    writer.run("SET shown a");
+    assert_eq!(told(&mut weak), ["invalidate [shown]"]);
+}
+
+#[test]
 fn an_old_client_hears_on_another_connection() {
     let addr = start(Config::default);
     let (mut listener, mut reader, mut writer) =

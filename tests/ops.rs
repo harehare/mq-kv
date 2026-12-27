@@ -656,3 +656,108 @@ fn the_keys_used_most_are_told() {
     assert_eq!(client.run("HOTKEYS GET"), "[]");
     assert_eq!(client.run("HOTKEYS RESET"), "+OK");
 }
+
+#[test]
+fn users_keep_to_their_databases() {
+    const REFUSED: &str = "-NOPERM No permissions to access database";
+    let addr = start(Config::default);
+    let (mut admin, mut bot) = (Client::new(addr), Client::new(addr));
+    admin.run("SET k zero");
+    admin.run("ACL SETUSER bot on >pw ~* &* +@all -acl db=1,3");
+    bot.run("AUTH bot pw");
+
+    // It starts in one that it may not use, and may go from there.
+    for refused in [
+        "GET k",
+        "SET k v",
+        "DBSIZE",
+        "KEYS *",
+        "SCAN 0",
+        "RANDOMKEY",
+        "FLUSHDB",
+        "FLUSHALL",
+        "WATCH k",
+        "SELECT 0",
+        "SELECT 2",
+        "MOVE k 1",
+        "COPY k k DB 1",
+        "SWAPDB 1 2",
+        "SWAPDB 2 1",
+        "BLPOP k 0",
+        r#"MQ.EVAL kv_call("GET",["k"]) 1 k"#,
+    ] {
+        assert_eq!(bot.run(refused), REFUSED, "{refused}");
+    }
+
+    assert_eq!(bot.run("PING"), "+PONG");
+    assert_eq!(bot.run("SELECT 1"), "+OK");
+    assert_eq!(bot.run("SET k one"), "+OK");
+    assert_eq!(bot.run("MOVE k 0"), REFUSED);
+    assert_eq!(bot.run("COPY k k DB 0"), REFUSED);
+    // Whichever of them it would go by.
+    assert_eq!(bot.run("COPY k k DB 3 DB 0"), REFUSED);
+    assert_eq!(bot.run("COPY k k DB 0 DB 3"), REFUSED);
+    assert_eq!(bot.run("COPY k k DB 3"), ":1");
+    assert_eq!(bot.run("SWAPDB 1 3"), "+OK");
+    assert_eq!(admin.run("GET k"), "zero");
+
+    let log = admin.run("ACL LOG 100");
+    assert!(log.contains("reason database context toplevel"), "{log}");
+    assert!(admin.run("ACL LIST").contains("db=1,3 +@all"));
+    assert!(admin.run("ACL GETUSER bot").contains("databases db=1,3"));
+    assert_eq!(
+        admin.run("ACL DRYRUN bot GET k"),
+        "User bot has no permissions to access database 0"
+    );
+
+    // A bad list changes nothing.
+    for bad in ["db=", "db=1,", "db=,1", "db=x", "db=16", "db=-1"] {
+        let reply = admin.run(&format!("ACL SETUSER bot {bad}"));
+        assert!(reply.starts_with("-ERR"), "{bad}: {reply}");
+    }
+
+    assert_eq!(bot.run("GET k"), "one");
+    admin.run("ACL SETUSER bot ResetDBs");
+    assert!(admin.run("ACL LIST").contains("resetdbs +@all"));
+    assert_eq!(bot.run("GET k"), REFUSED);
+    admin.run("ACL SETUSER bot alldbs");
+    assert_eq!(bot.run("SELECT 0"), "+OK");
+    assert_eq!(bot.run("GET k"), "zero");
+}
+
+#[test]
+fn a_transaction_keeps_to_the_databases_of_its_user() {
+    let addr = start(Config::default);
+    let (mut admin, mut bot) = (Client::new(addr), Client::new(addr));
+    admin.run("SET k zero");
+    admin.run("ACL SETUSER bot on >pw ~* +@all db=1");
+    bot.run("AUTH bot pw");
+
+    // What follows a queued `SELECT` runs in what it selects.
+    bot.run("MULTI");
+    assert_eq!(bot.run("SELECT 1"), "+QUEUED");
+    assert_eq!(bot.run("SET k one"), "+QUEUED");
+    assert_eq!(bot.run("EXEC"), "[+OK +OK]");
+
+    bot.run("MULTI");
+    assert!(bot.run("SELECT 0").starts_with("-NOPERM"));
+    assert!(bot.run("EXEC").starts_with("-EXECABORT"));
+
+    // The rules as they are when it runs decide.
+    bot.run("MULTI");
+    assert_eq!(bot.run("GET k"), "+QUEUED");
+    admin.run("ACL SETUSER bot db=2");
+    assert_eq!(
+        bot.run("EXEC"),
+        "[-NOPERM No permissions to access database]"
+    );
+
+    // A condition tells of the key, too.
+    bot.run("MULTI");
+    assert_eq!(bot.run("SELECT 2"), "+QUEUED");
+    let reply = bot.run("EXEC IFEQ k one");
+    assert!(
+        reply.starts_with('-') && reply.contains("database"),
+        "{reply}"
+    );
+}

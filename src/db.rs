@@ -492,6 +492,48 @@ impl std::fmt::Display for DbIndex {
     }
 }
 
+/// Some of the numbered databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbSet(u16);
+
+// One bit for each.
+const _: () = assert!(DbIndex::COUNT == u16::BITS as usize);
+
+impl DbSet {
+    /// None of them.
+    pub const NONE: Self = Self(0);
+    /// Every one.
+    pub const ALL: Self = Self(u16::MAX);
+
+    /// Whether `db` is one of these.
+    pub fn holds(self, db: DbIndex) -> bool {
+        self.0 & (1 << db.0) != 0
+    }
+
+    /// These, and `db`.
+    #[must_use]
+    pub fn with(self, db: DbIndex) -> Self {
+        Self(self.0 | 1 << db.0)
+    }
+
+    /// Those that are not in `other`.
+    #[must_use]
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Each of them, in order.
+    pub fn iter(self) -> impl Iterator<Item = DbIndex> {
+        DbIndex::all().filter(move |&db| self.holds(db))
+    }
+}
+
+impl FromIterator<DbIndex> for DbSet {
+    fn from_iter<I: IntoIterator<Item = DbIndex>>(dbs: I) -> Self {
+        dbs.into_iter().fold(Self::NONE, Self::with)
+    }
+}
+
 /// What a cycle of removing what has expired came to.
 #[derive(Debug, PartialEq)]
 pub struct Swept<T> {

@@ -10,7 +10,7 @@ use super::session::Replies;
 use super::{ClientId, Store, resp3};
 use crate::acl::{Denial, Reason};
 use crate::command;
-use crate::command::script::{self, Gate};
+use crate::command::script::{self, Gate, Runner};
 use crate::command::table::{
     self, Category, Command, ConnectionCmd, InspectCmd, ServerCmd, Spec, TransactionCmd,
 };
@@ -233,6 +233,13 @@ impl Store {
         Ok(())
     }
 
+    /// The database a command of `id` will run in: within a transaction, the one
+    /// that was selected in it.
+    pub(super) fn db_ahead(&self, id: ClientId) -> DbIndex {
+        let waiting = self.sessions.get(&id).and_then(|s| s.transaction.as_ref());
+        waiting.and_then(|t| t.db).unwrap_or_else(|| self.db_of(id))
+    }
+
     /// Whether the client's user may run this, here.
     pub(super) fn check_access(
         &mut self,
@@ -240,11 +247,14 @@ impl Store {
         spec: &Spec,
         args: &[Bytes],
     ) -> Result<(), Reply> {
-        if spec.category != Category::Connection || spec.command.is_watch() {
+        let selects = spec.command == Command::Connection(ConnectionCmd::Select);
+
+        if spec.category != Category::Connection || spec.command.is_watch() || selects {
+            let at = self.db_ahead(id);
             let user = self.sessions.get(&id).and_then(|s| s.user.as_deref());
             let user = user.unwrap_or_default();
 
-            if let Err(denial) = self.acl.check(user, spec, args) {
+            if let Err(denial) = self.acl.check(user, spec, at, args) {
                 let user = user.to_string();
                 let origin = if self.in_exec {
                     Origin::Transaction
@@ -408,7 +418,11 @@ impl Store {
         let gate = Gate {
             reads_refused: refusal(Category::Read),
             writes_refused: refusal(Category::Write),
-            user: Some((self.acl.only(&user), user.clone())),
+            user: Some(Runner {
+                acl: self.acl.only(&user),
+                name: user.clone(),
+                db: self.db_of(id),
+            }),
             // A replica takes whatever its primary holds.
             max_memory: self.config.max_memory.filter(|_| !self.is_replica()),
         };

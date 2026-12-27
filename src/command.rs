@@ -3,7 +3,7 @@
 
 mod bits;
 mod connection;
-mod databases;
+pub mod databases;
 mod dump;
 mod hash;
 mod inspect;

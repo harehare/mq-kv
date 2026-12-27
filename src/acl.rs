@@ -1,5 +1,6 @@
 //! Users, their passwords, and which commands and keys each may use.
 
+use crate::command::databases::reached;
 use crate::command::sort;
 use crate::command::table::Command;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +9,11 @@ use std::fmt::Write;
 use aws_lc_rs::digest::{SHA256, digest};
 
 use crate::command::table::{self, Category, Channels, Group, Spec};
+use crate::db::{DbIndex, DbSet};
 use crate::glob::matches;
+
+/// What someone is told who may not use a database.
+pub const NO_DATABASE: &str = "NOPERM No permissions to access database";
 
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
@@ -28,6 +33,8 @@ pub enum Reason {
     Key,
     /// They may not use the channel.
     Channel,
+    /// They may not use the database.
+    Database,
 }
 
 /// Why someone may not do something.
@@ -35,14 +42,14 @@ pub enum Reason {
 pub struct Denial {
     /// The kind of rule.
     pub reason: Reason,
-    /// The command, key or channel.
+    /// The command, key, channel or database.
     pub object: Vec<u8>,
     /// What to reply, its code first.
     pub message: String,
 }
 
 /// An account: whether it may log in, its passwords and what it may do.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct User {
     /// Whether the user may authenticate.
     pub enabled: bool,
@@ -53,6 +60,22 @@ pub struct User {
     keys: Vec<String>,
     /// Pub/Sub channels, as glob patterns.
     channels: Vec<String>,
+    dbs: DbSet,
+}
+
+impl Default for User {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            nopass: false,
+            passwords: BTreeSet::new(),
+            rules: Vec::new(),
+            keys: Vec::new(),
+            channels: Vec::new(),
+            // As users were before there was a rule for it, and as in Valkey.
+            dbs: DbSet::ALL,
+        }
+    }
 }
 
 fn hash(password: &[u8]) -> String {
@@ -70,6 +93,16 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// Reads `0,3,5`.
+fn databases(list: &str) -> Result<DbSet, &'static str> {
+    list.split(',')
+        .map(|n| {
+            let n: i64 = n.parse().map_err(|_| "Syntax error")?;
+            DbIndex::new(n).ok_or("The provided database ID is out of range")
+        })
+        .collect()
+}
+
 fn target(name: &str) -> Option<Target> {
     Some(match name.strip_prefix('@') {
         Some(group) if group.eq_ignore_ascii_case("all") => Target::All,
@@ -82,7 +115,7 @@ impl User {
     fn apply(&mut self, rule: &str) -> Result<(), String> {
         let invalid = || format!("ERR Error in ACL SETUSER modifier '{rule}'");
 
-        match rule {
+        match rule.to_ascii_lowercase().as_str() {
             "on" => self.enabled = true,
             "off" => self.enabled = false,
             "nopass" => {
@@ -100,6 +133,11 @@ impl User {
             "allcommands" => self.rules = vec![(true, Target::All)],
             "nocommands" => self.rules.clear(),
             "reset" => *self = Self::default(),
+            "alldbs" => self.dbs = DbSet::ALL,
+            "resetdbs" => self.dbs = DbSet::NONE,
+            lower if lower.starts_with("db=") => {
+                self.dbs = databases(&lower[3..]).map_err(|why| format!("{}: {why}", invalid()))?;
+            }
             _ => {
                 let (kind, rest) = rule.split_at_checked(1).ok_or_else(invalid)?;
 
@@ -222,6 +260,18 @@ impl User {
         self.channels.iter().map(|c| format!("&{c}")).collect()
     }
 
+    /// Its databases, as a rule; empty if there are none.
+    pub fn database_rule(&self) -> String {
+        match self.dbs {
+            DbSet::ALL => "alldbs".into(),
+            DbSet::NONE => String::new(),
+            dbs => {
+                let dbs: Vec<_> = dbs.iter().map(|db| db.to_string()).collect();
+                format!("db={}", dbs.join(","))
+            }
+        }
+    }
+
     /// Its commands, as rules.
     pub fn command_rules(&self) -> Vec<String> {
         let rules = self.rules.iter().map(|(allow, target)| {
@@ -235,7 +285,14 @@ impl User {
 
             format!("{sign}{name}")
         });
-        rules.collect()
+        let mut rules: Vec<String> = rules.collect();
+
+        // Valkey says so, too, when what is allowed starts from nothing.
+        if !rules.first().is_some_and(|rule| rule.ends_with("@all")) {
+            rules.insert(0, "-@all".into());
+        }
+
+        rules
     }
 
     /// The rules that recreate this user.
@@ -243,7 +300,21 @@ impl User {
         let mut out: Vec<String> = self.flags().into_iter().map(String::from).collect();
         out.extend(self.passwords.iter().map(|p| format!("#{p}")));
         out.extend(self.key_rules());
+
+        // Written as Valkey does, whose default may be every channel.
+        if !self.channels.iter().any(|c| c == "*") {
+            out.push("resetchannels".into());
+        }
+
         out.extend(self.channel_rules());
+
+        // Left out where older versions knew no such rule.
+        match self.dbs {
+            DbSet::ALL => {}
+            DbSet::NONE => out.push("resetdbs".into()),
+            _ => out.push(self.database_rule()),
+        }
+
         out.extend(self.command_rules());
         out
     }
@@ -341,8 +412,14 @@ impl Acl {
         user.nopass || user.passwords.iter().any(|p| same(p, &given))
     }
 
-    /// Whether `name` may run `args`, or why not.
-    pub fn check(&self, name: &str, spec: &Spec, args: &[Vec<u8>]) -> Result<(), Denial> {
+    /// Whether `name` may run `args` in database `at`, or why not.
+    pub fn check(
+        &self,
+        name: &str,
+        spec: &Spec,
+        at: DbIndex,
+        args: &[Vec<u8>],
+    ) -> Result<(), Denial> {
         let denied = |reason, object: &[u8], message: String| {
             Err(Denial {
                 reason,
@@ -356,7 +433,7 @@ impl Acl {
             return denied(Reason::Auth, command.as_bytes(), message);
         };
 
-        Self::check_rules(name, user, spec, args)
+        Self::check_rules(name, user, spec, at, args)
     }
 
     /// Like `check`, whether or not the user may log in.
@@ -364,6 +441,7 @@ impl Acl {
         name: &str,
         user: &User,
         spec: &Spec,
+        at: DbIndex,
         args: &[Vec<u8>],
     ) -> Result<(), Denial> {
         let denied = |reason, object: &[u8], message: String| {
@@ -373,6 +451,16 @@ impl Acl {
                 message,
             })
         };
+
+        let beyond = reached(spec, at, args).without(user.dbs);
+
+        if let Some(db) = beyond.iter().next() {
+            return denied(
+                Reason::Database,
+                db.to_string().as_bytes(),
+                NO_DATABASE.into(),
+            );
+        }
 
         if !user.allows_command(spec) {
             let command = spec.name.to_lowercase();
@@ -406,6 +494,11 @@ impl Acl {
         }
 
         Ok(())
+    }
+
+    /// Whether a user may use database `db`.
+    pub fn allows_database(&self, name: &str, db: DbIndex) -> bool {
+        self.users.get(name).is_some_and(|u| u.dbs.holds(db))
     }
 
     /// Whether a user may use the key `key`.

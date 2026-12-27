@@ -55,6 +55,7 @@ impl Entry {
             Reason::Command => "command",
             Reason::Key => "key",
             Reason::Channel => "channel",
+            Reason::Database => "database",
         };
         let origin = match self.origin {
             Origin::Client => "toplevel",

@@ -2,12 +2,12 @@
 
 use super::{ClientId, Store, bulk, error, subcommand, text};
 use crate::acl::{Acl, Reason, User};
-use crate::command::table::{self, Category, GROUPS, Group};
+use crate::command::table::{self, GROUPS, Group};
 use crate::command::wrong_arity;
-use crate::db::Bytes;
+use crate::db::{Bytes, DbIndex};
 use crate::resp::Reply;
 
-const HELP: [&str; 14] = [
+const HELP: [&str; 15] = [
     "ACL CAT [<category>]",
     "ACL DELUSER <username> [<username> ...]",
     "ACL DRYRUN <username> <command> [<arg> ...]",
@@ -22,6 +22,7 @@ const HELP: [&str; 14] = [
     "ACL WHOAMI",
     "ACL HELP",
     "Categories are written as +@<category> and -@<category>.",
+    "Databases are allowed with db=<n>[,<n>...], alldbs and resetdbs.",
 ];
 
 impl Store {
@@ -49,7 +50,7 @@ impl Store {
             },
             (b"HELP", []) => Reply::Array(HELP.map(bulk).into()),
             (b"GETUSER", [name]) => self.acl.user(name).map_or(Reply::Null, user_reply),
-            (b"DRYRUN", [name, _, ..]) => self.try_out(name, &args[3..]),
+            (b"DRYRUN", [name, _, ..]) => self.try_out(name, self.db_of(id), &args[3..]),
             (b"GENPASS", bits) if bits.len() <= 1 => new_password(bits.first()),
             (b"LOG", rest) => self.denials_command(rest),
             (b"SETUSER", [name, rules @ ..]) => match self.acl.set_user(name, rules) {
@@ -67,7 +68,7 @@ impl Store {
     }
 
     /// `ACL DRYRUN user command [argument...]`
-    fn try_out(&self, name: &str, args: &[Bytes]) -> Reply {
+    fn try_out(&self, name: &str, at: DbIndex, args: &[Bytes]) -> Reply {
         let Some(user) = self.acl.user(name) else {
             return error(format!("ERR User '{name}' not found"));
         };
@@ -80,17 +81,19 @@ impl Store {
             return wrong_arity(&spec);
         }
 
-        if spec.category == Category::Connection {
-            return Reply::ok();
-        }
-
-        let Err(denial) = Acl::check_rules(name, user, &spec, args) else {
+        let Err(denial) = Acl::check_rules(name, user, &spec, at, args) else {
             return Reply::ok();
         };
         // Says which, as it is not told to the user itself.
         let what = match denial.reason {
             Reason::Key => "key",
             Reason::Channel => "channel",
+            Reason::Database => {
+                let db = text(&denial.object);
+                return bulk(format!(
+                    "User {name} has no permissions to access database {db}"
+                ));
+            }
             Reason::Auth | Reason::Command => {
                 return bulk(denial.message.trim_start_matches("NOPERM "));
             }
@@ -179,7 +182,7 @@ impl Store {
                 };
                 let mut args = vec![name.as_bytes().to_vec()];
                 args.extend(channels.into_iter().flatten().cloned());
-                self.acl.check(user, spec, &args).is_err()
+                self.acl.check(user, spec, session.db, &args).is_err()
             });
 
             if revoked {
@@ -192,24 +195,19 @@ impl Store {
 /// A user as `ACL GETUSER` shows it.
 fn user_reply(user: &User) -> Reply {
     let bulks = |items: Vec<String>| items.into_iter().map(bulk).collect();
-    let mut commands = user.command_rules();
-
-    // Valkey says so, too, when what is allowed starts from nothing.
-    if !commands.first().is_some_and(|rule| rule.ends_with("@all")) {
-        commands.insert(0, "-@all".into());
-    }
-
     Reply::Map(vec![
         bulk("flags"),
         Reply::Set(user.flags().into_iter().map(bulk).collect()),
         bulk("passwords"),
         Reply::Array(bulks(user.passwords().cloned().collect())),
         bulk("commands"),
-        bulk(commands.join(" ")),
+        bulk(user.command_rules().join(" ")),
         bulk("keys"),
         bulk(user.key_rules().join(" ")),
         bulk("channels"),
         bulk(user.channel_rules().join(" ")),
+        bulk("databases"),
+        bulk(user.database_rule()),
         bulk("selectors"),
         Reply::Array(Vec::new()),
     ])

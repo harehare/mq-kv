@@ -1,7 +1,7 @@
 use mq_kv::acl::Acl;
-use mq_kv::command::script::{self, Gate};
+use mq_kv::command::script::{self, Gate, Runner};
 use mq_kv::command::{Context, Log};
-use mq_kv::db::Db;
+use mq_kv::db::{Db, DbIndex};
 use mq_kv::resp::Reply;
 
 struct Session {
@@ -63,7 +63,11 @@ fn only_declared_keys_and_permitted_commands() {
     let rules = ["on", "~*", "+@read"].map(String::from);
     acl.set_user("reader", &rules).unwrap();
     let read_only = Gate {
-        user: Some((acl, "reader".into())),
+        user: Some(Runner {
+            acl,
+            name: "reader".into(),
+            db: DbIndex::FIRST,
+        }),
         ..Gate::default()
     };
     let reply = s.eval_as(read_only, r#"kv_set(KEYS[0], "v")"#, &["n"]);

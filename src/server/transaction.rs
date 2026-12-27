@@ -7,7 +7,7 @@ use std::io;
 use super::denials::Origin;
 use super::session::Transaction;
 use super::{ClientId, Store};
-use crate::acl::{Denial, Reason};
+use crate::acl::{Denial, NO_DATABASE, Reason};
 use crate::command::Logged;
 use crate::command::ReplySize;
 use crate::command::table::{
@@ -229,6 +229,18 @@ impl Store {
     ) -> Result<(), Reply> {
         let user = self.sessions.get(&id).and_then(|s| s.user.clone());
         let user = user.unwrap_or_default();
+        let db = self.db_of(id);
+
+        if !conditions.is_empty() && !self.acl.allows_database(&user, db) {
+            let denial = Denial {
+                reason: Reason::Database,
+                object: db.to_string().into_bytes(),
+                message: NO_DATABASE.into(),
+            };
+            self.note_denial(id, user.as_bytes(), &denial, Origin::Client);
+            return Err(aborted(&denial.message));
+        }
+
         let mut keys = conditions.iter().map(|c| c.key);
 
         let Some(refused) = keys.find(|key| !self.acl.allows_key(&user, key)) else {

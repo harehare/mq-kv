@@ -2,9 +2,9 @@
 //! one it works on and knows of no more.
 
 use super::keys::{self, CopyArgs};
-use super::table::{Command, KeyCmd};
+use super::table::{Category, Command, ConnectionCmd, KeyCmd, Spec};
 use super::{Context, Error, Log, Result, run};
-use crate::db::{Bytes, Databases, DbIndex};
+use crate::db::{Bytes, Databases, DbIndex, DbSet};
 use crate::resp::Reply;
 
 /// Runs a command for a client that is in the database `at`. The number of
@@ -119,6 +119,33 @@ fn move_key(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[B
 
     log.verbatim(args);
     Ok(Reply::Int(1))
+}
+
+/// The databases that a command sent in database `at` reads or changes.
+pub fn reached(spec: &Spec, at: DbIndex, args: &[Bytes]) -> DbSet {
+    let here = DbSet::NONE.with(at);
+    // One that is no database is refused when the command runs.
+    let named = |from: usize, many: usize| {
+        let names = args.iter().skip(from).take(many);
+        names.filter_map(|n| DbIndex::parse(n)).collect::<DbSet>()
+    };
+
+    match spec.command {
+        Command::Connection(ConnectionCmd::Select) => named(1, 1),
+        Command::Keys(KeyCmd::Swapdb) => named(1, 2),
+        Command::Keys(KeyCmd::Flushall) => DbSet::ALL,
+        Command::Keys(KeyCmd::Move) => named(2, 1).with(at),
+        // Each `DB` there is, whichever of them the command goes by.
+        Command::Keys(KeyCmd::Copy) => args
+            .get(3..)
+            .unwrap_or_default()
+            .windows(2)
+            .filter(|pair| pair[0].eq_ignore_ascii_case(b"DB"))
+            .filter_map(|pair| DbIndex::parse(&pair[1]))
+            .fold(here, DbSet::with),
+        _ if matches!(spec.category, Category::Read | Category::Write) => here,
+        _ => DbSet::NONE,
+    }
 }
 
 /// `COPY source destination [DB db] [REPLACE]`

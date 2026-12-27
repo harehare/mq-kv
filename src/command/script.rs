@@ -15,7 +15,7 @@ use mq_lang::{HostFnResult, HostFunctionError, RuntimeValue, Shared};
 use super::table::{self, Category, Command, Spec};
 use super::{Context, Error, Log, Result, parse_int};
 use crate::acl::{Acl, Denial};
-use crate::db::{Bytes, Db};
+use crate::db::{Bytes, Db, DbIndex};
 use crate::resp::Reply;
 use crate::sandbox::Sandbox;
 
@@ -29,12 +29,22 @@ const RUNS_PER_ENGINE: usize = 32;
 /// The largest integer an mq number holds exactly.
 const MAX_EXACT: i64 = 1 << 53;
 
+/// Who runs a script, and where.
+pub struct Runner {
+    /// The rules of the user.
+    pub acl: Acl,
+    /// Its name.
+    pub name: String,
+    /// The database the script runs in.
+    pub db: DbIndex,
+}
+
 /// What a script may run: no more than whoever sent it could run directly,
 /// as things stand when it starts. The default allows everything.
 #[derive(Default)]
 pub struct Gate {
     /// The rules of the user running it, `None` for no rules.
-    pub user: Option<(Acl, String)>,
+    pub user: Option<Runner>,
     /// Why commands that read are refused, if they are.
     pub reads_refused: Option<String>,
     /// Why commands that write are refused, if they are.
@@ -51,8 +61,8 @@ impl Gate {
         args: &[Bytes],
         denied: &mut Option<Denial>,
     ) -> std::result::Result<(), String> {
-        if let Some((acl, name)) = &self.user {
-            acl.check(name, spec, args).map_err(|denial| {
+        if let Some(Runner { acl, name, db }) = &self.user {
+            acl.check(name, spec, *db, args).map_err(|denial| {
                 let message = denial.message.clone();
                 *denied = Some(denial);
                 message

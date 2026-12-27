@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::{ClientId, Store};
 use crate::command::Logged;
 use crate::command::table::{self, Category, Command, KeyCmd, MemoryCmd, Spec};
-use crate::db::Bytes;
+use crate::db::{Bytes, DbIndex, DbSet};
 use crate::dict::Dict;
 use crate::eviction::Rng;
 use crate::hash::Trusted;
@@ -57,7 +57,7 @@ pub(super) struct Tracking {
     /// Who may have each key, in order. Some may be gone, or have stopped.
     readers: Dict<Vec<ClientId>>,
     /// Keys changed since those broadcasting were last told, with who did it.
-    changed: HashMap<Bytes, Option<ClientId>>,
+    changed: HashMap<Bytes, (Option<ClientId>, DbSet)>,
     /// How many of the changes in the log have been told. In a transaction they
     /// stay there until its end, but a read counts from where it is.
     told: usize,
@@ -137,13 +137,19 @@ impl Tracking {
     }
 
     /// Keeps a change for those broadcasting.
-    fn note_change(&mut self, key: &[u8], by: Option<ClientId>) {
+    fn note_change(&mut self, db: DbIndex, key: &[u8], by: Option<ClientId>) {
         match self.changed.get_mut(key) {
-            // Changed by several, so that it is news for each.
-            Some(before) if *before != by => *before = None,
-            Some(_) => {}
+            Some((before, dbs)) => {
+                *dbs = dbs.with(db);
+
+                // Changed by several, so that it is news for each.
+                if *before != by {
+                    *before = None;
+                }
+            }
             None => {
-                self.changed.insert(key.to_vec(), by);
+                self.changed
+                    .insert(key.to_vec(), (by, DbSet::NONE.with(db)));
             }
         }
     }
@@ -545,9 +551,9 @@ impl Store {
             _ => {
                 let by = self.running;
 
-                for (_, key) in command.changed_keys(spec) {
+                for (db, key) in command.changed_keys(spec) {
                     if !self.tracking.broadcasting.is_empty() {
-                        self.tracking.note_change(key, by);
+                        self.tracking.note_change(db, key, by);
                     }
 
                     self.tell_readers(key, by);
@@ -600,11 +606,12 @@ impl Store {
             let user = self.sessions.get(&id).and_then(|s| s.user.as_deref());
             let user = user.unwrap_or_default();
 
-            let keys = changed.iter().filter(|(key, by)| {
-                !(tracker.no_loop && **by == Some(id))
+            let keys = changed.iter().filter(|(key, (by, dbs))| {
+                !(tracker.no_loop && *by == Some(id))
                     && prefixes.iter().any(|p| key.starts_with(p))
                     // It would otherwise learn the names of keys it may not read.
                     && self.acl.allows_key(user, key)
+                    && dbs.iter().any(|db| self.acl.allows_database(user, db))
             });
             let keys: Vec<Reply> = keys.map(|(key, _)| bulk(key)).collect();
 

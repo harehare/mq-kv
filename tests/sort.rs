@@ -13,7 +13,8 @@ fn args(line: &str) -> Vec<Vec<u8>> {
 fn allowed(acl: &Acl, line: &str) -> bool {
     let args = args(line);
     let spec = table::lookup(&args[0]).unwrap();
-    acl.check("u", spec, &args).is_ok()
+    acl.check("u", spec, mq_kv::db::DbIndex::FIRST, &args)
+        .is_ok()
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::time::Instant;
 use mio::Token;
 
 use super::wait::{Wait, Written};
-use crate::command::table::Spec;
+use crate::command::table::{Command, ConnectionCmd, Spec};
 use crate::db::{Bytes, DbIndex, now_ms};
 use crate::resp::{Args, Protocol, Reply};
 
@@ -37,6 +37,8 @@ pub(super) struct Transaction {
     pub queued: Vec<(Spec, Args)>,
     /// A command could not be queued, so `EXEC` must refuse.
     pub failed: bool,
+    /// The database that the commands queued so far lead to, if they select one.
+    pub db: Option<DbIndex>,
     /// The bytes of the queued arguments.
     bytes: usize,
 }
@@ -49,6 +51,10 @@ impl Transaction {
 
         if total > limit {
             return false;
+        }
+
+        if spec.command == Command::Connection(ConnectionCmd::Select) {
+            self.db = args.get(1).and_then(|n| DbIndex::parse(n)).or(self.db);
         }
 
         self.bytes = total;
