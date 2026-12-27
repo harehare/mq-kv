@@ -397,3 +397,13 @@ fn the_log_replays_to_the_same_data() {
     }
     assert!(failures.is_empty(), "seed {seed}: {failures:#?}");
 }
+
+#[test]
+fn what_is_loaded_is_not_taken_for_old() {
+    let mut dbs = Databases::default();
+    let args = [b"SET".to_vec(), b"k".to_vec(), b"v".to_vec()];
+    let logged = Logged::first(args.to_vec());
+    command::replay(&mut dbs, &mut Log::default(), &logged);
+    let access = dbs[DbIndex::FIRST].dict.peek(b"k").unwrap().access;
+    assert!(access.idle_seconds(mq_kv::db::now_ms()) < 60);
+}

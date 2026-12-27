@@ -1,6 +1,6 @@
 use mq_kv::command::{self, Context, Log};
-use mq_kv::db::Db;
-use mq_kv::eviction::{self, Policy};
+use mq_kv::db::{Databases, Db, DbIndex};
+use mq_kv::eviction::{Policy, Pool};
 use mq_kv::resp::Reply;
 
 struct Session {
@@ -22,6 +22,15 @@ impl Session {
         let args: Vec<Vec<u8>> = line.split(' ').map(|a| a.as_bytes().to_vec()).collect();
         let mut ctx = Context::new(&mut self.db, self.now, &mut self.log);
         command::execute(&mut ctx, &args)
+    }
+
+    /// What `pool` would evict next.
+    fn victim(&mut self, pool: &mut Pool, policy: Policy) -> Option<Vec<u8>> {
+        let mut dbs = Databases::default();
+        std::mem::swap(&mut dbs[DbIndex::FIRST], &mut self.db);
+        let victim = pool.victim(&mut dbs, policy, self.now);
+        std::mem::swap(&mut dbs[DbIndex::FIRST], &mut self.db);
+        victim.map(|(_, key)| key)
     }
 
     fn logged(&self) -> Vec<String> {
@@ -180,14 +189,15 @@ fn eviction_prefers_idle_and_rare_keys() {
         }
 
         let mut old = 0;
+        let mut pool = Pool::default();
 
         for _ in 0..50 {
-            let key = eviction::victim(&mut s.db, policy, s.now).unwrap();
+            let key = s.victim(&mut pool, policy).unwrap();
             old += usize::from(key.starts_with(b"old"));
             s.db.remove(&key);
         }
 
-        assert!(old >= 40, "{policy:?} evicted {old} old keys of 50");
+        assert!(old >= 48, "{policy:?} evicted {old} old keys of 50");
     }
 }
 
@@ -206,7 +216,9 @@ fn volatile_policies_only_take_keys_with_an_expiry() {
             s.run(&format!("SET temp{i} v EX 100"));
         }
 
-        while let Some(key) = eviction::victim(&mut s.db, policy, s.now) {
+        let mut pool = Pool::default();
+
+        while let Some(key) = s.victim(&mut pool, policy) {
             assert!(key.starts_with(b"temp"), "{policy:?}");
             s.db.remove(&key);
         }
@@ -215,7 +227,74 @@ fn volatile_policies_only_take_keys_with_an_expiry() {
     }
     let mut s = Session::new();
     s.run("SET k v");
-    assert_eq!(eviction::victim(&mut s.db, Policy::NoEviction, s.now), None);
+    let mut pool = Pool::default();
+    assert_eq!(s.victim(&mut pool, Policy::NoEviction), None);
+}
+
+#[test]
+fn what_was_used_since_it_was_seen_stays() {
+    let mut s = Session::new();
+    let mut pool = Pool::default();
+
+    for i in 0..40 {
+        s.run(&format!("SET k{i} v"));
+    }
+
+    s.now += 60_000;
+    let first = s.victim(&mut pool, Policy::AllKeysLru).unwrap();
+    s.db.remove(&first);
+
+    // All but one are used again, also those already in the pool.
+    let last = (0..40)
+        .map(|i| format!("k{i}"))
+        .find(|k| k.as_bytes() != first);
+    let last = last.unwrap();
+
+    for i in 0..40 {
+        if format!("k{i}") != last {
+            s.run(&format!("GET k{i}"));
+        }
+    }
+
+    let mut order = Vec::new();
+
+    while let Some(key) = s.victim(&mut pool, Policy::AllKeysLru) {
+        s.db.remove(&key);
+        order.push(key);
+    }
+
+    assert_eq!(order.len(), 39);
+    // Five draws at a time find it well before the end.
+    let place = order.iter().position(|k| k == last.as_bytes()).unwrap();
+    assert!(place < 30, "{place}");
+}
+
+#[test]
+fn writing_a_key_again_keeps_how_often_it_is_used() {
+    let mut s = Session::new();
+    s.run("SET k v");
+
+    for _ in 0..2000 {
+        s.run("GET k");
+    }
+
+    let Reply::Int(before) = s.run("OBJECT FREQ k") else {
+        panic!("no frequency");
+    };
+    assert!(before > 15, "{before}");
+
+    for write in ["SET k w", "SET k w EX 100", "MSET k x", "SETEX k 100 y"] {
+        s.run(write);
+        let Reply::Int(after) = s.run("OBJECT FREQ k") else {
+            panic!("no frequency");
+        };
+        assert!(after >= before, "{write}: {before} {after}");
+    }
+
+    // Another key by the same name starts anew.
+    s.run("DEL k");
+    s.run("SET k v");
+    assert_eq!(s.run("OBJECT FREQ k"), Reply::Int(5));
 }
 
 #[test]

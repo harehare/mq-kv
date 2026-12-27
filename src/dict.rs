@@ -370,11 +370,24 @@ impl<V> Dict<V> {
 
     /// Returns the previous value of `key`.
     pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
+        self.insert_over(key, value, |_, _| ())
+    }
+
+    /// Like `insert`, where `keep` first moves what is to be kept of the old
+    /// value, which it is given last, to the new one.
+    pub fn insert_over(
+        &mut self,
+        key: &[u8],
+        mut value: V,
+        keep: impl FnOnce(&mut V, &V),
+    ) -> Option<V> {
         self.rehash_step(1);
         let hash = hash(key);
 
         if let Some(entry) = self.find_mut(hash, key) {
-            return Some(std::mem::replace(entry.value_mut(), value));
+            let old = entry.value_mut();
+            keep(&mut value, old);
+            return Some(std::mem::replace(old, value));
         }
 
         if !self.is_rehashing() && self.used >= limit(self.table.len()) {

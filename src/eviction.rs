@@ -1,8 +1,12 @@
 //! Which key to drop when memory is full. Sampled, as Valkey does it.
 
-use crate::db::{Bytes, Db};
+use crate::db::{Bytes, Databases, Db, DbIndex, Object, now_ms};
 
 const SAMPLES: usize = 5;
+/// Keys kept from earlier samples, for the next time one has to go.
+const POOL: usize = 16;
+/// Longer names are not kept in between, as they would take memory themselves.
+const MAX_KEPT_NAME: usize = 256;
 /// New keys start here, so they are not the first to go.
 const LFU_START: u8 = 5;
 const LFU_LOG_FACTOR: u64 = 10;
@@ -103,82 +107,200 @@ pub struct Access {
     frequency: u8,
 }
 
+/// `now` in seconds. While a log is re-run, `now` is 0 so that nothing expires,
+/// but what is loaded is no older for that.
+fn seconds(now: u64) -> u32 {
+    let now = if now == 0 { now_ms() } else { now };
+    (now / 1000) as u32
+}
+
 impl Access {
     /// The record of a key just created.
     pub fn new(now: u64) -> Self {
         Self {
-            at: (now / 1000) as u32,
+            at: seconds(now),
             frequency: LFU_START,
         }
     }
 
-    fn decayed(self, now: u64) -> u8 {
-        let idle = ((now / 1000) as u32).saturating_sub(self.at) / 60;
+    fn decayed(self, seconds: u32) -> u8 {
+        let idle = seconds.saturating_sub(self.at) / 60;
         self.frequency
             .saturating_sub(u8::try_from(idle).unwrap_or(u8::MAX))
     }
 
     /// Whole seconds since the last use.
     pub fn idle_seconds(self, now: u64) -> u32 {
-        ((now / 1000) as u32).saturating_sub(self.at)
+        seconds(now).saturating_sub(self.at)
     }
 
     /// How often it is used: a logarithmic count, lower the longer it is idle.
     pub fn frequency(self, now: u64) -> u8 {
-        self.decayed(now)
+        self.decayed(seconds(now))
     }
 
     /// Records a use.
     pub fn touch(&mut self, now: u64, rng: &mut Rng) {
-        let mut frequency = self.decayed(now);
+        let at = seconds(now);
+        let mut frequency = self.decayed(at);
         let odds = u64::from(frequency.saturating_sub(LFU_START)) * LFU_LOG_FACTOR + 1;
 
         if rng.draw().is_multiple_of(odds) {
             frequency = frequency.saturating_add(1);
         }
 
-        *self = Self {
-            at: (now / 1000) as u32,
-            frequency,
-        };
+        *self = Self { at, frequency };
     }
 }
 
-/// The key to evict next, if the policy allows any.
-pub fn victim(db: &mut Db, policy: Policy, now: u64) -> Option<Bytes> {
-    if policy == Policy::NoEviction {
+/// How much rather `object`, which is at `key`, should go than others; `None`
+/// if it may not.
+fn rank(db: &Db, key: &[u8], object: &Object, policy: Policy, now: u64) -> Option<u64> {
+    let access = object.access;
+    // Only asked where it matters, as it is another search.
+    let expiry = policy.only_expiring().then(|| db.expiry(key));
+
+    if expiry == Some(None) {
         return None;
     }
 
-    let mut best: Option<(u64, Bytes)> = None;
+    match policy {
+        Policy::NoEviction => None,
+        Policy::AllKeysRandom | Policy::VolatileRandom => Some(0),
+        Policy::AllKeysLru | Policy::VolatileLru => Some(u64::from(u32::MAX - access.at)),
+        Policy::AllKeysLfu | Policy::VolatileLfu => {
+            Some(u64::from(u8::MAX - access.frequency(now)))
+        }
+        Policy::VolatileTtl => Some(u64::MAX - expiry??.get()),
+    }
+}
 
-    for _ in 0..SAMPLES {
-        let random = db.rng.draw();
+/// A key that the policy may take, picked by `random`.
+fn draw(db: &Db, policy: Policy, random: u64) -> Option<(&[u8], &Object)> {
+    if policy.only_expiring() {
+        let key = db.random_expiring(random)?;
+        Some((key, db.dict.peek(key)?))
+    } else {
+        db.dict.random_entry(random)
+    }
+}
 
-        let key = if policy.only_expiring() {
-            db.random_expiring(random)
-        } else {
-            db.dict.random(random)
-        };
+struct Candidate {
+    rank: u64,
+    db: DbIndex,
+    key: Bytes,
+}
 
-        let Some(key) = key.map(<[u8]>::to_vec) else {
-            break;
-        };
-        let object = db.dict.peek(&key)?;
+/// The best keys to evict among those seen so far, so that each sample adds to
+/// what the ones before it found.
+#[derive(Default)]
+pub struct Pool {
+    policy: Policy,
+    /// The best one last.
+    candidates: Vec<Candidate>,
+}
 
-        let rank = match policy {
-            Policy::AllKeysLru | Policy::VolatileLru => u64::from(u32::MAX - object.access.at),
-            Policy::AllKeysLfu | Policy::VolatileLfu => {
-                u64::from(u8::MAX - object.access.decayed(now))
+impl Pool {
+    /// The key to evict next, if the policy allows any.
+    pub fn victim(
+        &mut self,
+        dbs: &mut Databases,
+        policy: Policy,
+        now: u64,
+    ) -> Option<(DbIndex, Bytes)> {
+        match policy {
+            Policy::NoEviction => return None,
+            Policy::AllKeysRandom | Policy::VolatileRandom => return any(dbs, policy),
+            _ => {}
+        }
+
+        // Ranks of different policies do not compare.
+        if self.policy != policy {
+            self.policy = policy;
+            self.candidates.clear();
+        }
+
+        loop {
+            let mut found = false;
+
+            for at in DbIndex::all() {
+                found |= self.sample(&mut dbs[at], at, policy, now);
             }
-            Policy::VolatileTtl => u64::MAX - db.expiry(&key)?.get(),
-            _ => 0,
-        };
 
-        if best.as_ref().is_none_or(|(r, _)| rank > *r) {
-            best = Some((rank, key));
+            if !found {
+                return None;
+            }
+
+            while let Some(best) = self.candidates.pop() {
+                // It may have been used or removed since it was seen.
+                let db = &dbs[best.db];
+                let object = db.dict.peek(&best.key);
+
+                match object.and_then(|o| rank(db, &best.key, o, policy, now)) {
+                    Some(rank) if rank >= best.rank => return Some((best.db, best.key)),
+                    Some(rank) => self.offer(rank, best.db, &best.key),
+                    None => {}
+                }
+            }
         }
     }
 
-    best.map(|(_, key)| key)
+    /// Looks at a few keys of `db`; false if it has none to take.
+    fn sample(&mut self, db: &mut Db, at: DbIndex, policy: Policy, now: u64) -> bool {
+        if db.dict.is_empty() {
+            return false;
+        }
+
+        for _ in 0..SAMPLES {
+            let random = db.rng.draw();
+            let Some((key, object)) = draw(db, policy, random) else {
+                return false;
+            };
+
+            if let Some(rank) = rank(db, key, object, policy, now) {
+                self.offer(rank, at, key);
+            }
+        }
+
+        true
+    }
+
+    /// Takes a key in if it is better than the worst one, or there is room.
+    fn offer(&mut self, rank: u64, db: DbIndex, key: &[u8]) {
+        let full = self.candidates.len() >= POOL;
+
+        if full && self.candidates.first().is_some_and(|c| rank <= c.rank)
+            || self.candidates.iter().any(|c| c.db == db && c.key == key)
+        {
+            return;
+        }
+
+        if full {
+            self.candidates.remove(0);
+        }
+
+        let place = self.candidates.partition_point(|c| c.rank < rank);
+        let key = key.to_vec();
+        self.candidates.insert(place, Candidate { rank, db, key });
+    }
+
+    /// To be called when no more has to go for now.
+    pub fn rest(&mut self) {
+        self.candidates.retain(|c| c.key.len() <= MAX_KEPT_NAME);
+    }
+}
+
+/// Any key of the largest database that has one to take.
+fn any(dbs: &mut Databases, policy: Policy) -> Option<(DbIndex, Bytes)> {
+    let mut by_size: Vec<_> = dbs.iter().map(|(at, db)| (db.dict.len(), at)).collect();
+    by_size.sort_unstable_by(|a, b| b.cmp(a));
+
+    by_size
+        .into_iter()
+        .take_while(|&(len, _)| len > 0)
+        .find_map(|(_, at)| {
+            let random = dbs[at].rng.draw();
+            let (key, _) = draw(&dbs[at], policy, random)?;
+            Some((at, key.to_vec()))
+        })
 }

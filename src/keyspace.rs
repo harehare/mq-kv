@@ -6,13 +6,17 @@ use std::time::{Duration, Instant};
 use crate::dict::{self, Dict};
 use crate::expiry::Place;
 use crate::prefetch::prefetch;
-use crate::slot::{SLOT_BITS, SLOTS, Slot};
+use crate::slot::{SLOT_BITS, SLOTS, Slot, SlotCounts};
+
+/// Up to how many keys of a slot are counted through to find one.
+const FEW: usize = 32;
 
 /// Keys and values, grouped by hash slot.
 pub struct Keyspace<V> {
     /// Made at the first insert: an empty database takes next to nothing.
     slots: Vec<Dict<V>>,
     used: BTreeSet<Slot>,
+    counts: SlotCounts,
     rehashing: BTreeSet<Slot>,
     len: usize,
 }
@@ -22,6 +26,7 @@ impl<V> Default for Keyspace<V> {
         Self {
             slots: Vec::new(),
             used: BTreeSet::new(),
+            counts: SlotCounts::default(),
             rehashing: BTreeSet::new(),
             len: 0,
         }
@@ -44,11 +49,24 @@ impl<V> Keyspace<V> {
         self.slots.get(slot.index()).map_or(0, Dict::len)
     }
 
-    /// Some key, picked by `random`. Slots after a gap are favored.
+    /// Some key, picked by `random`, each as likely as any other.
     pub fn random(&self, random: u64) -> Option<&[u8]> {
-        let from = Slot::wrapping(random);
-        let slot = self.used.range(from..).next().or(self.used.first())?;
-        self.slots[slot.index()].random(random >> SLOT_BITS)
+        self.random_entry(random).map(|(key, _)| key)
+    }
+
+    /// Like `random`, with its value.
+    pub fn random_entry(&self, random: u64) -> Option<(&[u8], &V)> {
+        let nth = random.checked_rem(self.len as u64)?;
+        let (slot, nth) = self.counts.find(nth as usize);
+        let dict = &self.slots[slot.index()];
+
+        // Most slots hold so few that going through them is quickest.
+        if dict.len() <= FEW {
+            return dict.iter().nth(nth);
+        }
+
+        // Not the same draw again, which already chose the slot.
+        dict.fair_random(random.rotate_left(32))
     }
 
     /// What stands for `key` where its name is not kept.
@@ -132,6 +150,16 @@ impl<V> Keyspace<V> {
 
     /// Stores a value, returning the previous one.
     pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
+        self.insert_over(key, value, |_, _| ())
+    }
+
+    /// Like `Dict::insert_over`.
+    pub fn insert_over(
+        &mut self,
+        key: &[u8],
+        value: V,
+        keep: impl FnOnce(&mut V, &V),
+    ) -> Option<V> {
         let slot = Slot::of(key);
         if self.slots.is_empty() {
             self.slots.resize_with(SLOTS, Dict::new);
@@ -143,13 +171,17 @@ impl<V> Keyspace<V> {
             self.used.insert(slot);
         }
 
-        let old = dict.insert(key, value);
+        let old = dict.insert_over(key, value, keep);
 
         if dict.is_rehashing() {
             self.rehashing.insert(slot);
         }
 
-        self.len += usize::from(old.is_none());
+        if old.is_none() {
+            self.len += 1;
+            self.counts.add(slot);
+        }
+
         old
     }
 
@@ -163,6 +195,7 @@ impl<V> Keyspace<V> {
         let dict = self.slots.get_mut(slot.index())?;
         let value = dict.remove(key)?;
         self.len -= 1;
+        self.counts.take(slot);
 
         if dict.is_empty() {
             *dict = Dict::new();
@@ -216,6 +249,57 @@ impl<V> Keyspace<V> {
             }
 
             self.rehashing.remove(&slot);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eviction::Rng;
+    use crate::expiry::Expiries;
+    use crate::time::UnixMillis;
+    use std::collections::HashMap;
+
+    #[test]
+    fn each_key_is_as_likely_as_any_other() {
+        let mut rng = Rng::default();
+        // Slots with one key, gaps before them, and slots that hold many.
+        for (alone, together) in [(300, 0), (50, 150), (0, 200)] {
+            let (mut keys, mut expiries) = (Keyspace::default(), Expiries::default());
+
+            for i in 0..alone + together {
+                let tag = if i < alone { i } else { i % 2 };
+                let key = format!("{{{tag}}}{i}");
+                keys.insert(key.as_bytes(), ());
+                expiries.insert(keys.place(key.as_bytes()), UnixMillis::saturating(1));
+            }
+
+            let mut drawn: [HashMap<Vec<u8>, u32>; 2] = Default::default();
+            let count = keys.len();
+
+            for _ in 0..count * 200 {
+                let key = keys.random(rng.draw()).unwrap();
+                *drawn[0].entry(key.to_vec()).or_default() += 1;
+                let place = expiries.random(rng.draw()).unwrap();
+                let key = keys.name_of(place).unwrap();
+                *drawn[1].entry(key.to_vec()).or_default() += 1;
+            }
+
+            // 200 each, give or take what chance makes likely. The times are
+            // only about fair where a slot holds many.
+            let fair = 120..280;
+            let rough = if together > 0 { 40..500 } else { 120..280 };
+
+            for (times, wanted) in drawn.iter().zip([fair, rough]) {
+                assert_eq!(times.len(), count, "{alone} {together}");
+                assert!(
+                    times.values().all(|n| wanted.contains(n)),
+                    "{alone} {together} {:?} {:?}",
+                    times.values().min(),
+                    times.values().max()
+                );
+            }
         }
     }
 }

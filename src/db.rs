@@ -675,7 +675,13 @@ impl Db {
         }
 
         let access = Access::new(now);
-        self.dict.insert(key, Object { value, access });
+        let rng = &mut self.rng;
+        // How often a key is used is not forgotten when it is written again.
+        self.dict
+            .insert_over(key, Object { value, access }, |new, old| {
+                new.access = old.access;
+                new.access.touch(now, rng);
+            });
     }
 
     /// Deletes every key.

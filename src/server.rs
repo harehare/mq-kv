@@ -45,7 +45,7 @@ use crate::aof::{Aof, Position};
 use crate::backup::Backups;
 use crate::command::table::{self, Command, PubSubCmd};
 use crate::command::{Context, Log, Logged};
-use crate::db::{Bytes, Databases, DbIndex, now_ms};
+use crate::db::{Databases, DbIndex, now_ms};
 use crate::eviction::{self, Policy};
 use crate::hash::Trusted;
 use crate::memory;
@@ -197,6 +197,8 @@ pub struct Store {
     pub aof: Option<Aof>,
     /// Current settings.
     pub config: Config,
+    /// What may have to go next.
+    eviction: eviction::Pool,
     /// Users and their rules.
     pub acl: Acl,
     /// Backup state.
@@ -276,6 +278,7 @@ impl Store {
             dbs: Databases::default(),
             aof: None,
             config,
+            eviction: eviction::Pool::default(),
             acl,
             backups: Backups::default(),
             stats: Stats::new(),
@@ -375,10 +378,13 @@ impl Store {
             return true;
         };
 
+        let mut freed = false;
+
         while self.used_memory() > limit.get() {
             let now = now_ms();
 
-            let Some((db, key)) = self.victim(now) else {
+            let victim = self.eviction.victim(&mut self.dbs, self.config.policy, now);
+            let Some((db, key)) = victim else {
                 return false;
             };
 
@@ -388,21 +394,14 @@ impl Store {
             self.log
                 .removed(crate::command::EVICTED_EVENT, "evicted", &key);
             self.drain_log();
+            freed = true;
+        }
+
+        if freed {
+            self.eviction.rest();
         }
 
         true
-    }
-
-    /// The key to evict next, taken from the largest database that has one.
-    fn victim(&mut self, now: u64) -> Option<(DbIndex, Bytes)> {
-        let mut by_size: Vec<_> = self.dbs.iter().map(|(i, db)| (db.dict.len(), i)).collect();
-        by_size.sort_unstable_by(|a, b| b.cmp(a));
-        let policy = self.config.policy;
-
-        by_size
-            .into_iter()
-            .take_while(|&(len, _)| len > 0)
-            .find_map(|(_, i)| Some((i, eviction::victim(&mut self.dbs[i], policy, now)?)))
     }
 
     /// The database a client is in.

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use crate::prefetch::prefetch;
-use crate::slot::{SLOT_BITS, SLOTS, Slot};
+use crate::slot::{SLOTS, Slot, SlotCounts};
 use crate::time::UnixMillis;
 
 /// What stands for a key.
@@ -129,6 +129,24 @@ impl Times {
         }
     }
 
+    /// One of them, where `nth` is less than there are, and `random` picks it
+    /// where counting would take long.
+    fn pick(&self, nth: usize, random: u64) -> Option<NonZeroU64> {
+        // One found after a random hash is more likely the wider the gap before
+        // it; going on some steps evens that out.
+        const STEPS: usize = 16;
+
+        match self {
+            Self::Few(few) => few.get(nth).map(|&(hash, _)| hash),
+            Self::Many(many) if many.len() <= 4 * STEPS => many.keys().nth(nth).copied(),
+            Self::Many(many) => {
+                let from = NonZeroU64::new(random).unwrap_or(NonZeroU64::MIN);
+                let hashes = many.range(from..).chain(many.iter());
+                hashes.map(|(&hash, _)| hash).nth(nth % STEPS)
+            }
+        }
+    }
+
     /// Those from `hash` on.
     fn from(&self, hash: NonZeroU64) -> impl Iterator<Item = (NonZeroU64, UnixMillis)> {
         let (few, many) = match self {
@@ -146,6 +164,7 @@ pub struct Expiries {
     /// Made at the first insert.
     slots: Vec<Times>,
     used: BTreeSet<Slot>,
+    counts: SlotCounts,
     len: usize,
 }
 
@@ -182,7 +201,12 @@ impl Expiries {
         }
 
         let old = times.insert(place.hash, at);
-        self.len += usize::from(old.is_none());
+
+        if old.is_none() {
+            self.len += 1;
+            self.counts.add(place.slot);
+        }
+
         old
     }
 
@@ -191,6 +215,7 @@ impl Expiries {
         let times = self.slots.get_mut(place.slot.index())?;
         let old = times.remove(place.hash)?;
         self.len -= 1;
+        self.counts.take(place.slot);
 
         if times.is_empty() {
             self.used.remove(&place.slot);
@@ -199,15 +224,12 @@ impl Expiries {
         Some(old)
     }
 
-    /// Some key that expires, picked by `random`. Those after a gap are favored.
+    /// Some key that expires, picked by `random`, each about as likely.
     pub fn random(&self, random: u64) -> Option<Place> {
-        let slot = Slot::wrapping(random);
-        let slot = *self.used.range(slot..).next().or(self.used.first())?;
-        // The bits that chose the slot do not choose the hash too.
-        let hash = NonZeroU64::MIN.saturating_add(random >> SLOT_BITS << SLOT_BITS);
-        let times = &self.slots[slot.index()];
-        let next = times.from(hash).next();
-        let (hash, _) = next.or_else(|| times.from(NonZeroU64::MIN).next())?;
+        let nth = random.checked_rem(self.len as u64)?;
+        let (slot, nth) = self.counts.find(nth as usize);
+        // Not the same draw again, which already chose the slot.
+        let hash = self.slots[slot.index()].pick(nth, random.rotate_left(32))?;
         Some(Place { slot, hash })
     }
 
