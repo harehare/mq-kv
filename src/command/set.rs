@@ -239,11 +239,16 @@ pub(super) fn execute(ctx: &mut Context, command: SetCmd, args: &[Bytes]) -> Res
         (C::Smembers, [_, key]) => {
             Ok(typed!(ctx, key, Set).map_or(Reply::Array(Vec::new()), |s| bulks(s.iter())))
         }
-        (C::Sismember, [_, key, member]) => Ok(Reply::Int(
-            typed!(ctx, key, Set)
-                .is_some_and(|s| s.contains(member))
-                .into(),
-        )),
+        (C::Sismember, [_, key, member, options @ ..]) => {
+            // With `XX`, a missing set is told from one without the member.
+            let absent = match options {
+                [] => 0,
+                [word] if word.eq_ignore_ascii_case(b"XX") => -1,
+                _ => return Err(Error::Syntax),
+            };
+            let held = typed!(ctx, key, Set).map(|s| s.contains(member));
+            Ok(Reply::Int(held.map_or(absent, i64::from)))
+        }
         (C::Scard, [_, key]) => Ok(Reply::count(typed!(ctx, key, Set).map_or(0, |s| s.len()))),
         (C::Spop, [_, key, count @ ..]) => pop(ctx, key, count),
         (C::Sunion, [_, keys @ ..]) => Ok(bulks(combine(ctx, command, keys)?.iter())),

@@ -22,8 +22,16 @@ enum Test {
     Addr(Bytes),
     /// The server's end.
     Local(Bytes),
+    /// The client's end, without the port.
+    Ip(Bytes),
     User(Bytes),
     Name(Bytes),
+    Library(Bytes),
+    LibraryVersion(Bytes),
+    /// It has all of these.
+    Flags(Bytes),
+    /// It can be sent elsewhere, if that is asked for.
+    Redirects(bool),
     Kind(Kind),
     Db(DbIndex),
     /// Connected for at least this many milliseconds.
@@ -31,6 +39,9 @@ enum Test {
     /// Quiet for at least this many milliseconds.
     Idle(u64),
 }
+
+/// Every flag that Valkey has, also those that no client here ever has.
+const FLAGS: &[u8] = b"OSMPxbtRBdcuAUreThIiEHN";
 
 /// All of these must hold.
 pub(super) struct Filter {
@@ -48,6 +59,13 @@ fn seconds(what: &str, value: &[u8]) -> Result<u64, Reply> {
         Ok(n) if n > 0 => Ok(n.saturating_mul(1000)),
         _ => Err(error(format!("ERR {what} should be greater than 0"))),
     }
+}
+
+fn unknown(what: &str, given: &[u8]) -> Reply {
+    let given = String::from_utf8_lossy(given);
+    error(format!(
+        "ERR Unknown {what} found in the provided filter: {given}"
+    ))
 }
 
 impl Kind {
@@ -113,6 +131,23 @@ impl Filter {
                 b"ADDR" => Test::Addr(value.clone()),
                 b"LADDR" => Test::Local(value.clone()),
                 b"NAME" => Test::Name(value.clone()),
+                b"IP" => Test::Ip(value.clone()),
+                b"LIB-NAME" => Test::Library(value.clone()),
+                b"LIB-VER" => Test::LibraryVersion(value.clone()),
+                b"FLAGS" => {
+                    if !value.iter().all(|flag| FLAGS.contains(flag)) {
+                        return Err(unknown("flags", value));
+                    }
+
+                    Test::Flags(value.clone())
+                }
+                b"CAPA" => {
+                    if !value.iter().all(|&capability| capability == b'r') {
+                        return Err(unknown("capa", value));
+                    }
+
+                    Test::Redirects(!value.is_empty())
+                }
                 b"TYPE" => Test::Kind(Kind::parse(value)?),
                 b"USER" => {
                     let user = String::from_utf8_lossy(value);
@@ -162,6 +197,17 @@ impl Store {
             Test::Ids(ids) => i64::try_from(id.number()).is_ok_and(|id| ids.contains(&id)),
             Test::Addr(addr) => session.addr.as_bytes() == addr,
             Test::Local(addr) => session.local.as_bytes() == addr,
+            Test::Ip(ip) => {
+                let host = session.addr.rsplit_once(':').map_or("", |(host, _)| host);
+                host.trim_matches(['[', ']']).as_bytes() == ip
+            }
+            Test::Library(name) => session.library.as_bytes() == name,
+            Test::LibraryVersion(version) => session.library_version.as_bytes() == version,
+            Test::Flags(wanted) => {
+                let flags = self.flags(id, session);
+                wanted.iter().all(|flag| flags.as_bytes().contains(flag))
+            }
+            Test::Redirects(wanted) => !wanted || session.redirects,
             Test::Name(name) => session.name.as_bytes() == name,
             Test::User(user) => session.user.as_ref().is_some_and(|u| u.as_bytes() == user),
             Test::Kind(kind) => self.kind(id, session) == *kind,

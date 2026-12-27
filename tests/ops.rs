@@ -560,3 +560,50 @@ fn hits_and_misses_are_counted() {
     client.run("FLUSHALL");
     assert!(client.run("INFO stats").contains("keyspace_misses:1"));
 }
+
+#[test]
+fn connections_are_told_apart_by_state_and_library() {
+    let addr = start(Config::default);
+    let mut admin = Client::new(addr);
+    let mut others: Vec<_> = (0..4).map(|_| Client::new(addr)).collect();
+    others[0].run("CLIENT SETINFO LIB-NAME redis-py");
+    others[0].run("CLIENT SETINFO LIB-VER 8.2.1");
+    others[1].run("CLIENT CAPA redirect");
+    others[1].run("MULTI");
+    others[2].run("SUBSCRIBE c");
+    others[3].run("CLIENT TRACKING ON BCAST");
+    others[3].run("CLIENT NO-TOUCH ON");
+    others[3].run("CLIENT NO-EVICT ON");
+
+    for (filter, count) in [
+        ("LIB-NAME redis-py", 1),
+        ("NOT-LIB-NAME redis-py", 4),
+        ("LIB-VER 8.2.1", 1),
+        ("CAPA r", 1),
+        ("FLAGS x", 1),
+        ("FLAGS P", 1),
+        ("FLAGS tBeT", 1),
+        ("FLAGS tx", 0),
+        ("FLAGS N", 2),
+        ("NOT-FLAGS N", 3),
+        ("IP 127.0.0.1", 5),
+        ("NOT-IP 127.0.0.1", 0),
+    ] {
+        let list = admin.run(&format!("CLIENT LIST {filter}"));
+        assert_eq!(list.matches("id=").count(), count, "{filter}: {list}");
+    }
+
+    assert!(admin.run("CLIENT LIST FLAGS ?").starts_with("-ERR Unknown"));
+    // It would be kept for as long as the connection is open.
+    let long = "x".repeat(2000);
+    assert!(
+        admin
+            .run(&format!("CLIENT SETINFO LIB-NAME {long}"))
+            .starts_with('-')
+    );
+    assert!(
+        admin
+            .run(&format!("CLIENT SETNAME {long}"))
+            .starts_with('-')
+    );
+}

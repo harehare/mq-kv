@@ -514,7 +514,7 @@ commands! {
     }
     Transaction(TransactionCmd) {
         Multi = "MULTI": connection(1),
-        Exec = "EXEC": connection(1),
+        Exec = "EXEC": connection(-1),
         Discard = "DISCARD": connection(1),
         // Checked against the user's keys, unlike other connection commands.
         Watch = "WATCH": read(-2).keys(Keys::All),
@@ -528,7 +528,7 @@ commands! {
         Type = "TYPE": read(2),
         Dbsize = "DBSIZE": read(1).keys(Keys::None),
         Flushdb = "FLUSHDB": write(-1).keys(Keys::None).dangerous(),
-        Move = "MOVE": write(3),
+        Move = "MOVE": write(-3),
         Swapdb = "SWAPDB": write(3).keys(Keys::None).dangerous(),
         Flushall = "FLUSHALL": write(-1).keys(Keys::None).dangerous(),
         Keys = "KEYS": read(2).keys(Keys::None).dangerous(),
@@ -653,7 +653,7 @@ commands! {
         Srem = "SREM": write(-3),
         Spop = "SPOP": write(-2),
         Smembers = "SMEMBERS": read(2),
-        Sismember = "SISMEMBER": read(3),
+        Sismember = "SISMEMBER": read(-3),
         Scard = "SCARD": read(2),
         Sinter = "SINTER": read(-2).keys(Keys::All),
         Sunion = "SUNION": read(-2).keys(Keys::All),

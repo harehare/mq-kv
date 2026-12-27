@@ -123,6 +123,16 @@ impl Access {
         }
     }
 
+    /// The record of a key that comes from elsewhere, with what is known of its
+    /// use there: the seconds since the last one, and how often.
+    pub fn restored(now: u64, idle: Option<u64>, frequency: Option<u8>) -> Self {
+        let mut access = Self::new(now);
+        let idle = u32::try_from(idle.unwrap_or(0)).unwrap_or(u32::MAX);
+        access.at = access.at.saturating_sub(idle);
+        access.frequency = frequency.unwrap_or(access.frequency);
+        access
+    }
+
     fn decayed(self, seconds: u32) -> u8 {
         let idle = seconds.saturating_sub(self.at) / 60;
         self.frequency

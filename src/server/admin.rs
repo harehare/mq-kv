@@ -69,6 +69,13 @@ impl Store {
             ServerCmd::Save => self.save(),
             // One is never put off, so `SCHEDULE` changes nothing.
             ServerCmd::Bgsave => match args.get(1) {
+                Some(word) if word.eq_ignore_ascii_case(b"CANCEL") => {
+                    error(if self.backups.is_running() {
+                        "ERR a save that is running cannot be cancelled"
+                    } else {
+                        "ERR Background saving is currently not in progress or scheduled"
+                    })
+                }
                 Some(word) if !word.eq_ignore_ascii_case(b"SCHEDULE") => error("ERR syntax error"),
                 _ => self.background_save(),
             },

@@ -105,6 +105,19 @@ impl Tracking {
         self.clients.is_empty()
     }
 
+    /// Its flags of `CLIENT LIST`.
+    pub fn flags(&self, id: ClientId) -> &'static str {
+        match self.clients.get(&id) {
+            None => "",
+            Some(tracker) => match (&tracker.mode, tracker.broken) {
+                (Mode::Reads { .. }, false) => "t",
+                (Mode::Reads { .. }, true) => "tR",
+                (Mode::Broadcast(_), false) => "tB",
+                (Mode::Broadcast(_), true) => "tRB",
+            },
+        }
+    }
+
     pub fn clients(&self) -> usize {
         self.clients.len()
     }

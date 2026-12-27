@@ -86,10 +86,15 @@ fn expire(dbs: &mut Databases, db: DbIndex, now: u64, log: &mut Log, key: &[u8])
     Context::new(&mut dbs[db], now, log).expire_if_due(key);
 }
 
-/// `MOVE key db`
+/// `MOVE key db [REPLACE]`
 fn move_key(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[Bytes]) -> Result {
-    let [_, key, to] = args else {
+    let [_, key, to, options @ ..] = args else {
         return Err(Error::Arity);
+    };
+    let replace = match options {
+        [] => false,
+        [word] if word.eq_ignore_ascii_case(b"REPLACE") => true,
+        _ => return Err(Error::Syntax),
     };
     let to = database(to)?;
 
@@ -102,7 +107,7 @@ fn move_key(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[B
     expire(dbs, to, now, log, key);
     expire(dbs, at, now, log, key);
 
-    if dbs[to].value(key).is_some() {
+    if !replace && dbs[to].value(key).is_some() {
         return Ok(Reply::Int(0));
     }
 

@@ -39,6 +39,30 @@ pub(super) fn by_score(
     Ok(Reply::Array(items))
 }
 
+/// Runs `read` with `options` but for `XX`, with which a missing set is told
+/// from one that has nothing in the range.
+pub(super) fn if_there(
+    ctx: &mut Context,
+    key: &[u8],
+    options: &[Bytes],
+    read: impl FnOnce(&mut Context, &[Bytes]) -> Result,
+) -> Result {
+    let is_xx = |word: &Bytes| word.eq_ignore_ascii_case(b"XX");
+
+    if !options.iter().any(is_xx) {
+        return read(ctx, options);
+    }
+
+    let rest: Vec<Bytes> = options.iter().filter(|w| !is_xx(w)).cloned().collect();
+    let found = read(ctx, &rest)?;
+
+    Ok(if ctx.db.value(key).is_some() {
+        found
+    } else {
+        Reply::NullArray
+    })
+}
+
 /// A lexical limit: `[a`, `(a`, `-` or `+`. The outer `None` is `+` as a
 /// lower limit or `-` as an upper one, which nothing satisfies.
 pub(super) fn lex_bound(

@@ -4,14 +4,16 @@
 
 use std::io;
 
+use super::denials::Origin;
 use super::session::Transaction;
 use super::{ClientId, Store};
+use crate::acl::{Denial, Reason};
 use crate::command::Logged;
 use crate::command::ReplySize;
 use crate::command::table::{
     self, Command, ConnectionCmd, KeyCmd, MemoryCmd, PubSubCmd, ServerCmd, Spec, TransactionCmd,
 };
-use crate::db::{Bytes, DbIndex, now_ms};
+use crate::db::{Bytes, DbIndex, Value, now_ms};
 use crate::resp::{self, Args, Reply};
 
 /// The most bytes of commands a transaction holds.
@@ -59,6 +61,67 @@ fn queueable(command: Command) -> bool {
         | Command::Memory(_)
         | Command::Script(_) => true,
     }
+}
+
+/// What must hold of a key for `EXEC` to run anything.
+#[derive(Clone, Copy)]
+enum Wanted<'a> {
+    Missing,
+    Present,
+    Equal(&'a [u8]),
+    /// Or missing.
+    Different(&'a [u8]),
+}
+
+struct Condition<'a> {
+    key: &'a [u8],
+    wanted: Wanted<'a>,
+}
+
+impl<'a> Condition<'a> {
+    /// Reads `EXEC [NX key|XX key|IFEQ key value|IFNE key value]...`, or gives
+    /// `None` if that is not what it is.
+    fn parse_all(mut args: &'a [Bytes]) -> Option<Vec<Self>> {
+        let mut conditions = Vec::new();
+
+        while let [word, key, rest @ ..] = args {
+            let (wanted, rest) = match (word.to_ascii_uppercase().as_slice(), rest) {
+                (b"NX", rest) => (Wanted::Missing, rest),
+                (b"XX", rest) => (Wanted::Present, rest),
+                (b"IFEQ", [value, rest @ ..]) => (Wanted::Equal(value), rest),
+                (b"IFNE", [value, rest @ ..]) => (Wanted::Different(value), rest),
+                _ => return None,
+            };
+            conditions.push(Self { key, wanted });
+            args = rest;
+        }
+
+        args.is_empty().then_some(conditions)
+    }
+
+    /// Whether it holds of what is at the key.
+    fn holds(&self, value: Option<&Value>) -> Result<bool, Reply> {
+        let same = |wanted: &[u8]| match value {
+            None => Ok(false),
+            Some(Value::Str(held)) => Ok(**held == *wanted),
+            Some(_) => Err(aborted(
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+            )),
+        };
+
+        match self.wanted {
+            Wanted::Missing => Ok(value.is_none()),
+            Wanted::Present => Ok(value.is_some()),
+            Wanted::Equal(wanted) => same(wanted),
+            Wanted::Different(unwanted) => same(unwanted).map(|same| !same),
+        }
+    }
+}
+
+fn aborted(why: &str) -> Reply {
+    error(&format!(
+        "EXECABORT Transaction discarded because of: {why}"
+    ))
 }
 
 impl Store {
@@ -151,13 +214,52 @@ impl Store {
 
                 Reply::ok()
             }
-            TransactionCmd::Exec => return self.exec(id).map(Some),
+            TransactionCmd::Exec => return self.exec(id, &args[1..]).map(Some),
         };
 
         Ok(Some(reply))
     }
 
-    fn exec(&mut self, id: ClientId) -> io::Result<Reply> {
+    /// Refuses conditions on keys that the user may not read, as what `EXEC`
+    /// does would tell of them.
+    fn check_condition_keys(
+        &mut self,
+        id: ClientId,
+        conditions: &[Condition<'_>],
+    ) -> Result<(), Reply> {
+        let user = self.sessions.get(&id).and_then(|s| s.user.clone());
+        let user = user.unwrap_or_default();
+        let mut keys = conditions.iter().map(|c| c.key);
+
+        let Some(refused) = keys.find(|key| !self.acl.allows_key(&user, key)) else {
+            return Ok(());
+        };
+
+        let denial = Denial {
+            reason: Reason::Key,
+            object: refused.to_vec(),
+            message: "NOPERM No permissions to access a key".into(),
+        };
+        self.note_denial(id, user.as_bytes(), &denial, Origin::Client);
+        Err(aborted(&denial.message))
+    }
+
+    /// Whether all hold. Asking does not count as a use of the keys.
+    fn all_hold(&mut self, id: ClientId, conditions: &[Condition<'_>]) -> Result<bool, Reply> {
+        let db = self.db_of(id);
+
+        for condition in conditions {
+            self.expire_now(db, &[condition.key.to_vec()]);
+
+            if !condition.holds(self.dbs[db].value(condition.key))? {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn exec(&mut self, id: ClientId, conditions: &[Bytes]) -> io::Result<Reply> {
         let Some(session) = self.sessions.get_mut(&id) else {
             return Ok(error("ERR no session"));
         };
@@ -165,6 +267,13 @@ impl Store {
         let Some(transaction) = session.transaction.take() else {
             return Ok(error("ERR EXEC without MULTI"));
         };
+
+        let conditions = Condition::parse_all(conditions);
+
+        if let Err(refused) = self.check_condition_keys(id, conditions.as_deref().unwrap_or(&[])) {
+            self.unwatch(id);
+            return Ok(refused);
+        }
 
         if transaction.failed {
             self.unwatch(id);
@@ -188,6 +297,16 @@ impl Store {
 
         if changed {
             return Ok(Reply::NullArray);
+        }
+
+        let Some(conditions) = conditions else {
+            return Ok(aborted("invalid check condition syntax"));
+        };
+
+        match self.all_hold(id, &conditions) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Reply::NullArray),
+            Err(refused) => return Ok(refused),
         }
 
         self.in_exec = true;

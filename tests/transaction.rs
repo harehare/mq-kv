@@ -159,3 +159,54 @@ fn watch_does_not_mind_a_key_being_copied() {
         }
     }
 }
+
+#[test]
+fn exec_runs_only_if_its_conditions_hold() {
+    let addr = start(Config::default);
+    let (mut client, mut other) = (Client::new(addr), Client::new(addr));
+    client.run("SET a 1");
+    client.run("SET b secret");
+    client.run("RPUSH l x");
+
+    for (condition, runs) in [
+        ("XX a", true),
+        ("NX a", false),
+        ("NX none", true),
+        ("IFEQ a 1", true),
+        ("IFEQ a 2", false),
+        ("IFEQ none 1", false),
+        ("IFNE none 1", true),
+        ("IFNE a 1", false),
+        ("XX a IFEQ a 1 NX none", true),
+        ("XX a IFEQ a 2 NX none", false),
+    ] {
+        client.run("MULTI");
+        client.run("INCR runs");
+        let reply = client.run(&format!("EXEC {condition}"));
+        assert_eq!(reply != "*-1", runs, "{condition}: {reply}");
+    }
+
+    assert_eq!(client.run("GET runs"), "5");
+
+    // What is not a condition, or cannot be asked, ends the transaction too.
+    for condition in ["FOO", "IFEQ a", "XX a b", "XX", "IFEQ l 1"] {
+        client.run("MULTI");
+        client.run("INCR runs");
+        let reply = client.run(&format!("EXEC {condition}"));
+        assert!(reply.starts_with("-EXECABORT"), "{condition}: {reply}");
+        assert!(client.run("DISCARD").starts_with("-ERR"));
+    }
+
+    // Nothing is told of keys that the user may not read.
+    client.run("ACL SETUSER some on >pw ~a* +@all");
+    other.run("AUTH some pw");
+
+    for condition in ["IFEQ b secret", "IFEQ b wrong", "XX a NX none"] {
+        other.run("MULTI");
+        let reply = other.run(&format!("EXEC {condition}"));
+        assert!(reply.contains("NOPERM"), "{condition}: {reply}");
+    }
+
+    assert!(client.run("ACL LOG").contains("object b username some"));
+    assert_eq!(client.run("GET runs"), "5");
+}

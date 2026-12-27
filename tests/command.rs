@@ -640,3 +640,36 @@ fn an_option_said_twice_is_taken_as_valkey_takes_it() {
         Reply::Array(vec![bulk("0"), array(&["f"])])
     );
 }
+
+#[test]
+fn a_missing_key_is_told_from_an_empty_result() {
+    let mut s = Session::new();
+    s.run("SADD s a");
+    s.run("ZADD z 1 a");
+
+    for (command, reply) in [
+        ("SISMEMBER s a XX", Reply::Int(1)),
+        ("SISMEMBER s b XX", Reply::Int(0)),
+        ("SISMEMBER none b XX", Reply::Int(-1)),
+        ("SISMEMBER none b", Reply::Int(0)),
+        ("ZRANGE z 5 9 XX", Reply::Array(vec![])),
+        ("ZRANGE none 5 9 XX", Reply::NullArray),
+        ("ZRANGE none 5 9", Reply::Array(vec![])),
+        ("ZREVRANGE none 0 1 XX WITHSCORES", Reply::NullArray),
+        ("ZRANGEBYSCORE none 0 1 LIMIT 0 1 XX", Reply::NullArray),
+        ("ZREVRANGEBYLEX z + - XX", Reply::Array(vec![bulk("a")])),
+        ("SET k 1 IFNE 5", Reply::ok()),
+        ("SET k 2 IFNE 1", Reply::Null),
+        ("SET k 2 IFNE 5 GET", bulk("1")),
+        ("SET k 3 IFNE 2 GET", bulk("2")),
+        ("GET k", bulk("2")),
+        ("HSETEX h XX FIELDS 1 f v", Reply::Int(0)),
+        ("HSETEX h NX FIELDS 1 f v", Reply::Int(1)),
+        ("HSETEX h NX FIELDS 1 g v", Reply::Int(0)),
+    ] {
+        assert_eq!(s.run(command), reply, "{command}");
+    }
+
+    assert!(is_error(s.run("ZRANGESTORE d z 0 1 XX"), "ERR"));
+    assert!(is_error(s.run("ZREVRANGE z 0 1 REV"), "ERR"));
+}

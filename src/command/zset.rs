@@ -14,7 +14,7 @@ mod combine;
 mod range;
 
 use combine::{Combine, combined, intersection_size, store};
-use range::{by_lex, by_score, ranged, select, store_range};
+use range::{by_lex, by_score, if_there, ranged, select, store_range};
 
 /// Spells a score as Valkey does.
 fn format_score(score: f64) -> String {
@@ -385,11 +385,17 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
                 typed!(ctx, key, ZSet).and_then(|z| Some((z.rank(member)?, z.score(member)?)));
             Ok(rank_reply(found, with_score))
         }
-        (C::Zrange, [_, key, start, stop, options @ ..]) => ranged(ctx, key, start, stop, options),
+        (C::Zrange, [_, key, start, stop, options @ ..]) => {
+            if_there(ctx, key, options, |ctx, options| {
+                ranged(ctx, key, start, stop, options)
+            })
+        }
         (C::Zrevrangebyscore, [_, key, max, min, options @ ..]) => {
-            let mut all = vec![b"BYSCORE".to_vec(), b"REV".to_vec()];
-            all.extend_from_slice(options);
-            ranged(ctx, key, max, min, &all)
+            if_there(ctx, key, options, |ctx, options| {
+                let mut all = vec![b"BYSCORE".to_vec(), b"REV".to_vec()];
+                all.extend_from_slice(options);
+                ranged(ctx, key, max, min, &all)
+            })
         }
         (C::Zunion, [_, rest @ ..]) => combined(ctx, Combine::Union, rest),
         (C::Zinter, [_, rest @ ..]) => combined(ctx, Combine::Inter, rest),
@@ -397,25 +403,19 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zunionstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Union, to, rest),
         (C::Zinterstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Inter, to, rest),
         (C::Zdiffstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Diff, to, rest),
-        (C::Zrevrange, [_, key, start, stop, option @ ..]) if option.len() <= 1 => {
-            let with_scores = match option.first() {
-                Some(o) if o.eq_ignore_ascii_case(b"WITHSCORES") => true,
-                Some(_) => return Err(Error::Syntax),
-                None => false,
-            };
-
-            let (start, stop) = (parse_int(start)?, parse_int(stop)?);
-            let mut items = Vec::new();
-
-            if let Some(z) = typed!(ctx, key, ZSet) {
-                let (skip, take) = range(start, stop, z.len());
-
-                for (member, score) in z.range(z.len() - skip - take, take).rev() {
-                    member_reply(&mut items, member, score, with_scores);
+        (C::Zrevrange, [_, key, start, stop, options @ ..]) => {
+            if_there(ctx, key, options, |ctx, options| {
+                if !options
+                    .iter()
+                    .all(|o| o.eq_ignore_ascii_case(b"WITHSCORES"))
+                {
+                    return Err(Error::Syntax);
                 }
-            }
 
-            Ok(Reply::Array(items))
+                let mut all = vec![b"REV".to_vec()];
+                all.extend_from_slice(options);
+                ranged(ctx, key, start, stop, &all)
+            })
         }
         (C::Zrevrank, [_, key, member, option @ ..]) if option.len() <= 1 => {
             let with_score = with_score(option)?;
@@ -446,10 +446,14 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zrandmember, [_, key, options @ ..]) => random_member(ctx, key, options),
         (C::Zrangestore, _) => store_range(ctx, args),
         (C::Zrangebylex, [_, key, min, max, limit @ ..]) => {
-            by_lex(ctx, key, min, max, limit, false)
+            if_there(ctx, key, limit, |ctx, limit| {
+                by_lex(ctx, key, min, max, limit, false)
+            })
         }
         (C::Zrevrangebylex, [_, key, max, min, limit @ ..]) => {
-            by_lex(ctx, key, max, min, limit, true)
+            if_there(ctx, key, limit, |ctx, limit| {
+                by_lex(ctx, key, max, min, limit, true)
+            })
         }
         (C::Zlexcount, [_, key, min, max]) => {
             let (found, _) = select(ctx, key, min, max, &[b"BYLEX".to_vec()])?;
@@ -501,7 +505,9 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
             Ok(Reply::count(count))
         }
         (C::Zrangebyscore, [_, key, min, max, options @ ..]) => {
-            by_score(ctx, key, min, max, options)
+            if_there(ctx, key, options, |ctx, options| {
+                by_score(ctx, key, min, max, options)
+            })
         }
         (C::Zpopmin, [_, key, count @ ..]) => pop(ctx, key, count, End::Lowest),
         (C::Zpopmax, [_, key, count @ ..]) => pop(ctx, key, count, End::Highest),

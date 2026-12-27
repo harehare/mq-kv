@@ -147,11 +147,13 @@ fn time(ctx: &Context, name: &[u8], value: &[u8]) -> std::result::Result<UnixMil
         .ok_or(Error::Other("ERR invalid expire time"))
 }
 
-/// `HSETEX key [FNX|FXX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL] FIELDS n field
+/// `HSETEX key [NX|XX] [FNX|FXX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL] FIELDS n field
 /// value...`. 1 if the fields were set, 0 if the condition stopped it.
 fn set_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
     let (mut options, fields) = split_fields(rest)?;
     let (mut none_exist, mut all_exist, mut keep, mut at) = (false, false, false, None);
+    // Whether the key itself must be there.
+    let mut there = None;
 
     while let [option, tail @ ..] = options {
         options = tail;
@@ -160,6 +162,13 @@ fn set_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
             b"FNX" => none_exist = true,
             b"FXX" => all_exist = true,
             b"KEEPTTL" => keep = true,
+            word @ (b"NX" | b"XX") => {
+                let wanted = word == b"XX";
+
+                if there.replace(wanted).is_some_and(|before| before != wanted) {
+                    return Err(Error::Syntax);
+                }
+            }
             _ => {
                 let (value, tail) = options.split_first().ok_or(Error::Syntax)?;
 
@@ -188,6 +197,11 @@ fn set_with_expiry(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
     };
     let names: Vec<Bytes> = pairs.iter().step_by(2).cloned().collect();
     let existing = typed!(ctx, key, Hash);
+
+    if there.is_some_and(|wanted| wanted != existing.is_some()) {
+        return Ok(Reply::Int(0));
+    }
+
     let holds = |f: &Bytes| existing.as_ref().is_some_and(|h| h.contains_key(f));
 
     if (none_exist && names.iter().any(holds)) || (all_exist && !names.iter().all(holds)) {

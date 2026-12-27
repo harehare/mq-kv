@@ -9,6 +9,7 @@ use super::table::{SetCmd, StreamCmd, StringCmd, ZSetCmd};
 use super::{Context, Error, GENERIC_EVENT, Log, Result, UnixMillis, parse_int};
 use crate::aof::{Sink, write_value};
 use crate::db::{Bytes, Db, DbIndex, Value};
+use crate::eviction::Access;
 use crate::resp::{self, Reply};
 
 const MAGIC: &[u8] = b"MQKV\x01";
@@ -113,17 +114,24 @@ pub(super) fn restore(ctx: &mut Context, args: &[Bytes]) -> Result {
         return Err(Error::Arity);
     };
     let (mut replace, mut absolute) = (false, false);
+    let (mut idle, mut frequency) = (None, None);
     let mut options = options.iter();
 
     while let Some(option) = options.next() {
         match option.to_ascii_uppercase().as_slice() {
             b"REPLACE" => replace = true,
             b"ABSTTL" => absolute = true,
-            // For eviction, which starts over here.
-            b"IDLETIME" | b"FREQ" => {
-                if parse_int(options.next().ok_or(Error::Syntax)?)? < 0 {
-                    return Err(Error::Syntax);
-                }
+            b"IDLETIME" if frequency.is_none() => {
+                let seconds = parse_int(options.next().ok_or(Error::Syntax)?)?;
+                let seconds = u64::try_from(seconds)
+                    .map_err(|_| Error::Other("ERR Invalid IDLETIME value, must be >= 0"))?;
+                idle = Some(seconds);
+            }
+            b"FREQ" if idle.is_none() => {
+                let count = parse_int(options.next().ok_or(Error::Syntax)?)?;
+                let count = u8::try_from(count)
+                    .map_err(|_| Error::Other("ERR Invalid FREQ value, must be >= 0 and <= 255"))?;
+                frequency = Some(count);
             }
             _ => return Err(Error::Syntax),
         }
@@ -163,6 +171,10 @@ pub(super) fn restore(ctx: &mut Context, args: &[Bytes]) -> Result {
     }
 
     ctx.db.set_until(key, value, at, ctx.now);
+
+    if let Some(object) = ctx.db.dict.get_mut(key) {
+        object.access = Access::restored(ctx.now, idle, frequency);
+    }
 
     // With the time itself, as a replay comes later.
     ctx.record(&[

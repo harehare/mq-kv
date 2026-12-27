@@ -113,6 +113,13 @@ pub(super) struct Session {
     /// The database it has selected.
     pub db: DbIndex,
     pub name: String,
+    /// What the client's library says of itself.
+    pub library: String,
+    pub library_version: String,
+    /// It said that it can be sent elsewhere.
+    pub redirects: bool,
+    /// `CLIENT NO-EVICT`, which is only shown: none is closed to save memory.
+    pub spared: bool,
     /// `None` until authenticated.
     pub user: Option<String>,
     pub created: u64,
@@ -143,6 +150,10 @@ impl Session {
             local,
             db: DbIndex::FIRST,
             name: String::new(),
+            library: String::new(),
+            library_version: String::new(),
+            redirects: false,
+            spared: false,
             user,
             created: now,
             active: now,

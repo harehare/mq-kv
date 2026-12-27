@@ -259,6 +259,8 @@ enum Condition {
     IfMissing,
     IfPresent,
     IfEqual(Bytes),
+    /// Also if it is missing.
+    IfDifferent(Bytes),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -268,7 +270,7 @@ enum Expiry {
     At(UnixMillis),
 }
 
-/// `SET key value [NX|XX|IFEQ old] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
+/// `SET key value [NX|XX|IFEQ old|IFNE old] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
 struct SetOptions {
     condition: Condition,
     expiry: Expiry,
@@ -299,6 +301,11 @@ impl SetOptions {
                 b"IFEQ" if !matches!(parsed.condition, Condition::IfEqual(_)) => {
                     let expected = options.next().ok_or(Error::Syntax)?;
                     parsed.set_condition(Condition::IfEqual(expected.clone()))?;
+                    continue;
+                }
+                b"IFNE" if parsed.condition == Condition::Always => {
+                    let unwanted = options.next().ok_or(Error::Syntax)?;
+                    parsed.set_condition(Condition::IfDifferent(unwanted.clone()))?;
                     continue;
                 }
                 b"GET" => {
@@ -383,7 +390,12 @@ fn set_many(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Result {
     let (pairs, options) = rest.split_at(length);
     let options = SetOptions::parse(options, ctx.now)?;
 
-    if options.return_old || matches!(options.condition, Condition::IfEqual(_)) {
+    if options.return_old
+        || matches!(
+            options.condition,
+            Condition::IfEqual(_) | Condition::IfDifferent(_)
+        )
+    {
         return Err(Error::Syntax);
     }
 
@@ -438,6 +450,10 @@ fn write(ctx: &mut Context, key: &Bytes, value: &Bytes, options: SetOptions) -> 
         Condition::IfEqual(expected) => match &old {
             Some(old) => !matches!(old, Reply::Bulk(v) if *v == **expected),
             None => typed!(ctx, key, Str).is_none_or(|v| **v != **expected),
+        },
+        Condition::IfDifferent(unwanted) => match &old {
+            Some(old) => matches!(old, Reply::Bulk(v) if *v == **unwanted),
+            None => typed!(ctx, key, Str).is_some_and(|v| **v == **unwanted),
         },
     };
 
