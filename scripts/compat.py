@@ -636,6 +636,35 @@ ACL SETUSER du AllDbs
 ACL DRYRUN du FLUSHALL
 ACL LIST
 ACL DELUSER du
+ACL SETUSER su off reset ~* &* +CONFIG|get +client|list +xinfo -xinfo|groups
+ACL LIST
+ACL DRYRUN su CONFIG GET x
+ACL DRYRUN su config set x y
+ACL DRYRUN su CLIENT LIST
+ACL DRYRUN su CLIENT KILL x
+ACL DRYRUN su XINFO STREAM k
+ACL DRYRUN su XINFO GROUPS k
+ACL DRYRUN su SLOWLOG GET
+ACL DRYRUN su XGROUP CREATE k g 0
+ACL SETUSER su +config
+ACL SETUSER su -config|set
+ACL LIST
+ACL SETUSER su +@all -config|resetstat
+ACL DRYRUN su CONFIG RESETSTAT
+ACL LIST
+ACL SETUSER su +config|nope
+ACL SETUSER su -config|nope
+ACL SETUSER su +config|get|x
+ACL SETUSER su +nope|get
+ACL SETUSER su -get|x
+ACL SETUSER su -@admin +config|get
+ACL DRYRUN su CONFIG GET x
+ACL DRYRUN su CONFIG SET x y
+ACL SETUSER su -ping
+ACL DRYRUN su PING
+ACL DELUSER su
+COMMAND LIST FILTERBY PATTERN xinfo|g*
+COMMAND LIST FILTERBY PATTERN pubsub|num*
 ACL SETUSER cu off reset ~* +@string -@write +@geo
 ACL DRYRUN cu GET a
 ACL DRYRUN cu SET a 1

@@ -247,9 +247,18 @@ impl Store {
         spec: &Spec,
         args: &[Bytes],
     ) -> Result<(), Reply> {
-        let selects = spec.command == Command::Connection(ConnectionCmd::Select);
+        // How someone becomes a user, or leaves, needs none.
+        let open = matches!(
+            spec.command,
+            Command::Connection(
+                ConnectionCmd::Auth
+                    | ConnectionCmd::Hello
+                    | ConnectionCmd::Quit
+                    | ConnectionCmd::Reset
+            )
+        );
 
-        if spec.category != Category::Connection || spec.command.is_watch() || selects {
+        if !open {
             let at = self.db_ahead(id);
             let user = self.sessions.get(&id).and_then(|s| s.user.as_deref());
             let user = user.unwrap_or_default();

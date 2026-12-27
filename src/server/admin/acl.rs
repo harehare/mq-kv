@@ -7,7 +7,7 @@ use crate::command::wrong_arity;
 use crate::db::{Bytes, DbIndex};
 use crate::resp::Reply;
 
-const HELP: [&str; 15] = [
+const HELP: [&str; 16] = [
     "ACL CAT [<category>]",
     "ACL DELUSER <username> [<username> ...]",
     "ACL DRYRUN <username> <command> [<arg> ...]",
@@ -22,6 +22,7 @@ const HELP: [&str; 15] = [
     "ACL WHOAMI",
     "ACL HELP",
     "Categories are written as +@<category> and -@<category>.",
+    "One subcommand is written as +<command>|<subcommand>.",
     "Databases are allowed with db=<n>[,<n>...], alldbs and resetdbs.",
 ];
 
@@ -42,10 +43,7 @@ impl Store {
             (b"LIST", []) => Reply::Array(self.acl.to_file().lines().map(bulk).collect()),
             (b"CAT", []) => Reply::Array(GROUPS.iter().map(|g| bulk(g.name)).collect()),
             (b"CAT", [name]) => match Group::named(name) {
-                Some(group) => {
-                    let names = group.commands().map(|n| bulk(n.to_lowercase()));
-                    Reply::Array(names.collect())
-                }
+                Some(group) => Reply::Array(group.commands().into_iter().map(bulk).collect()),
                 None => error(format!("ERR Unknown category '{name}'")),
             },
             (b"HELP", []) => Reply::Array(HELP.map(bulk).into()),

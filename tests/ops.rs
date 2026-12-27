@@ -761,3 +761,93 @@ fn a_transaction_keeps_to_the_databases_of_its_user() {
         "{reply}"
     );
 }
+
+#[test]
+fn one_subcommand_can_be_allowed_or_refused() {
+    let addr = start(Config::default);
+    let (mut admin, mut bot) = (Client::new(addr), Client::new(addr));
+    admin.run("ACL SETUSER bot on >pw +CONFIG|get +client|list +xinfo -xinfo|groups ~*");
+    bot.run("AUTH bot pw");
+    assert!(bot.run("CONFIG GET maxclients").contains("10000"));
+    assert!(bot.run("config gEt maxclients").contains("10000"));
+    assert!(bot.run("CLIENT LIST").contains("user=bot"));
+
+    for (refused, name) in [
+        ("CONFIG SET maxclients 5", "config|set"),
+        ("CONFIG RESETSTAT", "config|resetstat"),
+        ("CONFIG NOPE", "config"),
+        ("CLIENT KILL TYPE normal", "client|kill"),
+        ("XINFO GROUPS s", "xinfo|groups"),
+        ("ACL LIST", "acl|list"),
+        ("GET k", "get"),
+    ] {
+        let message = format!("-NOPERM User bot has no permissions to run the '{name}' command");
+        assert_eq!(bot.run(refused), message, "{refused}");
+    }
+
+    assert!(admin.run("ACL LOG 20").contains("object config|set"));
+    assert!(bot.run("XINFO STREAM s").contains("no such key"));
+    let rules = "-@all +config|get +client|list +xinfo -xinfo|groups";
+    assert!(admin.run("ACL LIST").contains(rules));
+
+    // The later rule decides, and what it covers is no longer listed.
+    admin.run("ACL SETUSER bot -config +xinfo");
+    assert!(bot.run("CONFIG GET maxclients").starts_with("-NOPERM"));
+    assert!(
+        admin
+            .run("ACL LIST")
+            .contains("-@all +client|list -config +xinfo")
+    );
+    admin.run("ACL SETUSER bot +@all -config|set");
+    assert!(bot.run("CONFIG SET maxclients 5").starts_with("-NOPERM"));
+    assert!(bot.run("CONFIG GET maxclients").contains("10000"));
+
+    // What everyone may do can still be refused by name.
+    admin.run("ACL SETUSER bot -@all");
+    assert_eq!(bot.run("PING"), "+PONG");
+    assert!(bot.run("CLIENT ID").starts_with(':'));
+    admin.run("ACL SETUSER bot -client|id -ping");
+    assert!(bot.run("CLIENT ID").starts_with("-NOPERM"));
+    assert!(bot.run("PING").starts_with("-NOPERM"));
+    assert!(!bot.run("CLIENT GETNAME").starts_with('-'));
+
+    for bad in [
+        "+config|nope",
+        "+nope|get",
+        "+get|k",
+        "+config|get|x",
+        "+config|",
+        "+|get",
+    ] {
+        let reply = admin.run(&format!("ACL SETUSER bot {bad}"));
+        assert!(reply.starts_with("-ERR"), "{bad}: {reply}");
+    }
+}
+
+#[test]
+fn every_subcommand_listed_is_known() {
+    let mut client = Client::new(start(Config::default));
+    client.run("SET k v");
+    client.run("XADD s 1-1 f v");
+
+    for spec in mq_kv::command::table::COMMANDS {
+        for sub in spec.command.subcommands() {
+            // Those that would end the connection or stop it from replying.
+            if ["KILL", "PAUSE", "REPLY"].contains(sub) {
+                continue;
+            }
+
+            // It need not succeed, only do other than an unknown one.
+            for rest in ["", " ON", " k", " s", " s g", " s g 0"] {
+                let reply = client.run(&format!("{} {sub}{rest}", spec.name));
+                let unknown = client.run(&format!("{} NOPE{rest}", spec.name));
+
+                if reply != unknown {
+                    break;
+                }
+
+                assert_ne!(rest, " s g 0", "{} {sub}: {reply}", spec.name);
+            }
+        }
+    }
+}

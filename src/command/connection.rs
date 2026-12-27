@@ -107,21 +107,24 @@ fn introspect(args: &[Bytes]) -> Result {
         )),
         (b"LIST", filter) => {
             let all = table::COMMANDS.iter();
-            let found: Vec<_> = match filter {
-                [] => all.collect(),
+            let found: Vec<String> = match filter {
+                [] => all.map(|c| c.name.to_lowercase()).collect(),
                 [by, kind, wanted] if by.eq_ignore_ascii_case(b"FILTERBY") => {
                     match kind.to_ascii_uppercase().as_slice() {
                         b"PATTERN" => {
                             let pattern = wanted.to_ascii_lowercase();
-                            all.filter(|c| {
-                                glob::matches(&pattern, c.name.to_lowercase().as_bytes())
+                            all.flat_map(|c| {
+                                let subs = c.command.subcommands().iter();
+                                let subs = subs.map(|sub| c.full_name(sub));
+                                std::iter::once(c.name.to_lowercase()).chain(subs)
                             })
+                            .filter(|name| glob::matches(&pattern, name.as_bytes()))
                             .collect()
                         }
                         b"ACLCAT" => {
                             let group = std::str::from_utf8(wanted).ok();
                             let group = group.and_then(table::Group::named);
-                            all.filter(|c| group.is_some_and(|g| g.holds(c))).collect()
+                            group.map_or_else(Vec::new, table::Group::commands)
                         }
                         // There are no modules.
                         b"MODULE" => Vec::new(),
@@ -130,8 +133,7 @@ fn introspect(args: &[Bytes]) -> Result {
                 }
                 _ => return Err(Error::Syntax),
             };
-            let names = found.iter().map(|c| text(&c.name.to_lowercase()));
-            Ok(Reply::Array(names.collect()))
+            Ok(Reply::Array(found.iter().map(|n| text(n)).collect()))
         }
         // There are none to give, which clients take well.
         (b"DOCS", _) => Ok(Reply::Map(Vec::new())),

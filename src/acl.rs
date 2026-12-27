@@ -20,6 +20,8 @@ enum Target {
     All,
     Group(&'static Group),
     Command(&'static str),
+    /// Of the command, the one subcommand.
+    Subcommand(&'static str, &'static str),
 }
 
 /// What someone was refused for.
@@ -103,12 +105,36 @@ fn databases(list: &str) -> Result<DbSet, &'static str> {
         .collect()
 }
 
-fn target(name: &str) -> Option<Target> {
-    Some(match name.strip_prefix('@') {
-        Some(group) if group.eq_ignore_ascii_case("all") => Target::All,
-        Some(group) => Target::Group(Group::named(group)?),
-        None => Target::Command(table::lookup(name.as_bytes())?.name),
-    })
+fn target(name: &str) -> Result<Target, &'static str> {
+    const UNKNOWN: &str = "Unknown command or category name in ACL";
+
+    if let Some(group) = name.strip_prefix('@') {
+        return if group.eq_ignore_ascii_case("all") {
+            Ok(Target::All)
+        } else {
+            Group::named(group).map(Target::Group).ok_or(UNKNOWN)
+        };
+    }
+
+    let (name, sub) = match name.split_once('|') {
+        Some((name, sub)) => (name, Some(sub)),
+        None => (name, None),
+    };
+    let spec = table::lookup(name.as_bytes()).ok_or(UNKNOWN)?;
+    let Some(sub) = sub else {
+        return Ok(Target::Command(spec.name));
+    };
+
+    let known = spec.command.subcommands();
+
+    if known.is_empty() {
+        return Err("Allowing first-arg of a command is not supported");
+    }
+
+    let found = known.iter().find(|k| k.eq_ignore_ascii_case(sub));
+    found
+        .map(|sub| Target::Subcommand(spec.name, sub))
+        .ok_or(UNKNOWN)
 }
 
 impl User {
@@ -178,13 +204,20 @@ impl User {
                         self.channels.push(rest.into());
                     }
                     "+" | "-" => {
-                        let target = target(rest).ok_or_else(invalid)?;
+                        let target = target(rest).map_err(|why| format!("{}: {why}", invalid()))?;
 
                         if target == Target::All {
                             self.rules.clear();
                         }
 
-                        self.rules.retain(|(_, t)| *t != target);
+                        // What this decides, no earlier rule does.
+                        self.rules.retain(|(_, before)| {
+                            let part = matches!(
+                                (before, &target),
+                                (Target::Subcommand(of, _), Target::Command(name)) if of == name
+                            );
+                            !part && *before != target
+                        });
                         self.rules.push((kind == "+", target));
                     }
                     _ => return Err(invalid()),
@@ -195,20 +228,24 @@ impl User {
         Ok(())
     }
 
-    fn allows_command(&self, spec: &Spec) -> bool {
-        if spec.category == Category::Connection {
-            return true;
-        }
+    fn allows_command(&self, spec: &Spec, args: &[Vec<u8>]) -> bool {
+        // What everyone needs is only refused by name.
+        let basic = spec.category == Category::Connection;
 
         self.rules
             .iter()
             .rev()
             .find(|(_, target)| match target {
-                Target::All => true,
-                Target::Group(group) => group.holds(spec),
+                Target::All => !basic,
+                Target::Group(group) => !basic && group.holds(spec),
                 Target::Command(name) => *name == spec.name,
+                Target::Subcommand(name, sub) => {
+                    let given = args.get(1);
+                    *name == spec.name
+                        && given.is_some_and(|a| a.eq_ignore_ascii_case(sub.as_bytes()))
+                }
             })
-            .is_some_and(|&(allow, _)| allow)
+            .map_or(basic, |&(allow, _)| allow)
     }
 
     fn allows_key(&self, key: &[u8]) -> bool {
@@ -281,6 +318,7 @@ impl User {
                 Target::All => "@all".into(),
                 Target::Group(group) => format!("@{}", group.name),
                 Target::Command(name) => name.to_lowercase(),
+                Target::Subcommand(name, sub) => format!("{name}|{sub}").to_lowercase(),
             };
 
             format!("{sign}{name}")
@@ -462,8 +500,9 @@ impl Acl {
             );
         }
 
-        if !user.allows_command(spec) {
-            let command = spec.name.to_lowercase();
+        if !user.allows_command(spec, args) {
+            let sub = spec.subcommand(args);
+            let command = sub.map_or_else(|| spec.name.to_lowercase(), |s| spec.full_name(s));
             let message =
                 format!("NOPERM User {name} has no permissions to run the '{command}' command");
             return denied(Reason::Command, command.as_bytes(), message);

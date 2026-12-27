@@ -807,9 +807,26 @@ impl Group {
         (self.holds)(spec)
     }
 
-    /// The names of its commands.
-    pub fn commands(&self) -> impl Iterator<Item = &'static str> {
-        COMMANDS.iter().filter(|c| self.holds(c)).map(|c| c.name)
+    /// The names of its commands, in lower case. One that only does something
+    /// with a subcommand is there as `name|subcommand`.
+    pub fn commands(&self) -> Vec<String> {
+        let mut names = Vec::new();
+
+        for spec in COMMANDS {
+            let subcommands = spec.command.subcommands();
+            let alone = subcommands.is_empty() || spec.accepts(1);
+
+            if alone && self.holds(spec) {
+                names.push(spec.name.to_lowercase());
+            }
+
+            let held = subcommands
+                .iter()
+                .filter(|sub| self.holds(&spec.with_subcommand(sub.as_bytes())));
+            names.extend(held.map(|sub| spec.full_name(sub)));
+        }
+
+        names
     }
 }
 
@@ -866,27 +883,105 @@ pub fn lookup(name: &[u8]) -> Option<&'static Spec> {
 /// Like `lookup`, but what `CLIENT` does to others is for administrators, and
 /// `ACL WHOAMI` is for everyone.
 pub fn classify(args: &[Vec<u8>]) -> Option<Spec> {
-    let mut spec = *lookup(args.first()?)?;
-    let sub = |name: &str| {
-        args.get(1)
-            .is_some_and(|a| a.eq_ignore_ascii_case(name.as_bytes()))
-    };
+    let spec = lookup(args.first()?)?;
+    Some(args.get(1).map_or(*spec, |sub| spec.with_subcommand(sub)))
+}
 
-    match spec.command {
-        Command::Server(ServerCmd::Client)
-            if ["LIST", "KILL", "PAUSE", "UNPAUSE", "UNBLOCK"]
-                .into_iter()
-                .any(sub) =>
-        {
-            spec.category = Category::Admin;
-            spec.dangerous = true;
+impl Spec {
+    /// What is known of it when it is sent with `sub`.
+    fn with_subcommand(&self, sub: &[u8]) -> Self {
+        let mut spec = *self;
+        let is = |name: &str| sub.eq_ignore_ascii_case(name.as_bytes());
+
+        match spec.command {
+            Command::Server(ServerCmd::Client)
+                if ["LIST", "KILL", "PAUSE", "UNPAUSE", "UNBLOCK"]
+                    .into_iter()
+                    .any(is) =>
+            {
+                spec.category = Category::Admin;
+                spec.dangerous = true;
+            }
+            Command::Server(ServerCmd::Acl) if is("WHOAMI") => {
+                spec.category = Category::Connection;
+                spec.dangerous = false;
+            }
+            _ => {}
         }
-        Command::Server(ServerCmd::Acl) if sub("WHOAMI") => {
-            spec.category = Category::Connection;
-            spec.dangerous = false;
-        }
-        _ => {}
+
+        spec
     }
 
-    Some(spec)
+    /// The subcommand that `args` asks for, if there is such a one.
+    pub fn subcommand(&self, args: &[Vec<u8>]) -> Option<&'static str> {
+        let given = args.get(1)?;
+        let mut known = self.command.subcommands().iter().copied();
+        known.find(|sub| given.eq_ignore_ascii_case(sub.as_bytes()))
+    }
+
+    /// `name|subcommand`, in lower case.
+    pub fn full_name(&self, subcommand: &str) -> String {
+        format!("{}|{subcommand}", self.name).to_lowercase()
+    }
+}
+
+impl Command {
+    /// The subcommands it takes, in upper case; empty if it takes none.
+    pub fn subcommands(self) -> &'static [&'static str] {
+        match self {
+            Self::Connection(ConnectionCmd::Command) => {
+                &["COUNT", "DOCS", "GETKEYS", "INFO", "LIST"]
+            }
+            Self::Connection(ConnectionCmd::Cluster) => &["KEYSLOT"],
+            Self::Server(ServerCmd::Client) => &[
+                "CACHING",
+                "CAPA",
+                "GETNAME",
+                "GETREDIR",
+                "ID",
+                "INFO",
+                "KILL",
+                "LIST",
+                "NO-EVICT",
+                "NO-TOUCH",
+                "PAUSE",
+                "REPLY",
+                "SETINFO",
+                "SETNAME",
+                "TRACKING",
+                "TRACKINGINFO",
+                "UNBLOCK",
+                "UNPAUSE",
+            ],
+            Self::Server(ServerCmd::Acl) => &[
+                "CAT", "DELUSER", "DRYRUN", "GENPASS", "GETUSER", "HELP", "LIST", "LOAD", "LOG",
+                "SAVE", "SETUSER", "USERS", "WHOAMI",
+            ],
+            Self::Server(ServerCmd::Config) => &["GET", "RESETSTAT", "SET"],
+            Self::Server(ServerCmd::Slowlog | ServerCmd::Commandlog) => &["GET", "LEN", "RESET"],
+            Self::Server(ServerCmd::Hotkeys) => &["GET", "HELP", "RESET"],
+            Self::Server(ServerCmd::Latency) => &["HISTORY", "LATEST", "RESET"],
+            Self::Server(ServerCmd::Module) => &["LIST"],
+            Self::PubSub(PubSubCmd::Pubsub) => &[
+                "CHANNELS",
+                "NUMPAT",
+                "NUMSUB",
+                "SHARDCHANNELS",
+                "SHARDNUMSUB",
+            ],
+            Self::Stream(StreamCmd::Xgroup) => &[
+                "CREATE",
+                "CREATECONSUMER",
+                "DELCONSUMER",
+                "DESTROY",
+                "SETID",
+            ],
+            Self::Stream(StreamCmd::Xinfo) => &["CONSUMERS", "GROUPS", "STREAM"],
+            Self::Inspect(InspectCmd::Object) => {
+                &["ENCODING", "FREQ", "HELP", "IDLETIME", "REFCOUNT"]
+            }
+            Self::Inspect(InspectCmd::MemoryOf) => &["HELP", "USAGE"],
+            _ => &[],
+        }
+    }
 }
