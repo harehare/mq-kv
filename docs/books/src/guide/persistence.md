@@ -68,6 +68,24 @@ into Valkey and save it again. Writes made on the other server after the dump do
 over. The whole file is held in memory while it loads, and `--maxmemory` is not applied
 until the server runs.
 
+### Without stopping writes
+
+Follow the other server as its replica, and take over once it is caught up:
+
+```sh
+mq-kv --aof data.aof --primaryauth PASSWORD --replicaof HOST PORT
+```
+
+1. Wait for `master_link_status:up` in `INFO replication` here.
+2. Stop the clients writing to the old server, and run `WAIT 1 10000` there: it answers `1`
+   once this server has all of it.
+3. Run `REPLICAOF NO ONE` here, and point the clients at this server.
+
+It takes a full copy, and again after every lost connection. `mq-kv` stops following, and
+says why in its log, at anything it cannot apply: `RESTORE`, `FUNCTION` and module
+commands among them. `master_link_status` then stays `down`: check it before step 3. The
+same data and forms come over as with a dump.
+
 ## Backups
 
 Set `--backup-dir`, then run `BGSAVE` or use `--backup-every`. Clients are

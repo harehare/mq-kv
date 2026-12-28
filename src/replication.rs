@@ -12,6 +12,8 @@ use mio::Waker;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
+use crate::db::{Databases, DbIndex};
+use crate::rdb;
 use crate::resp::{self, Args};
 
 /// Ends the initial copy in the stream.
@@ -25,6 +27,13 @@ const QUESTION_TIMEOUT: Duration = Duration::from_millis(500);
 pub const RETRY: Duration = Duration::from_secs(1);
 /// Batches waiting to be applied before the thread stops reading.
 const QUEUE: usize = 64;
+
+/// How many reads in a row may time out on a primary of Valkey or Redis, which
+/// pings only every ten seconds.
+const PATIENCE: u32 = 6;
+
+/// How Valkey and Redis refuse `SYNC` with arguments: they know it only bare.
+const FOREIGN: &str = "-ERR wrong number of arguments";
 
 /// Starts the error of a replica that names its own primary.
 pub const REFERRAL: &str = "REFERRAL";
@@ -47,6 +56,11 @@ pub enum Event {
     /// Commands received from the primary. Nothing more is read until they are
     /// acknowledged.
     Commands(Vec<Args>),
+    /// A primary of Valkey or Redis sent all its data, which goes up to this
+    /// offset.
+    Copy(Box<Databases>, u64),
+    /// Commands of such a primary, and the offset they end at.
+    Foreign(Vec<Args>, u64),
     /// The other is a replica itself, of this host and port.
     Referred(String, u16),
     /// The connection ended. Nothing more comes from this link.
@@ -55,6 +69,8 @@ pub enum Event {
         why: String,
         /// `SYNC` was sent and not answered, so the other may have acted on it.
         asked: bool,
+        /// Trying again would fail the same way.
+        fatal: bool,
     },
 }
 
@@ -175,7 +191,7 @@ fn follow(
     acks: &Receiver<Option<Ack>>,
     waker: &Waker,
     asked: &mut bool,
-) -> io::Result<()> {
+) -> Result<(), Ended> {
     let mut stream = connect(host, port, credentials, TIMEOUT)?;
     let emit = |event| send.send(event).is_ok() && waker.wake().is_ok();
     let mut hello = Vec::new();
@@ -203,7 +219,7 @@ fn follow(
         let n = stream.read(&mut chunk)?;
 
         if n == 0 {
-            return Err(io::Error::other("primary closed the connection"));
+            return Err(io::Error::other("primary closed the connection").into());
         }
 
         input.extend_from_slice(&chunk[..n]);
@@ -230,6 +246,20 @@ fn follow(
                 .to_string();
             if replies == 0 || !line.starts_with('+') {
                 *asked = false;
+
+                // Not one of these. A member of a group copies only its own kind.
+                if line.starts_with(FOREIGN) && sync.get(2).is_some_and(Vec::is_empty) {
+                    input.drain(..=end);
+                    let port = sync.get(5).cloned().unwrap_or_default();
+                    let mut primary = Foreign {
+                        stream,
+                        input,
+                        offset: 0,
+                        db: DbIndex::FIRST,
+                    };
+                    return primary.run(&port, &emit, acks);
+                }
+
                 let referral = line
                     .strip_prefix('-')
                     .and_then(|l| l.strip_prefix(REFERRAL));
@@ -241,7 +271,7 @@ fn follow(
                     return Ok(());
                 }
 
-                return Err(io::Error::other(format!("primary replied {line}")));
+                return Err(io::Error::other(format!("primary replied {line}")).into());
             }
 
             replies -= 1;
@@ -258,7 +288,7 @@ fn follow(
         loop {
             // Anything else would be run as a line typed by hand.
             if input.get(used).is_some_and(|&first| first != b'*') {
-                return Err(io::Error::other("primary sent something not a command"));
+                return Err(io::Error::other("primary sent something not a command").into());
             }
 
             let Some((args, n)) = partial
@@ -270,7 +300,7 @@ fn follow(
 
             // What takes them in counts on every command having a name.
             if args.is_empty() {
-                return Err(io::Error::other("primary sent an empty command"));
+                return Err(io::Error::other("primary sent an empty command").into());
             }
 
             used += n;
@@ -303,6 +333,217 @@ fn follow(
             resp::encode_command(&args, &mut out);
             stream.write_all(&out)?;
             stream.flush()?;
+        }
+    }
+}
+
+/// A connection to a primary of Valkey or Redis.
+struct Foreign {
+    stream: Box<dyn Stream>,
+    /// Read and not taken yet.
+    input: Vec<u8>,
+    /// Where in the primary's stream this is.
+    offset: u64,
+    /// The database that the stream has selected.
+    db: DbIndex,
+}
+
+/// Why a link of such a primary ends.
+pub(crate) struct Ended {
+    why: io::Error,
+    fatal: bool,
+}
+
+impl<E: Into<io::Error>> From<E> for Ended {
+    fn from(why: E) -> Self {
+        Self {
+            why: why.into(),
+            fatal: false,
+        }
+    }
+}
+
+impl Foreign {
+    /// Reads more, waiting out a quiet primary.
+    fn fill(&mut self) -> io::Result<()> {
+        let mut chunk = [0; 16 * 1024];
+        let mut quiet = 0;
+
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err(io::Error::other("primary closed the connection")),
+                Ok(n) => {
+                    self.input.extend_from_slice(&chunk[..n]);
+                    return Ok(());
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && quiet + 1 < PATIENCE =>
+                {
+                    quiet += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The next line, past the empty ones that only say the primary is there.
+    fn line(&mut self) -> io::Result<String> {
+        loop {
+            if let Some(end) = self.input.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.input.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line).trim_end().to_string();
+
+                if !line.is_empty() {
+                    return Ok(line);
+                }
+            } else {
+                self.fill()?;
+            }
+        }
+    }
+
+    fn write(&mut self, args: &[&[u8]]) -> io::Result<()> {
+        let args: Args = args.iter().map(|a| a.to_vec()).collect();
+        let mut out = Vec::new();
+        resp::encode_command(&args, &mut out);
+        self.stream.write_all(&out)?;
+        self.stream.flush()
+    }
+
+    /// Sends a command that is answered by one line starting with `+`.
+    fn ask(&mut self, args: &[&[u8]]) -> io::Result<String> {
+        self.write(args)?;
+        let line = self.line()?;
+
+        match line.strip_prefix('+') {
+            Some(answer) => Ok(answer.to_string()),
+            None => Err(io::Error::other(format!("primary replied {line}"))),
+        }
+    }
+
+    /// Takes all the data: `FULLRESYNC id offset`, then an RDB file with its
+    /// length before it.
+    fn copy(&mut self) -> Result<Databases, Ended> {
+        let odd = |line: &str| io::Error::other(format!("primary replied {line}"));
+        let answer = self.ask(&[b"PSYNC", b"?", b"-1"])?;
+        let offset = answer
+            .strip_prefix("FULLRESYNC ")
+            .and_then(|rest| rest.split_whitespace().nth(1)?.parse().ok());
+        self.offset = offset.ok_or_else(|| odd(&answer))?;
+        let header = self.line()?;
+        let length: usize = header
+            .strip_prefix('$')
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| odd(&header))?;
+
+        while self.input.len() < length {
+            self.fill()?;
+        }
+
+        // The primary decides what has expired, so all of it is taken.
+        let loaded = rdb::load(&self.input[..length], 0);
+        self.input.drain(..length);
+        loaded.map(|(dbs, _)| dbs).map_err(|why| Ended {
+            why: io::Error::other(format!("cannot read its data: {why}")),
+            fatal: true,
+        })
+    }
+
+    /// The commands that have arrived in full, as this server keeps them.
+    fn commands(&mut self, partial: &mut resp::Partial) -> io::Result<Vec<Args>> {
+        let mut used = 0;
+        let mut commands = Vec::new();
+
+        loop {
+            // Empty lines only keep the connection alive.
+            if self.input.get(used) == Some(&b'\n') {
+                used += 1;
+                self.offset += 1;
+                continue;
+            }
+
+            if self.input.get(used).is_some_and(|&first| first != b'*') {
+                return Err(io::Error::other("primary sent something not a command"));
+            }
+
+            let Some((mut args, n)) = partial
+                .parse(&self.input[used..])
+                .map_err(|e| io::Error::other(e.0))?
+            else {
+                break;
+            };
+
+            used += n;
+            self.offset += n as u64;
+            let Some(name) = args.first() else {
+                return Err(io::Error::other("primary sent an empty command"));
+            };
+
+            if name.eq_ignore_ascii_case(b"SELECT") {
+                let db = args.get(1).and_then(|n| DbIndex::parse(n));
+                self.db = db.ok_or_else(|| io::Error::other("primary chose a bad database"))?;
+                continue;
+            }
+
+            // Those about the link itself are of no database.
+            let about_the_link = [&b"PING"[..], b"REPLCONF", b"MULTI", b"EXEC"]
+                .iter()
+                .any(|word| name.eq_ignore_ascii_case(word));
+
+            if self.db != DbIndex::FIRST && !about_the_link {
+                let mark = [b"INDB".to_vec(), self.db.to_string().into_bytes()];
+                args.splice(0..0, mark);
+            }
+
+            commands.push(args);
+        }
+
+        self.input.drain(..used);
+        Ok(commands)
+    }
+
+    fn run(
+        &mut self,
+        port: &[u8],
+        emit: &impl Fn(Event) -> bool,
+        acks: &Receiver<Option<Ack>>,
+    ) -> Result<(), Ended> {
+        if !port.is_empty() {
+            self.ask(&[b"REPLCONF", b"listening-port", port])?;
+        }
+
+        self.ask(&[b"REPLCONF", b"capa", b"psync2"])?;
+
+        if !emit(Event::Connected) {
+            return Ok(());
+        }
+
+        let dbs = self.copy()?;
+        let mut event = Event::Copy(Box::new(dbs), self.offset);
+        let mut partial = resp::Partial::default();
+
+        loop {
+            // The event loop applies it, and says when.
+            if !emit(event) || acks.recv().is_err() {
+                return Ok(());
+            }
+
+            let offset = self.offset.to_string();
+            self.write(&[b"REPLCONF", b"ACK", offset.as_bytes()])?;
+
+            let commands = loop {
+                let commands = self.commands(&mut partial)?;
+
+                if !commands.is_empty() {
+                    break commands;
+                }
+
+                self.fill()?;
+            };
+            event = Event::Foreign(commands, self.offset);
         }
     }
 }
@@ -343,8 +584,9 @@ impl Link {
             if let Err(e) = ended
                 && send
                     .send(Event::Disconnected {
-                        why: e.to_string(),
+                        why: e.why.to_string(),
                         asked,
+                        fatal: e.fatal,
                     })
                     .is_ok()
             {

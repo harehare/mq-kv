@@ -42,6 +42,8 @@ pub(super) struct Upstream {
     syncing: Option<(u64, LogPos)>,
     /// A batch of commands has not been acknowledged.
     unacked: bool,
+    /// The primary is Valkey or Redis, and counts the stream itself.
+    foreign: bool,
 }
 
 impl Upstream {
@@ -114,6 +116,7 @@ impl Store {
                 synced: 0,
                 syncing: None,
                 unacked: false,
+                foreign: false,
             });
         }
     }
@@ -411,12 +414,35 @@ impl Store {
                         commands.by_ref().take(ahead).for_each(|c| self.receive(c));
                     }
                 }
+                Ok(Event::Copy(dbs, offset)) => {
+                    upstream.unacked = true;
+                    upstream.foreign = true;
+                    upstream.loading = Some(*dbs);
+                    upstream.next.0 = Offset::new(offset);
+                    self.finish_copy();
+                }
+                Ok(Event::Foreign(commands, offset)) => {
+                    upstream.unacked = true;
+                    commands.into_iter().for_each(|c| self.receive(c));
+
+                    // Where the primary says it is, not what was counted here.
+                    if let Some(upstream) = &mut self.upstream
+                        && upstream.transaction.is_none()
+                    {
+                        upstream.applied = Offset::new(offset);
+                    }
+                }
                 Ok(Event::Referred(host, port)) if self.group.is_none() => {
                     eprintln!("mq-kv: the primary is now {}", join_address(&host, port));
                     self.primary = Some((host, port));
                 }
                 Ok(Event::Referred(..)) => {}
-                Ok(Event::Disconnected { why, asked }) => {
+                Ok(Event::Disconnected { why, asked, fatal }) => {
+                    if fatal {
+                        self.stop_following(&why);
+                        return;
+                    }
+
                     if upstream.up || upstream.loading.is_some() {
                         eprintln!("mq-kv: lost the primary: {why}");
                     }
@@ -439,6 +465,16 @@ impl Store {
         // More may be waiting.
         if let Some(waker) = &self.waker {
             let _ = waker.wake();
+        }
+    }
+
+    /// Lets the link go and does not try again. The data stays, and the server
+    /// is still a replica, its link down, until told otherwise.
+    fn stop_following(&mut self, why: &str) {
+        eprintln!("mq-kv: stopped following the primary: {why}");
+
+        if let Some(upstream) = self.upstream.take() {
+            self.held = upstream.applied();
         }
     }
 
@@ -664,6 +700,9 @@ impl Store {
     fn apply_one(&mut self, args: Args) {
         let command = match Logged::parse(args) {
             Ok(command) => command,
+            Err(e) if self.upstream.as_ref().is_some_and(|u| u.foreign) => {
+                return self.stop_following(e);
+            }
             Err(e) => {
                 eprintln!("mq-kv: the primary sent a failing command: {e}");
                 return;
@@ -692,8 +731,17 @@ impl Store {
         let dbs = upstream.loading.as_mut().unwrap_or(&mut self.dbs);
         let mut log = Log::default();
 
+        let foreign = upstream.foreign;
+
         // No clock: the primary decides what has expired.
         match command::replay(dbs, &mut log, &command) {
+            // Going on would leave a copy that differs without a word.
+            Reply::Error(e) if foreign => {
+                let name = command.args.first().map_or_else(Default::default, |name| {
+                    String::from_utf8_lossy(name).into_owned()
+                });
+                self.stop_following(&format!("it sent {name}, which failed: {e}"));
+            }
             Reply::Error(e) => eprintln!("mq-kv: the primary sent a failing command: {e}"),
             _ if !loading => {
                 self.append(&command);
