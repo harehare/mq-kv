@@ -32,12 +32,17 @@ CLUSTER COUNTKEYSINSLOT slot:integer # Counts the keys of a slot.
 CLUSTER DELSLOTS slot:integer... # Gives up slots.
 CLUSTER DELSLOTSRANGE (start-slot:integer end-slot:integer)... # Gives up ranges of slots.
 CLUSTER FLUSHSLOTS # Gives up every slot, of an empty server.
+CLUSTER FORGET node-id:string # Drops a server from what this one knows.
+CLUSTER GOSSIP word:string your-ip:string record:string... # What servers of a cluster tell each other.
 CLUSTER GETKEYSINSLOT slot:integer count:integer # Lists keys of a slot.
 CLUSTER INFO # Tells how the cluster is doing.
+CLUSTER MEET ip:string port:integer [bus-port:integer] # Joins another server into the cluster.
 CLUSTER MYID # Replies with this server's id.
 CLUSTER MYSHARDID # Replies with the id of this server's shard.
 CLUSTER NODES # Lists the servers, a line each.
+CLUSTER PUBLISH channel:string message:string # A message another server passes on.
 CLUSTER REPLICAS node-id:string # Lists the replicas of a server.
+CLUSTER RESET [HARD | SOFT] # Forgets the other servers and gives up every slot.
 CLUSTER SAVECONFIG # Writes the cluster file.
 CLUSTER SET-CONFIG-EPOCH config-epoch:integer # Sets the epoch of a server not yet joined.
 CLUSTER SHARDS # Lists the shards with their slots and servers.

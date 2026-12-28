@@ -419,7 +419,7 @@ impl Store {
                 Reply::ok()
             }
             Command::Connection(ConnectionCmd::Reset) => self.reset(id),
-            Command::Connection(ConnectionCmd::Cluster) => self.cluster_command(args),
+            Command::Connection(ConnectionCmd::Cluster) => self.cluster_command(id, args),
             // Nothing is in the middle of being moved.
             Command::Connection(ConnectionCmd::Asking) if self.cluster.is_some() => Reply::ok(),
             Command::Connection(ConnectionCmd::Select) => self.select(id, args),

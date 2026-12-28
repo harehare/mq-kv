@@ -706,7 +706,7 @@ impl Store {
         }
 
         self.tend_group();
-        self.save_cluster();
+        self.tend_cluster();
 
         // An fsync may have finished on a replica since it last reported.
         self.ask_acks |= !self.blocking.acks.is_empty();

@@ -250,6 +250,7 @@ impl Store {
             PubSubCmd::Publish | PubSubCmd::Spublish => match names {
                 [channel, message] => {
                     let reached = if command == PubSubCmd::Publish {
+                        self.spread_message(channel, message);
                         self.pubsub.publish(channel, message)
                     } else {
                         self.pubsub.publish_shard(channel, message)

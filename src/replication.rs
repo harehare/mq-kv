@@ -138,6 +138,39 @@ fn log_in(credentials: &Credentials, out: &mut Vec<u8>) {
     }
 }
 
+/// Connects to another server and logs in, for commands to be sent after.
+pub(crate) fn open(
+    host: &str,
+    port: u16,
+    credentials: &Credentials,
+) -> io::Result<Box<dyn Stream>> {
+    let mut stream = connect(host, port, credentials, QUESTION_TIMEOUT)?;
+    let mut out = Vec::new();
+    log_in(credentials, &mut out);
+
+    if !out.is_empty() {
+        stream.write_all(&out)?;
+        stream.flush()?;
+        let (mut answer, mut chunk) = (Vec::new(), [0; 256]);
+
+        while !answer.contains(&b'\n') {
+            let n = stream.read(&mut chunk)?;
+
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+
+            answer.extend_from_slice(&chunk[..n]);
+        }
+
+        if !answer.starts_with(b"+") {
+            return Err(io::Error::other("cannot log in"));
+        }
+    }
+
+    Ok(stream)
+}
+
 /// Puts one question to another server, which answers with an array of strings.
 pub fn ask(host: &str, port: u16, credentials: &Credentials, question: &Args) -> io::Result<Args> {
     let mut stream = connect(host, port, credentials, QUESTION_TIMEOUT)?;

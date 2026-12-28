@@ -297,6 +297,39 @@ impl View {
         self.serving = serving;
     }
 
+    /// Takes in what is told of a member. Returns whether anything changed.
+    pub fn learn(&mut self, mut told: Member) -> bool {
+        if told.id == self.me.id {
+            return false;
+        }
+
+        if let Some(known) = self.others.get(&told.id) {
+            // What it has said since has been heard already.
+            if told.version <= known.version {
+                return false;
+            }
+
+            // Whoever passed it on may not know where it is.
+            if told.ip.is_empty() {
+                told.ip.clone_from(&known.ip);
+            }
+        }
+
+        self.current_epoch = self.current_epoch.max(told.epoch);
+        // Two must not have the same epoch: of those, one takes a new one.
+        let collides = told.epoch == self.me.epoch && self.me.id < told.id;
+        self.others.insert(told.id.clone(), told);
+
+        if collides {
+            self.current_epoch += 1;
+            self.me.epoch = self.current_epoch;
+            self.me.version += 1;
+        }
+
+        self.settle();
+        true
+    }
+
     /// Notes that this server changed something about itself.
     pub fn changed(&mut self) {
         self.me.version += 1;
@@ -396,6 +429,30 @@ mod tests {
         assert_eq!(view.owner(Slot::wrapping(7)), Some(&other));
         assert_eq!(view.owner(Slot::wrapping(20)), None);
         assert_eq!((view.assigned(), view.size()), (20, 2));
+    }
+
+    #[test]
+    fn what_is_told_is_learned_once_and_newer_wins() {
+        let mut view = View::alone("a".into(), 1);
+        let mut other = View::alone("b".into(), 2).me;
+        other.epoch = 3;
+        assert!(view.learn(other.clone()));
+        assert!(!view.learn(other.clone()), "nothing new");
+        (other.version, other.slots, other.ip) = (2, slots("1"), String::new());
+        assert!(view.learn(other.clone()));
+        assert_eq!(view.others[&other.id].ip, "b", "the address is kept");
+        assert_eq!(view.current_epoch, 3);
+        assert!(!view.learn(view.me.clone()), "it knows itself best");
+    }
+
+    #[test]
+    fn of_two_with_one_epoch_one_takes_another() {
+        let mut a = View::alone("a".into(), 1);
+        let mut b = View::alone("b".into(), 2);
+        let (first, second) = (a.me.clone(), b.me.clone());
+        a.learn(second);
+        b.learn(first);
+        assert_ne!(a.me.epoch, b.me.epoch);
     }
 
     #[test]

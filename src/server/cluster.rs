@@ -1,16 +1,39 @@
 //! Cluster mode: which commands this server takes, and what it tells of the
 //! cluster. What the members are is in `crate::cluster`.
 
-use std::io;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::time::{Duration, Instant};
 
 use super::{ClientId, Store};
 use crate::cluster::{Member, Slots, View};
 use crate::command::table::{self, Command, KeyCmd, PubSubCmd, Spec, TransactionCmd};
 use crate::db::{Bytes, DbIndex};
-use crate::resp::Reply;
+use crate::replication::{self, Credentials};
+use crate::resp::{self, Reply};
 use crate::slot::{SLOTS, Slot};
+
+/// How often each other member is told what this one knows.
+const ROUND: Duration = Duration::from_millis(500);
+/// Silent for longer than this, a member counts as out of touch.
+const OUT_OF_TOUCH: Duration = Duration::from_secs(5);
+/// How long `FORGET` keeps a member from being learned of again.
+const BAN: Duration = Duration::from_secs(60);
+/// Messages waiting to be passed on to the others.
+const MESSAGES: usize = 10_000;
+
+/// Where a member is reached.
+type Address = (String, u16);
+
+/// What came of telling one member.
+struct Answer {
+    from: Address,
+    /// The records it sent back, its own first.
+    records: Option<Vec<Bytes>>,
+}
 
 /// What makes this server one of a cluster.
 pub(super) struct Cluster {
@@ -19,6 +42,113 @@ pub(super) struct Cluster {
     file: PathBuf,
     /// The view differs from the file.
     dirty: bool,
+    /// Told to meet and not heard from yet, and since when.
+    meeting: HashMap<Address, Instant>,
+    /// When each member was last heard from, by id.
+    heard: HashMap<String, Instant>,
+    /// Members that `FORGET` named, and until when.
+    banned: HashMap<String, Instant>,
+    /// Those being told something right now.
+    asking: HashSet<Address>,
+    told_at: Instant,
+    answers: Receiver<Answer>,
+    answer_to: Sender<Answer>,
+    /// To the thread that passes published messages on; made when first needed.
+    messages: Option<SyncSender<(Vec<Address>, Vec<u8>)>>,
+}
+
+impl Cluster {
+    /// What this server says of itself and those it knows.
+    fn records(&self) -> impl Iterator<Item = Bytes> {
+        self.view.members().map(|m| m.record().into_bytes())
+    }
+
+    /// Takes in a member's own record and what it passes on. `from` is the
+    /// address it was heard at.
+    fn hear(&mut self, records: &[Bytes], from: &str) -> Option<()> {
+        let parse = |r: &Bytes| Member::parse(std::str::from_utf8(r).ok()?);
+        let (sender, passed_on) = records.split_first()?;
+        let mut sender = parse(sender)?;
+
+        if sender.ip.is_empty() {
+            sender.ip = from.to_string();
+        }
+
+        let now = Instant::now();
+        self.banned.retain(|_, until| *until > now);
+
+        if self.banned.contains_key(&sender.id) {
+            return None;
+        }
+
+        self.heard.insert(sender.id.clone(), now);
+
+        for member in std::iter::once(sender).chain(passed_on.iter().filter_map(parse)) {
+            if !self.banned.contains_key(&member.id) {
+                self.dirty |= self.view.learn(member);
+            }
+        }
+
+        Some(())
+    }
+
+    fn connected(&self, id: &str) -> bool {
+        id == self.view.me.id
+            || self
+                .heard
+                .get(id)
+                .is_some_and(|at| at.elapsed() < OUT_OF_TOUCH)
+    }
+}
+
+/// Writes messages to the other members over connections it keeps.
+fn pass_on(messages: Receiver<(Vec<Address>, Vec<u8>)>, credentials: Credentials) {
+    let mut links: HashMap<Address, Box<dyn replication::Stream>> = HashMap::new();
+
+    while let Ok(first) = messages.recv() {
+        // All that have gathered go out together.
+        let mut outgoing: HashMap<Address, (Vec<u8>, usize)> = HashMap::new();
+
+        for (members, message) in std::iter::once(first).chain(messages.try_iter().take(1000)) {
+            for member in members {
+                let (bytes, count) = outgoing.entry(member).or_default();
+                bytes.extend_from_slice(&message);
+                *count += 1;
+            }
+        }
+
+        for (member, (bytes, count)) in outgoing {
+            let sent = (|| -> io::Result<()> {
+                let link = match links.entry(member.clone()) {
+                    std::collections::hash_map::Entry::Occupied(link) => link.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(free) => {
+                        free.insert(replication::open(&member.0, member.1, &credentials)?)
+                    }
+                };
+                link.write_all(&bytes)?;
+                link.flush()?;
+                // One line answers each.
+                let (mut lines, mut chunk) = (0, [0; 4096]);
+
+                while lines < count {
+                    let n = link.read(&mut chunk)?;
+
+                    if n == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+
+                    lines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+                }
+
+                Ok(())
+            })();
+
+            // Messages are not kept for a member that cannot be reached.
+            if sent.is_err() {
+                links.remove(&member);
+            }
+        }
+    }
 }
 
 fn error(message: impl Into<String>) -> Reply {
@@ -120,12 +250,103 @@ impl Store {
             None => View::alone(ip, addr.port()),
         };
         view.save(&file)?;
+        let (answer_to, answers) = channel();
         self.cluster = Some(Box::new(Cluster {
             view,
             file,
             dirty: false,
+            meeting: HashMap::new(),
+            heard: HashMap::new(),
+            banned: HashMap::new(),
+            asking: HashSet::new(),
+            told_at: Instant::now(),
+            answers,
+            answer_to,
+            messages: None,
         }));
         Ok(())
+    }
+
+    /// Periodic work: takes in what the others answered, tells them what this
+    /// server knows when it is time, and saves what changed.
+    pub(super) fn tend_cluster(&mut self) {
+        let Some(cluster) = &mut self.cluster else {
+            return;
+        };
+
+        while let Ok(Answer { from, records }) = cluster.answers.try_recv() {
+            cluster.asking.remove(&from);
+
+            if let Some(records) = records
+                && cluster.hear(&records, &from.0).is_some()
+            {
+                cluster.meeting.remove(&from);
+            }
+        }
+
+        cluster
+            .meeting
+            .retain(|_, since| since.elapsed() < OUT_OF_TOUCH * 3);
+
+        if cluster.told_at.elapsed() >= ROUND {
+            cluster.told_at = Instant::now();
+            let known = cluster.view.others.values().filter(|m| !m.ip.is_empty());
+            let mut addresses: HashMap<Address, &str> =
+                known.map(|m| ((m.ip.clone(), m.port), "PING")).collect();
+            addresses.extend(cluster.meeting.keys().map(|a| (a.clone(), "MEET")));
+            let records: Vec<Bytes> = cluster.records().collect();
+
+            for (address, word) in addresses {
+                if !cluster.asking.insert(address.clone()) {
+                    continue;
+                }
+
+                // The other learns from this where it is itself.
+                let head = [b"CLUSTER".as_slice(), b"GOSSIP", word.as_bytes()];
+                let mut question: Vec<Bytes> = head.map(<[u8]>::to_vec).to_vec();
+                question.push(address.0.clone().into_bytes());
+                question.extend_from_slice(&records);
+                let credentials = self.config.primary.clone();
+                let answer_to = cluster.answer_to.clone();
+
+                std::thread::spawn(move || {
+                    let (host, port) = &address;
+                    let records = replication::ask(host, *port, &credentials, &question).ok();
+                    let _ = answer_to.send(Answer {
+                        from: address,
+                        records,
+                    });
+                });
+            }
+        }
+
+        self.save_cluster();
+    }
+
+    /// Passes a published message on to the other members, whose subscribers
+    /// are to get it too.
+    pub(super) fn spread_message(&mut self, channel: &[u8], message: &[u8]) {
+        let Some(cluster) = &mut self.cluster else {
+            return;
+        };
+        let others = cluster.view.others.values().filter(|m| !m.ip.is_empty());
+        let others: Vec<Address> = others.map(|m| (m.ip.clone(), m.port)).collect();
+
+        if others.is_empty() {
+            return;
+        }
+
+        let messages = cluster.messages.get_or_insert_with(|| {
+            let (send, receive) = sync_channel(MESSAGES);
+            let credentials = self.config.primary.clone();
+            std::thread::spawn(move || pass_on(receive, credentials));
+            send
+        });
+        let command = [b"CLUSTER".as_slice(), b"PUBLISH", channel, message];
+        let mut out = Vec::new();
+        resp::encode_command(&command.map(<[u8]>::to_vec), &mut out);
+        // Dropped if the others are too far behind, rather than kept for ever.
+        let _ = messages.try_send((others, out));
     }
 
     /// Writes the file if the view has changed.
@@ -236,8 +457,8 @@ impl Store {
         Ok(())
     }
 
-    /// `CLUSTER subcommand ...`
-    pub(super) fn cluster_command(&mut self, args: &[Bytes]) -> Reply {
+    /// `CLUSTER subcommand ...` of `id`.
+    pub(super) fn cluster_command(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
         let [_, sub, rest @ ..] = args else {
             return error("ERR wrong number of arguments for 'cluster' command");
         };
@@ -262,8 +483,55 @@ impl Store {
             return unknown(&sub);
         }
 
-        self.in_cluster(&sub, rest)
-            .unwrap_or_else(|refused| refused)
+        match (sub.as_str(), rest) {
+            ("GOSSIP", [word, you, records @ ..]) => self.gossip(id, word, you, records),
+            ("PUBLISH", [channel, message]) => {
+                let reached = self.pubsub.publish(channel, message);
+                int(reached)
+            }
+            _ => self
+                .in_cluster(&sub, rest)
+                .unwrap_or_else(|refused| refused),
+        }
+    }
+
+    /// What another member tells, answered with what this one knows.
+    fn gossip(&mut self, id: ClientId, word: &[u8], you: &[u8], records: &[Bytes]) -> Reply {
+        let seen = self.sessions.get(&id).map(|s| s.addr.as_str());
+        let from = seen
+            .and_then(|addr| addr.parse::<SocketAddr>().ok())
+            .map_or_else(String::new, |addr| addr.ip().to_string());
+        let Some(cluster) = &mut self.cluster else {
+            return error("ERR This instance has cluster support disabled");
+        };
+        let sender = records.first().and_then(|r| {
+            let record = std::str::from_utf8(r).ok()?;
+            Member::parse(record).map(|m| m.id)
+        });
+        let Some(sender) = sender else {
+            return error("ERR invalid cluster records");
+        };
+
+        // Strangers are only heard when they were told to meet this one.
+        if word != b"MEET" && !cluster.view.others.contains_key(&sender) {
+            return error("ERR unknown node");
+        }
+
+        // Where others reach this server, if it could not tell itself.
+        if let Ok(you) = std::str::from_utf8(you)
+            && cluster.view.me.ip.is_empty()
+            && you.parse::<IpAddr>().is_ok()
+        {
+            cluster.view.me.ip = you.to_string();
+            cluster.view.changed();
+            cluster.dirty = true;
+        }
+
+        if cluster.hear(records, &from).is_none() {
+            return error("ERR forgotten node");
+        }
+
+        Reply::Array(cluster.records().map(Reply::Bulk).collect())
     }
 
     fn in_cluster(&mut self, sub: &str, args: &[Bytes]) -> Result<Reply, Reply> {
@@ -278,7 +546,67 @@ impl Store {
             ("MYID", []) => bulk(&view.me.id),
             ("MYSHARDID", []) => bulk(&view.me.shard),
             ("INFO", []) => bulk(cluster_info(view)),
-            ("NODES", []) => bulk(nodes(view)),
+            ("NODES", []) => bulk(nodes(cluster)),
+            ("MEET", [ip, port] | [ip, port, _]) => {
+                let address = std::str::from_utf8(ip)
+                    .ok()
+                    .and_then(|ip| ip.parse::<IpAddr>().ok())
+                    .zip(number::<u16>(port).filter(|&p| p > 0));
+                let Some((ip, port)) = address else {
+                    let (ip, port) = (String::from_utf8_lossy(ip), String::from_utf8_lossy(port));
+                    let why = format!("ERR Invalid node address specified: {ip}:{port}");
+                    return Err(error(why));
+                };
+                cluster
+                    .meeting
+                    .insert((ip.to_string(), port), Instant::now());
+                Reply::ok()
+            }
+            ("FORGET", [id]) => {
+                let id = String::from_utf8_lossy(id).into_owned();
+
+                if id == view.me.id {
+                    return Err(error("ERR I tried hard but I can't forget myself..."));
+                }
+
+                if view.others.remove(&id).is_none() {
+                    return Err(error(format!("ERR Unknown node {id}")));
+                }
+
+                view.settle();
+                cluster.banned.insert(id, Instant::now() + BAN);
+                cluster.dirty = true;
+                Reply::ok()
+            }
+            ("RESET", [] | [_]) => {
+                let hard = match args {
+                    [] => false,
+                    [word] if word.eq_ignore_ascii_case(b"SOFT") => false,
+                    [word] if word.eq_ignore_ascii_case(b"HARD") => true,
+                    _ => return Err(error("ERR syntax error")),
+                };
+
+                if keys > 0 {
+                    return Err(error(
+                        "ERR CLUSTER RESET can't be called with master nodes containing keys",
+                    ));
+                }
+
+                view.others.clear();
+                view.me.slots = Slots::default();
+
+                if hard {
+                    view.me.id = crate::cluster::new_id();
+                    view.me.shard = crate::cluster::new_id();
+                    (view.me.epoch, view.current_epoch) = (0, 0);
+                }
+
+                view.changed();
+                cluster.meeting.clear();
+                cluster.heard.clear();
+                cluster.dirty = true;
+                Reply::ok()
+            }
             ("SLOTS", []) => slots(view),
             ("SHARDS", []) => shards(view, offset.get()),
             ("REPLICAS" | "SLAVES", [id]) => {
@@ -414,15 +742,21 @@ fn cluster_info(view: &View) -> String {
 
 /// One line a member, as Valkey writes them. Nothing listens at a port of its
 /// own for the others, so the one after `@` is that of the clients.
-fn nodes(view: &View) -> String {
+fn nodes(cluster: &Cluster) -> String {
+    let view = &cluster.view;
     let line = |m: &Member| {
         let flags = if m.id == view.me.id {
             "myself,master"
         } else {
             "master"
         };
+        let link = if cluster.connected(&m.id) {
+            "connected"
+        } else {
+            "disconnected"
+        };
         let mut line = format!(
-            "{} {}:{}@{} {flags} - 0 0 {} connected",
+            "{} {}:{}@{} {flags} - 0 0 {} {link}",
             m.id, m.ip, m.port, m.port, m.epoch
         );
 
