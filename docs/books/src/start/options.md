@@ -1,6 +1,8 @@
 # Options
 
-`mq-kv [options] [ADDR]`, where `ADDR` defaults to `127.0.0.1:6380`.
+`mq-kv [FILE] [options] [ADDR]`, where `ADDR` defaults to `127.0.0.1:6380`. An option's
+value follows it, as in `--port 7000` or `--port=7000`. `mq-kv --help` lists the options,
+and `--version` tells the version.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
