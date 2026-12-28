@@ -1,6 +1,7 @@
 //! `DUMP` and `RESTORE`. The payload is the commands that recreate the value,
 //! as the AOF rewrite writes them, between a mark and a checksum. It is not
-//! Valkey's RDB encoding, so the two cannot restore each other's.
+//! Valkey's RDB encoding, which `RESTORE` takes too: Valkey cannot restore
+//! ours.
 
 use std::cell::RefCell;
 
@@ -12,6 +13,7 @@ use super::{Context, Error, GENERIC_EVENT, Log, Result, UnixMillis, parse_int};
 use crate::aof::{Sink, write_value};
 use crate::db::{Bytes, Db, DbIndex, Value};
 use crate::eviction::Access;
+use crate::rdb;
 use crate::resp::{self, Reply};
 
 const MAGIC: &[u8] = b"MQKV\x01";
@@ -101,6 +103,15 @@ fn load(key: &[u8], payload: &[u8]) -> std::result::Result<Value, Error> {
 }
 
 fn build(db: &mut Db, key: &[u8], payload: &[u8]) -> std::result::Result<Value, Error> {
+    if !payload.starts_with(MAGIC) {
+        return match rdb::restore(db, key, payload) {
+            // One with nothing in it makes no key.
+            Ok(()) => db.remove(key).ok_or(BAD_DATA),
+            Err(rdb::Refused::Payload) => Err(BAD_PAYLOAD),
+            Err(rdb::Refused::Data) => Err(BAD_DATA),
+        };
+    }
+
     let body = payload.len().checked_sub(SUM).ok_or(BAD_PAYLOAD)?;
     let (body, sum) = payload.split_at(body);
 

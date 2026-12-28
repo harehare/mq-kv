@@ -106,3 +106,75 @@ fn a_damaged_dump_never_makes_it_panic() {
         }
     }
 }
+
+/// `DUMP` of Valkey 9.2.2 for `SET`, `HSET`, `ZADD` and `RPUSH`.
+const PAYLOADS: [(&str, &str, &str); 4] = [
+    ("000568656c6c6f5100c587ab9406f9ae77", "GET k", "hello"),
+    (
+        "101414000000040081610201018162028374776f04ff5100a2ddc1c7822fe56f",
+        "HMGET k a b",
+        "[1 two]",
+    ),
+    (
+        "110f0f000000020081610283312e3504ff5100aef91afbe343f3e5",
+        "ZRANGE k 0 -1 WITHSCORES",
+        "[a 1.5]",
+    ),
+    (
+        "1201020d0d0000000200816102816202ff5100ce1e7e6b708c35cc",
+        "LRANGE k 0 -1",
+        "[a b]",
+    ),
+];
+
+#[test]
+fn restore_takes_what_valkey_dumps() {
+    let dir = temp("rdb-restore");
+    fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("log.aof");
+    let log = log.to_str().unwrap();
+    let (mut server, mut client) = program(&["--aof", log]);
+    let bytes = |hex: &str| -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let restore = |client: &mut Client, key: &str, payload: &[u8]| {
+        let args = [b"RESTORE", key.as_bytes(), b"0", payload, b"REPLACE"];
+        let mut out = Vec::new();
+        mq_kv::resp::encode_command(&args.map(<[u8]>::to_vec), &mut out);
+        client.write(&out);
+        client.read()
+    };
+
+    for (i, (hex, command, reply)) in PAYLOADS.iter().enumerate() {
+        let key = format!("k{i}");
+        assert_eq!(restore(&mut client, &key, &bytes(hex)), "+OK", "{command}");
+        assert_eq!(
+            client.run(&command.replace(" k", &format!(" {key}"))),
+            *reply
+        );
+    }
+
+    let good = bytes(PAYLOADS[0].0);
+    let mut bad = good.clone();
+    bad[2] ^= 1;
+    assert!(restore(&mut client, "bad", &bad).contains("version or checksum"));
+    assert!(restore(&mut client, "bad", &good[..5]).contains("version or checksum"));
+    assert_eq!(client.run("EXISTS bad"), ":0");
+
+    // The log brings them back.
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let (mut server, mut client) = program(&["--aof", log]);
+
+    for (i, (_, command, reply)) in PAYLOADS.iter().enumerate() {
+        let command = command.replace(" k", &format!(" k{i}"));
+        assert_eq!(client.run(&command), *reply, "{command}");
+    }
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}

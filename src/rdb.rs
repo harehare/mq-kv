@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use crate::command::{self, Context, Log, claim_command, entries_read, table};
-use crate::db::{Bytes, Databases, DbIndex};
+use crate::db::{Bytes, Databases, Db, DbIndex};
 use crate::resp::Reply;
 use crate::stream::StreamId;
 
@@ -309,17 +309,16 @@ fn words(text: &str) -> Bytes {
     text.as_bytes().to_vec()
 }
 
-/// The keyspace being filled, one database at a time.
-struct Builder {
-    dbs: Databases,
-    at: DbIndex,
-    log: Log,
+/// The keyspace being filled.
+struct Builder<'a> {
+    db: &'a mut Db,
+    log: &'a mut Log,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn run(&mut self, args: &[Bytes]) -> Result<()> {
         let command = table::lookup(&args[0]).ok_or_else(|| damaged("value"))?;
-        let mut ctx = Context::replaying(&mut self.dbs[self.at], &mut self.log);
+        let mut ctx = Context::replaying(self.db, self.log);
 
         match command::run(&mut ctx, command.command, args) {
             Reply::Error(e) => Err(format!("{}: {e}", command.name)),
@@ -718,16 +717,55 @@ fn body(data: &[u8]) -> Result<&[u8]> {
         .ok_or_else(cut)
 }
 
+/// Why a `DUMP` payload of Valkey or Redis is refused.
+pub(crate) enum Refused {
+    /// Its version or checksum: it may not be such a payload at all.
+    Payload,
+    /// What it holds cannot be read.
+    Data,
+}
+
+/// Makes `key` in `db` from a `DUMP` payload of Valkey or Redis: the type, the
+/// value as a file has it, the version and the checksum.
+pub(crate) fn restore(db: &mut Db, key: &[u8], payload: &[u8]) -> std::result::Result<(), Refused> {
+    let (covered, sum) = payload.split_last_chunk::<8>().ok_or(Refused::Payload)?;
+    let (body, version) = covered.split_last_chunk::<2>().ok_or(Refused::Payload)?;
+    let version = u32::from(u16::from_le_bytes(*version));
+
+    if !(1..=VALKEY_VERSION).contains(&version) || crc64(covered) != u64::from_le_bytes(*sum) {
+        return Err(Refused::Payload);
+    }
+
+    let mut input = Reader(body);
+    let kind = input.byte().map_err(|_| Refused::Data)?;
+
+    // Only Valkey means a hash with expiring fields or a path hash by these.
+    if kind >= HASH_2 && version < 80 {
+        return Err(Refused::Data);
+    }
+
+    let mut log = Log::default();
+    let mut builder = Builder { db, log: &mut log };
+    // Expired fields are kept: they end as any others do.
+    builder
+        .value(kind, key, &mut input, 0, true)
+        .map_err(|_| Refused::Data)?;
+
+    if !input.0.is_empty() {
+        return Err(Refused::Data);
+    }
+
+    Ok(())
+}
+
 /// Reads a whole file into a keyspace of its own, so that a file that cannot be
 /// read changes nothing. Keys whose time has passed at `now` are left out.
 pub fn load(data: &[u8], now: u64) -> Result<(Databases, Loaded)> {
     let redis = data.starts_with(b"REDIS");
     let mut input = Reader(body(data)?);
-    let mut builder = Builder {
-        dbs: Databases::default(),
-        at: DbIndex::FIRST,
-        log: Log::default(),
-    };
+    let mut dbs = Databases::default();
+    let mut at = DbIndex::FIRST;
+    let mut log = Log::default();
     let mut loaded = Loaded::default();
     let mut expiry = None;
 
@@ -736,7 +774,7 @@ pub fn load(data: &[u8], now: u64) -> Result<(Databases, Loaded)> {
             END => break,
             SELECTDB => {
                 let number = input.length()?;
-                builder.at = i64::try_from(number)
+                at = i64::try_from(number)
                     .ok()
                     .and_then(DbIndex::new)
                     .ok_or_else(|| format!("database {number} is more than there are"))?;
@@ -773,6 +811,11 @@ pub fn load(data: &[u8], now: u64) -> Result<(Databases, Loaded)> {
                 let make = expiry.is_none_or(|at| at > now);
                 let named = |e: String| format!("key {:?}: {e}", String::from_utf8_lossy(&key));
 
+                let mut builder = Builder {
+                    db: &mut dbs[at],
+                    log: &mut log,
+                };
+
                 if redis && kind >= HASH_2 {
                     return Err(named(format!("type {kind} is particular to Redis")));
                 }
@@ -796,9 +839,9 @@ pub fn load(data: &[u8], now: u64) -> Result<(Databases, Loaded)> {
     }
 
     // Counted at the end: a hash whose fields had all expired is not there.
-    loaded.keys = builder.dbs.iter().map(|(_, db)| db.dict.len()).sum();
+    loaded.keys = dbs.iter().map(|(_, db)| db.dict.len()).sum();
 
-    Ok((builder.dbs, loaded))
+    Ok((dbs, loaded))
 }
 
 #[cfg(test)]

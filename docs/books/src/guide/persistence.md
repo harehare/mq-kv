@@ -68,6 +68,12 @@ into Valkey and save it again. Writes made on the other server after the dump do
 over. The whole file is held in memory while it loads, and `--maxmemory` is not applied
 until the server runs.
 
+### Single keys
+
+`RESTORE` takes a `DUMP` payload of Valkey as well as one of `mq-kv`, so `MIGRATE` on a
+Valkey server can send keys here. It does not go the other way: `DUMP` of `mq-kv` has a
+form of its own.
+
 ### Without stopping writes
 
 Follow the other server as its replica, and take over once it is caught up:
@@ -82,8 +88,8 @@ mq-kv --aof data.aof --primaryauth PASSWORD --replicaof HOST PORT
 3. Run `REPLICAOF NO ONE` here, and point the clients at this server.
 
 It takes a full copy, and again after every lost connection. `mq-kv` stops following, and
-says why in its log, at anything it cannot apply: `RESTORE`, `FUNCTION` and module
-commands among them. `master_link_status` then stays `down`: check it before step 3. The
+says why in its log, at anything it cannot apply: `FUNCTION` and module commands among
+them. `master_link_status` then stays `down`: check it before step 3. The
 same data and forms come over as with a dump.
 
 ## Backups
