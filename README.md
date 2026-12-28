@@ -15,7 +15,7 @@ and **agent memory** that can be searched within a token budget.
 
 ## Features
 
-- Strings, hashes, lists, sets and sorted sets, with expiry
+- Strings, hashes, path hashes, lists, sets and sorted sets, with expiry
 - `MD.*`: sections, appends and mq queries on Markdown
 - `MEM.*`: notes ranked by word match, importance, recency and use
 - Transactions, Pub/Sub and blocking pops for queues

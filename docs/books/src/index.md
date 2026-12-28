@@ -5,7 +5,7 @@
 `mq-kv` is an in-memory key-value store for Markdown, prompts and agent memory. It speaks
 the Redis protocol (RESP2 and RESP3), so existing clients work.
 
-- The usual types: strings, hashes, lists, sets and sorted sets
+- The usual types: strings, hashes, path hashes, lists, sets and sorted sets
 - [Markdown documents](guide/markdown.md), queryable with mq
 - [Agent memory](guide/memory.md), searched within a token budget
 
