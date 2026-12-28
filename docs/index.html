@@ -132,11 +132,11 @@
         <div class="wrap">
           <h2>What you expect from a key-value store</h2>
           <div class="cards">
-            <div class="card"><h3>Data types</h3><p>Strings, hashes, lists, sets and sorted sets, with expiry.</p></div>
-            <div class="card"><h3>Queues and transactions</h3><p><code>BLPOP</code>, <code>MULTI</code>, <code>EXEC</code> and <code>WATCH</code>.</p></div>
-            <div class="card"><h3>Pub/Sub</h3><p>Channels and patterns, with ACL rules for both.</p></div>
+            <div class="card"><h3>Data types</h3><p>Strings, hashes, lists, sets, sorted sets and streams, with expiry; also path hashes, geo, HyperLogLog and bitmaps.</p></div>
+            <div class="card"><h3>Queues, transactions and Pub/Sub</h3><p><code>BLPOP</code>, consumer groups, <code>MULTI</code>, <code>WATCH</code> and channels with ACL rules.</p></div>
+            <div class="card"><h3>Moving over</h3><p>Bring data from Valkey or Redis by a dump, or follow the old server until you switch.</p></div>
             <div class="card"><h3>Persistence</h3><p>Append-only file with rewrite, and scheduled backups.</p></div>
-            <div class="card"><h3>Replication</h3><p>Asynchronous read replicas with manual failover.</p></div>
+            <div class="card"><h3>Replication</h3><p>Read replicas, waiting for them when you ask, and automatic failover in a group.</p></div>
             <div class="card"><h3>Security</h3><p>Passwords, ACLs, TLS and memory limits with eviction.</p></div>
           </div>
         </div>

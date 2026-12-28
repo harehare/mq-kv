@@ -1,6 +1,8 @@
 # Valkey Compatibility
 
-`mq-kv` answers 238 of Valkey's 274 command names. `scripts/compat.py` sends the same
+`mq-kv` answers 257 of Valkey's 274 command names. Missing are Lua scripts and functions
+(`EVAL`, `FCALL`, `FUNCTION`, `SCRIPT` and their variants), commands for debugging and
+internal use, `LOLWUT` and `CLUSTERSCAN`. `scripts/compat.py` sends the same
 requests to both servers and compares the replies:
 
 ```sh
@@ -8,8 +10,11 @@ python3 scripts/compat.py 6380 6379    # mq-kv's port, then Valkey's
 ```
 
 The cases in the script, run with both RESP2 and RESP3, matched Valkey 9.2.2 when last
-compared. `DUMP` and `COMMAND` are not among them yet. They compare error codes rather than error texts, and
-ignore the order of unordered replies.
+compared, but for `MODULE LIST`: there are no modules here. They compare error codes rather
+than error texts, and ignore the order of unordered replies.
+
+Data can be [moved over from Valkey or Redis](../guide/persistence.md#moving-from-valkey-or-redis)
+by a dump, key by key, or by following the old server.
 
 Unlike Valkey, a reply that gathers more than 256 MiB of strings is refused with
 `ERR reply is too large`, so that a short request naming one large value many

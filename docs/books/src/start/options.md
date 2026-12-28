@@ -30,9 +30,14 @@
 | `--aclfile PATH` | Users and rules | none |
 | `--tls-cert FILE`, `--tls-key FILE` | Serve TLS only | off |
 | `--tls-ca-cert FILE` | Require client certificates | off |
-| `--replicaof HOST PORT` | Copy a primary | |
+| `--replicaof HOST PORT` | Copy a primary, of `mq-kv`, Valkey or Redis | |
 | `--primaryuser NAME`, `--primaryauth PASSWORD` | Log in to the primary | |
 | `--repl-tls-ca FILE` | Verify the primary over TLS | |
+| `--group HOST:PORT,...` | [Servers that choose their primary](../guide/replication.md#automatic-failover) | off |
+| `--group-me HOST:PORT` | Which of the group this server is | `ADDR` |
+| `--group-size N` | Servers there are, for a majority without `--group` | off |
+| `--protected-mode yes\|no` | Without a password, refuse other machines | `yes` |
+| `--import-rdb FILE` | [Fill an empty server from a dump](../guide/persistence.md#moving-from-valkey-or-redis) | |
 
 `MQKV_PASSWORD` and `MQKV_PRIMARY_PASSWORD` set the passwords without showing them in `ps`.
 

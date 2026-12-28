@@ -12,7 +12,9 @@ others. A [group](#automatic-failover) does it by itself.
 - Outside a group, nothing promotes a replica by itself.
 - A replica serves reads and cannot have replicas of its own.
 - While it takes a new copy it holds both, needing twice the memory.
-- The protocol is `mq-kv`'s own: it cannot replicate with Valkey or Redis.
+- Between `mq-kv` servers the protocol is its own. `mq-kv` can
+  [follow a Valkey or Redis primary](persistence.md#without-stopping-writes) to move over, but
+  neither can be a replica of `mq-kv`.
 
 ## Waiting for writes
 

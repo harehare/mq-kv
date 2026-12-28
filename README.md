@@ -15,12 +15,15 @@ and **agent memory** that can be searched within a token budget.
 
 ## Features
 
-- Strings, hashes, path hashes, lists, sets and sorted sets, with expiry
+- Strings, hashes, path hashes, lists, sets, sorted sets and streams, with expiry, and
+  geospatial, HyperLogLog and bitmap commands
 - `MD.*`: sections, appends and mq queries on Markdown
 - `MEM.*`: notes ranked by word match, importance, recency and use
 - Transactions, Pub/Sub and blocking pops for queues
 - Scripts in the mq language (experimental)
-- Append-only file, backups and asynchronous replication
+- Append-only file and backups
+- Replication, with automatic failover in a group
+- Moving over from Valkey or Redis: from a dump, or by following the server
 - Passwords, ACLs, TLS and `maxmemory` eviction
 
 ## Installation
@@ -48,6 +51,14 @@ MEM.SEARCH proj "release" BUDGET 500
 ```
 
 Without `--aof`, data is lost on exit.
+
+To bring data from Valkey or Redis, start an empty server with a dump, or follow the old one
+until you switch over; see
+[Moving from Valkey or Redis](docs/books/src/guide/persistence.md#moving-from-valkey-or-redis).
+
+```sh
+mq-kv --aof data.aof --import-rdb dump.rdb
+```
 
 ## Documentation
 
