@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use super::health::Health;
 use super::report::{cluster_info, node_line, nodes, shards, slots};
 use super::request::{Request, Reset, SlotChange};
-use super::{bulk, error, int, unknown};
+use super::{Cluster, bulk, error, int, unknown};
 use crate::address::Address;
 use crate::cluster::{Member, NodeId, ShardId, Slots};
 use crate::command::table;
@@ -17,6 +17,169 @@ use crate::slot::Slot;
 
 /// How long `FORGET` keeps a member from being learned of again.
 const BAN: Duration = Duration::from_secs(60);
+
+/// What the commands that change the cluster do. `keys` is how many this server
+/// holds.
+impl Cluster {
+    /// Notes a change to what this server says of itself, to be saved and told.
+    fn changed(&mut self) {
+        self.view.changed();
+        self.dirty = true;
+    }
+
+    fn forget(&mut self, id: NodeId) -> Result<Reply, Reply> {
+        let view = &mut self.view;
+
+        if id == view.me.id {
+            return Err(error("ERR I tried hard but I can't forget myself..."));
+        }
+
+        if view.me.primary == Some(id) {
+            return Err(error("ERR Can't forget my master!"));
+        }
+
+        if view.others.remove(&id).is_none() {
+            return Err(error(format!("ERR Unknown node {id}")));
+        }
+
+        view.settle();
+        self.banned.insert(id, Instant::now() + BAN);
+        self.dirty = true;
+        Ok(Reply::ok())
+    }
+
+    /// Returns whether the data goes too: a replica's is a copy of another's.
+    fn reset(&mut self, reset: Reset, keys: usize) -> Result<bool, Reply> {
+        let view = &mut self.view;
+
+        if keys > 0 && !view.me.is_replica() {
+            return Err(error(
+                "ERR CLUSTER RESET can't be called with master nodes containing keys",
+            ));
+        }
+
+        let was_replica = view.me.primary.take().is_some();
+        (view.copied, view.voted) = (None, Epoch::default());
+
+        if was_replica {
+            view.me.shard = ShardId::random();
+        }
+
+        view.others.clear();
+        view.moving.clear();
+        view.me.slots = Slots::default();
+
+        if reset == Reset::Hard {
+            view.me.id = NodeId::random();
+            view.me.shard = ShardId::random();
+            (view.me.epoch, view.current_epoch) = Default::default();
+        }
+
+        self.meeting.clear();
+        self.health = Health::default();
+        self.changed();
+        Ok(was_replica)
+    }
+
+    fn replicate(&mut self, id: NodeId, keys: usize) -> Result<Reply, Reply> {
+        let view = &mut self.view;
+
+        if id == view.me.id {
+            return Err(error("ERR Can't replicate myself"));
+        }
+
+        let Some(primary) = view.others.get(&id) else {
+            return Err(error(format!("ERR Unknown node {id}")));
+        };
+
+        if primary.is_replica() {
+            return Err(error("ERR I can only replicate a master, not a replica."));
+        }
+
+        // What it holds would be dropped for the other's data.
+        if !view.me.is_replica() && (keys > 0 || !view.served(view.me.id).is_empty()) {
+            return Err(error(
+                "ERR To set a master the node must be empty and without assigned slots.",
+            ));
+        }
+
+        view.me.shard = primary.shard;
+        view.me.primary = Some(id);
+        view.me.slots = Slots::default();
+        self.changed();
+        // Told at once: the others are to know of the replica.
+        self.told_at = None;
+        Ok(Reply::ok())
+    }
+
+    fn change_slots(&mut self, change: SlotChange, slots: &[Slot]) -> Result<Reply, Reply> {
+        let view = &mut self.view;
+        let adding = change == SlotChange::Add;
+
+        if adding && view.me.is_replica() {
+            return Err(error("ERR A replica serves no slots of its own"));
+        }
+
+        for &slot in slots {
+            let refused = match (change, view.owner(slot)) {
+                (SlotChange::Add, Some(_)) => "busy",
+                (SlotChange::Remove, None) => "unassigned",
+                _ => continue,
+            };
+            let why = format!("ERR Slot {} is already {refused}", slot.get());
+            return Err(error(why));
+        }
+
+        for &slot in slots {
+            // One that is another's is only its to give up.
+            view.me.slots.set(slot, adding);
+        }
+
+        self.changed();
+        Ok(Reply::ok())
+    }
+
+    fn flush_slots(&mut self, keys: usize) -> Result<Reply, Reply> {
+        if keys > 0 {
+            return Err(error("ERR DB must be empty to perform CLUSTER FLUSHSLOTS."));
+        }
+
+        self.view.me.slots = Slots::default();
+        self.changed();
+        Ok(Reply::ok())
+    }
+
+    fn set_config_epoch(&mut self, epoch: Epoch) -> Result<Reply, Reply> {
+        let view = &mut self.view;
+
+        if !view.others.is_empty() {
+            return Err(error(
+                "ERR The user can assign a config epoch only when the node does not know any \
+                 other node.",
+            ));
+        }
+
+        if view.me.epoch != Epoch::default() {
+            return Err(error("ERR Node config epoch is already non-zero"));
+        }
+
+        view.me.epoch = epoch;
+        view.current_epoch = view.current_epoch.max(epoch);
+        self.changed();
+        Ok(Reply::ok())
+    }
+
+    fn bump_epoch(&mut self) -> Reply {
+        // Nothing to do if no other has as high an epoch.
+        if self.view.highest_alone() {
+            return Reply::Simple("STILL");
+        }
+
+        self.view.take_new_epoch();
+        self.changed();
+        Reply::Simple("BUMPED")
+    }
+}
 
 impl Store {
     /// `CLUSTER subcommand ...` of `id`.
@@ -85,52 +248,9 @@ impl Store {
                     .insert(Address::new(ip.to_string(), port), Instant::now());
                 Reply::ok()
             }
-            Request::Forget(id) => {
-                if id == view.me.id {
-                    return Err(error("ERR I tried hard but I can't forget myself..."));
-                }
-
-                if view.me.primary == Some(id) {
-                    return Err(error("ERR Can't forget my master!"));
-                }
-
-                if view.others.remove(&id).is_none() {
-                    return Err(error(format!("ERR Unknown node {id}")));
-                }
-
-                view.settle();
-                cluster.banned.insert(id, Instant::now() + BAN);
-                cluster.dirty = true;
-                Reply::ok()
-            }
+            Request::Forget(id) => cluster.forget(id)?,
             Request::Reset(reset) => {
-                if keys > 0 && view.me.primary.is_none() {
-                    return Err(error(
-                        "ERR CLUSTER RESET can't be called with master nodes containing keys",
-                    ));
-                }
-
-                flush = view.me.primary.take().is_some();
-                (view.copied, view.voted) = (None, Epoch::default());
-
-                if flush {
-                    view.me.shard = ShardId::random();
-                }
-
-                view.others.clear();
-                view.moving.clear();
-                view.me.slots = Slots::default();
-
-                if reset == Reset::Hard {
-                    view.me.id = NodeId::random();
-                    view.me.shard = ShardId::random();
-                    (view.me.epoch, view.current_epoch) = Default::default();
-                }
-
-                view.changed();
-                cluster.meeting.clear();
-                cluster.health = Health::default();
-                cluster.dirty = true;
+                flush = cluster.reset(reset, keys)?;
                 Reply::ok()
             }
             Request::Slots => slots(cluster),
@@ -146,110 +266,16 @@ impl Store {
                 let line = |m: &Member| bulk(node_line(cluster, m).trim_end());
                 Reply::Array(cluster.view.replicas(id).map(line).collect())
             }
-            Request::Replicate(id) => {
-                if id == view.me.id {
-                    return Err(error("ERR Can't replicate myself"));
-                }
-
-                let Some(primary) = view.others.get(&id) else {
-                    return Err(error(format!("ERR Unknown node {id}")));
-                };
-
-                if primary.is_replica() {
-                    return Err(error("ERR I can only replicate a master, not a replica."));
-                }
-
-                // What it holds would be dropped for the other's data.
-                if !view.me.is_replica() && (keys > 0 || !view.served(view.me.id).is_empty()) {
-                    return Err(error(
-                        "ERR To set a master the node must be empty and without assigned slots.",
-                    ));
-                }
-
-                view.me.shard = primary.shard;
-                view.me.primary = Some(id);
-                view.me.slots = Slots::default();
-                view.changed();
-                cluster.dirty = true;
-                // Told at once: the others are to know of the replica.
-                cluster.told_at = None;
-                Reply::ok()
-            }
+            Request::Replicate(id) => cluster.replicate(id, keys)?,
             Request::CountKeys(slot) => int(self.dbs[DbIndex::FIRST].dict.slot_len(slot)),
             Request::GetKeys(slot, count) => {
                 let found = self.dbs[DbIndex::FIRST].dict.slot(slot).take(count);
                 Reply::Array(found.map(|(key, _)| Reply::Bulk(key.to_vec())).collect())
             }
-            Request::ChangeSlots(change, slots) => {
-                let adding = change == SlotChange::Add;
-
-                if adding && view.me.primary.is_some() {
-                    return Err(error("ERR A replica serves no slots of its own"));
-                }
-
-                for &slot in &slots {
-                    let taken = view.owner(slot).is_some();
-
-                    if adding && taken {
-                        let why = format!("ERR Slot {} is already busy", slot.get());
-                        return Err(error(why));
-                    }
-
-                    if !adding && !taken {
-                        let why = format!("ERR Slot {} is already unassigned", slot.get());
-                        return Err(error(why));
-                    }
-                }
-
-                for slot in slots {
-                    // One that is another's is only its to give up.
-                    view.me.slots.set(slot, adding);
-                }
-
-                view.changed();
-                cluster.dirty = true;
-                Reply::ok()
-            }
-            Request::FlushSlots => {
-                if keys > 0 {
-                    return Err(error("ERR DB must be empty to perform CLUSTER FLUSHSLOTS."));
-                }
-
-                view.me.slots = Slots::default();
-                view.changed();
-                cluster.dirty = true;
-                Reply::ok()
-            }
-            Request::SetConfigEpoch(epoch) => {
-                if !view.others.is_empty() {
-                    return Err(error(
-                        "ERR The user can assign a config epoch only when the node does not \
-                         know any other node.",
-                    ));
-                }
-
-                if view.me.epoch != Epoch::default() {
-                    return Err(error("ERR Node config epoch is already non-zero"));
-                }
-
-                view.me.epoch = epoch;
-                view.current_epoch = view.current_epoch.max(epoch);
-                view.changed();
-                cluster.dirty = true;
-                Reply::ok()
-            }
-            Request::BumpEpoch => {
-                // Nothing to do if no other has as high an epoch.
-
-                if view.highest_alone() {
-                    Reply::Simple("STILL")
-                } else {
-                    view.take_new_epoch();
-                    view.changed();
-                    cluster.dirty = true;
-                    Reply::Simple("BUMPED")
-                }
-            }
+            Request::ChangeSlots(change, slots) => cluster.change_slots(change, &slots)?,
+            Request::FlushSlots => cluster.flush_slots(keys)?,
+            Request::SetConfigEpoch(epoch) => cluster.set_config_epoch(epoch)?,
+            Request::BumpEpoch => cluster.bump_epoch(),
             Request::SetSlot(slot, state) => {
                 if self.set_slot(slot, state)? {
                     self.save_cluster();
