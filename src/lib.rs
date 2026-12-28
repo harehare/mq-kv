@@ -38,6 +38,7 @@ pub mod position;
 pub mod prefetch;
 #[allow(unsafe_code)]
 pub mod ranked;
+pub mod rdb;
 pub mod recall;
 pub mod replication;
 pub mod resp;

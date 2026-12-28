@@ -33,7 +33,7 @@ use crate::position::{HistoryId, Offset};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -52,6 +52,7 @@ use crate::db::{Databases, DbIndex, now_ms};
 use crate::eviction::{self, Policy};
 use crate::hash::Trusted;
 use crate::memory;
+use crate::rdb;
 use crate::replication::Credentials;
 use crate::resp;
 use crate::stats::Stats;
@@ -393,6 +394,27 @@ impl Store {
         }
 
         self.aof = Some(aof);
+    }
+
+    /// Fills an empty server from an RDB file of Valkey or Redis, and writes it
+    /// all to the log. To be called before serving.
+    pub fn import_rdb(&mut self, path: &Path) -> io::Result<rdb::Loaded> {
+        if !self.dbs.is_empty() {
+            return Err(io::Error::other(
+                "there is data already: import into an empty server",
+            ));
+        }
+
+        let data = std::fs::read(path)?;
+        let now = now_ms();
+        let (dbs, loaded) = rdb::load(&data, now).map_err(io::Error::other)?;
+        self.dbs = dbs;
+
+        if let Some(aof) = &mut self.aof {
+            aof.rewrite_now(&self.dbs, now)?;
+        }
+
+        Ok(loaded)
     }
 
     /// With `sync-replicas`, holds back reads of data loaded from disk until

@@ -29,6 +29,7 @@ limits       --maxmemory BYTES[kb|mb|gb]  --maxmemory-policy NAME
              --maxclients N  --timeout SECONDS
              --slowlog-log-slower-than MICROS  --slowlog-max-len N
 events       --notify-keyspace-events FLAGS
+migration    --import-rdb FILE, to fill an empty server from a dump of Valkey or Redis
 access       --requirepass PASSWORD  --aclfile PATH  --protected-mode yes|no
              --tls-cert FILE  --tls-key FILE  --tls-ca-cert FILE
 replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
@@ -120,6 +121,7 @@ fn run() -> io::Result<()> {
     let (mut group, mut group_me) = (None, None);
     let mut path = None;
     let (mut to_check, mut fix) = (None, None);
+    let mut import = None;
     let mut policy = Fsync::default();
     let mut auto = AutoRewrite::default();
     let mut config = Config {
@@ -172,6 +174,7 @@ fn run() -> io::Result<()> {
                     let value = args.next().ok_or_else(usage)?;
                     fix = Some(value.parse().map_err(io::Error::other)?);
                 }
+                "--import-rdb" => import = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
                 "--appendfsync" => {
                     let value = args.next().ok_or_else(usage)?;
                     policy = value.parse().map_err(io::Error::other)?;
@@ -353,6 +356,22 @@ fn run() -> io::Result<()> {
         let mut aof = Aof::open(&path, policy, &mut store.dbs)?;
         aof.auto = auto;
         store.set_aof(aof);
+    }
+
+    if let Some(file) = import {
+        if primary.is_some() || group.is_some() {
+            return Err(io::Error::other(
+                "--import-rdb does not go with --replicaof or --group",
+            ));
+        }
+
+        let loaded = store
+            .import_rdb(&file)
+            .map_err(|e| io::Error::other(format!("cannot import {}: {e}", file.display())))?;
+        eprintln!(
+            "mq-kv: imported {} keys, leaving out {} that had expired",
+            loaded.keys, loaded.expired
+        );
     }
 
     if let Some(members) = group {

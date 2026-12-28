@@ -48,6 +48,26 @@ The server stops instead under `appendfsync always`, in a `--group`, where anoth
 takes over, and as a replica, which cannot refuse what its primary sends. It also stops when
 the disk fails to sync, since what reached it is then unknown.
 
+## Moving from Valkey or Redis
+
+Save a dump there (`SAVE`, then take `dump.rdb`), and start an empty server with it, once:
+
+```sh
+mq-kv --aof data.aof --import-rdb dump.rdb
+```
+
+Strings, lists, sets, sorted sets, hashes, path hashes, streams with their groups, expiry
+times and the databases come over, and are written to the AOF before the server listens.
+Keys whose time has passed are left out. The next start takes `--aof` alone: with data
+there already, `--import-rdb` is refused.
+
+Dumps of Valkey up to 9.2 are read, and of Redis the types it shares with Valkey. Lua
+functions, module data, the types particular to Redis, and the forms written before Redis
+7.0 stop the load with an error, so that nothing is left out unnoticed; load an old dump
+into Valkey and save it again. Writes made on the other server after the dump do not come
+over. The whole file is held in memory while it loads, and `--maxmemory` is not applied
+until the server runs.
+
 ## Backups
 
 Set `--backup-dir`, then run `BGSAVE` or use `--backup-every`. Clients are

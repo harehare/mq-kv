@@ -987,6 +987,21 @@ impl Aof {
         self.end_rewrite();
     }
 
+    /// As `start_rewrite`, and waits for the new file to be in place.
+    pub fn rewrite_now(&mut self, dbs: &Databases, now: u64) -> io::Result<()> {
+        self.start_rewrite(dbs, now);
+
+        while self.is_rewriting() {
+            std::thread::sleep(Duration::from_millis(1));
+            self.finish_rewrite()?;
+        }
+
+        match self.failed_at {
+            None => Ok(()),
+            Some(_) => Err(io::Error::other("the AOF could not be rewritten")),
+        }
+    }
+
     /// Starts a new file, to be given data by `write_rewrite`.
     /// The caller has checked that no rewrite is running.
     pub fn begin_rewrite(&mut self) {
