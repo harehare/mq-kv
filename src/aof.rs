@@ -273,15 +273,14 @@ impl<'a, R: Read> Commands<'a, R> {
     fn next(&mut self) -> io::Result<Option<Logged>> {
         loop {
             let rest = &self.buffer[self.used..];
-            let refuse = |what: &str| corrupt(what, self.offset());
 
             if rest.first().is_some_and(|&first| first != b'*') {
-                return Err(refuse("expected a command"));
+                return self.cut_short_by_zeros("expected a command");
             }
 
             match resp::parse(rest) {
                 Ok(Some((args, length))) => {
-                    let logged = Logged::parse(args).map_err(refuse)?;
+                    let logged = Logged::parse(args).map_err(|e| corrupt(e, self.offset()))?;
                     self.last = self.used;
                     self.used += length;
 
@@ -300,12 +299,50 @@ impl<'a, R: Read> Commands<'a, R> {
 
                     return Ok(Some(logged));
                 }
-                Err(resp::ProtocolError(e)) => return Err(refuse(e)),
+                Err(resp::ProtocolError(e)) => return self.cut_short_by_zeros(e),
                 Ok(None) => {}
             }
 
             if !self.fill()? {
                 return Ok(None);
+            }
+        }
+    }
+
+    /// `None`, as at the end, if what cannot be read is where writing stopped
+    /// and nothing but zeros follows: a power cut may leave the length of a file
+    /// and not what was written. Else refuses the log as `what`.
+    fn cut_short_by_zeros(&mut self, what: &str) -> io::Result<Option<Logged>> {
+        let rest = &self.buffer[self.used..];
+        let written = rest
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |last| last + 1);
+        let unfinished = written < rest.len()
+            && match &rest[..written] {
+                [] => true,
+                begun @ [b'*', ..] => matches!(resp::parse(begun), Ok(None)),
+                _ => false,
+            };
+
+        if unfinished && self.only_zeros_left()? {
+            return Ok(None);
+        }
+
+        Err(corrupt(what, self.offset()))
+    }
+
+    /// Whether all that is not in `buffer` yet is zeros. Reads it up.
+    fn only_zeros_left(&mut self) -> io::Result<bool> {
+        let mut part = vec![0; CHUNK];
+
+        loop {
+            match self.file.read(&mut part) {
+                Ok(0) => return Ok(true),
+                Ok(n) if part[..n].iter().all(|&b| b == 0) => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
             }
         }
     }

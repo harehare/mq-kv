@@ -6,9 +6,10 @@ With `--aof PATH`, every change is appended to the file and replayed on start.
 `--appendfsync` chooses when it reaches the disk: `always`, `everysec` or `no`.
 
 The file is rewritten as it grows, or on `BGREWRITEAOF`. A write cut short by a crash is
-dropped on load, as is an unfinished transaction. A file damaged anywhere else is refused, with
-the byte where it goes wrong: a server never starts with part of the data and throws away the
-rest. See [below](#a-damaged-file) for what to do then.
+dropped on load, as is an unfinished transaction and a tail of zeros, which a power cut can
+leave where the length of the file reached the disk and what was written did not. A file
+damaged anywhere else is refused, with the byte where it goes wrong: a server never starts
+with part of the data and throws away the rest. See [below](#a-damaged-file) for what to do then.
 
 Checksums are written between the commands, every 4 KB and a second after the last change, so
 that a value that was damaged is noticed on start too. What was written in the last second before

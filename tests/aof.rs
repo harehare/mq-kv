@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use mq_kv::aof::{Aof, Fsync};
+use mq_kv::aof::{self, Aof, Fsync};
 use mq_kv::command::{self, Context, Log};
 use mq_kv::db::{Databases, Db, DbIndex, Value};
 use mq_kv::resp::Reply;
@@ -45,6 +45,43 @@ fn drops_an_unfinished_tail() {
     assert_eq!(string(&mut db, "k").as_deref(), Some("v"));
     assert_eq!(std::fs::read(&path).unwrap(), whole);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn zeros_that_a_power_cut_left_at_the_end_are_dropped() {
+    // The length of a file may reach the disk and what was written not.
+    let path = temp("zeros");
+    let whole = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+
+    for (tail, zeros) in [
+        (&b""[..], 1),
+        (b"", 100_000),
+        // More than is read at a time.
+        (b"", 3_000_000),
+        // A command of which only the start came through, or only its length.
+        (b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nab", 3),
+        (b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nab", 100),
+        (b"*1\r\n$5\r\nMULTI\r\n", 9000),
+    ] {
+        let log = [&whole[..], tail, &vec![0; zeros]].concat();
+        std::fs::write(&path, &log).unwrap();
+        let report = aof::check(&path).unwrap();
+        assert!(report.damage.is_none(), "{report}");
+        assert_eq!(
+            (report.size, report.good),
+            (log.len() as u64, whole.len() as u64)
+        );
+
+        let mut db = load(&path).unwrap();
+        assert_eq!(string(&mut db, "k").as_deref(), Some("v"));
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+    }
+
+    // Zeros with something after them are not the end of what was written.
+    std::fs::write(&path, [&whole[..], &[0; 100], whole].concat()).unwrap();
+    assert!(load(&path).is_err());
+    assert!(aof::check(&path).unwrap().damage.is_some());
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]
