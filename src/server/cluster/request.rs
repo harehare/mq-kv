@@ -1,10 +1,11 @@
 //! What a `CLUSTER` command asks for, read in full before anything is done.
 
 use super::migration::SlotState;
-use super::{error, named_slots, number, slot_of, unknown};
-use crate::cluster::{NodeId, NotAnId};
+use super::{error, number, unknown};
+use crate::cluster::{NodeId, NotAnId, Slots};
 use crate::position::Epoch;
-use crate::{db::Bytes, resp::Reply, slot::Slot};
+use crate::slot::{SLOTS, Slot};
+use crate::{db::Bytes, resp::Reply};
 use std::net::IpAddr;
 
 /// Whether slots are taken or given up.
@@ -149,4 +150,53 @@ impl<'a> Request<'a> {
             _ => return Err(unknown(sub)),
         })
     }
+}
+
+fn slot_of(arg: &[u8]) -> Result<Slot, Reply> {
+    number::<u16>(arg)
+        .filter(|&n| usize::from(n) < SLOTS)
+        .map(|n| Slot::wrapping(n.into()))
+        .ok_or_else(|| error("ERR Invalid or out of range slot"))
+}
+
+/// The slots that `ADDSLOTS` and its kin name, one by one or in ranges.
+fn named_slots(args: &[Bytes], ranges: bool) -> Result<Vec<Slot>, Reply> {
+    let mut all = Vec::new();
+
+    if !ranges {
+        for arg in args {
+            all.push(slot_of(arg)?);
+        }
+    } else {
+        let (pairs, []) = args.as_chunks::<2>() else {
+            return Err(error("ERR wrong number of arguments"));
+        };
+
+        for [first, last] in pairs {
+            let (first, last) = (slot_of(first)?, slot_of(last)?);
+
+            if first > last {
+                return Err(error(format!(
+                    "ERR start slot number {} is greater than end slot number {}",
+                    first.get(),
+                    last.get()
+                )));
+            }
+
+            all.extend((first.get()..=last.get()).map(|n| Slot::wrapping(n.into())));
+        }
+    }
+
+    let mut seen = Slots::default();
+
+    for &slot in &all {
+        if seen.has(slot) {
+            let why = format!("ERR Slot {} specified multiple times", slot.get());
+            return Err(error(why));
+        }
+
+        seen.set(slot, true);
+    }
+
+    Ok(all)
 }
