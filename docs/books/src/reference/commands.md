@@ -64,6 +64,19 @@ PHPREFIXES conf /app/db/pool WITHVALUES   # /app/db, then /app
 removes all that start with one. A path is any string: `/` has no meaning of its own, so
 `/a` is also a prefix of `/ab`. Fields do not expire on their own.
 
+## Taking over what a consumer left
+
+A group's reader that dies leaves what it was given pending. As in Redis 8.4,
+`XREADGROUP ... CLAIM <min-idle-ms> STREAMS key >` takes over the entries that
+have been pending that long, the longest first, and then reads new ones, in one
+command. `COUNT` covers both. Each entry then also carries how long it waited and
+how often it had been given out before, both 0 for a new one. With `BLOCK` it also
+wakes when a pending entry has waited long enough. Valkey has no `CLAIM`.
+
+```text
+XREADGROUP GROUP workers w2 COUNT 10 BLOCK 5000 CLAIM 60000 STREAMS jobs >
+```
+
 ## Scripts
 
 `MQ.EVAL script numkeys key... arg...` runs a script written in mq, with no other command

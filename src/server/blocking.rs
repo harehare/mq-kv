@@ -4,7 +4,7 @@
 
 use crate::position::Offset;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::session::Blocked;
 use super::{ClientId, Store};
@@ -14,6 +14,9 @@ use crate::command::{self, Timeout};
 use crate::db::{Bytes, DbIndex, Value};
 use crate::resp::{Args, Reply};
 
+/// How long a retry that falls in a pause is put off.
+const PAUSED_RETRY: Duration = Duration::from_millis(100);
+
 /// Who waits for which key, and what they are owed.
 #[derive(Default)]
 pub(super) struct Blocking {
@@ -22,6 +25,8 @@ pub(super) struct Blocking {
     /// When those with a timeout give up, soonest first, so that the loop need
     /// not look at every client each time round.
     pub(super) deadlines: BTreeSet<(Instant, ClientId)>,
+    /// When those are run again that time alone may give something.
+    retries: BTreeSet<(Instant, ClientId)>,
     /// Keys written since waiters were last served.
     ready: VecDeque<(DbIndex, Bytes)>,
     /// Replies not yet handed to their connections.
@@ -119,7 +124,73 @@ impl Store {
             empty,
             wait: None,
             deadline,
+            retry: None,
         });
+        self.schedule_retry(id);
+    }
+
+    /// Notes when a waiting command is next to run, if time alone may give it
+    /// something.
+    fn schedule_retry(&mut self, id: ClientId) {
+        let db = self.db_of(id);
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(blocked) = &mut session.blocked else {
+            return;
+        };
+
+        if blocked.spec.command != Command::Stream(StreamCmd::Xreadgroup) {
+            return;
+        }
+
+        if let Some(at) = blocked.retry.take() {
+            self.blocking.retries.remove(&(at, id));
+        }
+
+        let now = self.clock.now_ms();
+        blocked.retry = command::retry_after(&self.dbs[db], &blocked.args, now)
+            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+        self.blocking
+            .retries
+            .extend(blocked.retry.map(|at| (at, id)));
+    }
+
+    /// Runs again those whose time to look again has come.
+    fn retry_blocked(&mut self, now: Instant) {
+        let due: Vec<ClientId> = (self.blocking.retries.iter())
+            .take_while(|&&(at, _)| at <= now)
+            .map(|&(_, id)| id)
+            .collect();
+
+        if due.is_empty() {
+            return;
+        }
+
+        // No command came to move it on, maybe for long.
+        self.clock.restart();
+
+        for id in due {
+            // Nothing is to change meanwhile.
+            if self.is_paused() {
+                self.postpone_retry(id, now + PAUSED_RETRY);
+            } else {
+                self.run_blocked(id);
+            }
+        }
+
+        self.serve_blocked();
+    }
+
+    fn postpone_retry(&mut self, id: ClientId, until: Instant) {
+        let blocked = self.sessions.get_mut(&id).and_then(|s| s.blocked.as_mut());
+
+        if let Some(blocked) = blocked
+            && let Some(at) = blocked.retry.replace(until)
+        {
+            self.blocking.retries.remove(&(at, id));
+            self.blocking.retries.insert((until, id));
+        }
     }
 
     /// Stops a client waiting.
@@ -128,6 +199,10 @@ impl Store {
 
         if let Some(at) = blocked.deadline {
             self.blocking.deadlines.remove(&(at, id));
+        }
+
+        if let Some(at) = blocked.retry {
+            self.blocking.retries.remove(&(at, id));
         }
 
         if blocked.wait.is_some() {
@@ -180,10 +255,18 @@ impl Store {
             _ => command == Command::Stream(StreamCmd::Xreadgroup),
         };
 
-        if !wanted {
-            return;
+        if wanted {
+            self.run_blocked(id);
         }
+    }
 
+    /// Runs a waiting command again, and lets its client go if that gave
+    /// something.
+    fn run_blocked(&mut self, id: ClientId) {
+        let db = self.db_of(id);
+        let Some(blocked) = self.sessions.get(&id).and_then(|s| s.blocked.as_ref()) else {
+            return;
+        };
         let (spec, args) = (blocked.spec, blocked.args.clone());
         let before = self.position();
         let noted = self.unsynced.noted;
@@ -199,7 +282,9 @@ impl Store {
         self.note_writes(id, before);
         self.remember_reads(id, &spec, &args);
 
-        if !matches!(reply, Reply::Null | Reply::NullArray) && self.unblock(id).is_some() {
+        if matches!(reply, Reply::Null | Reply::NullArray) {
+            self.schedule_retry(id);
+        } else if self.unblock(id).is_some() {
             if let Some(offset) = self.hold_for(&spec, &args, noted) {
                 self.blocking.holds.insert(id, offset);
             }
@@ -211,12 +296,16 @@ impl Store {
     /// The earliest time that something is given up or ends.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         let waiting = self.blocking.deadlines.first().map(|&(at, _)| at);
-        let others = [self.pause_end(), self.failover_deadline()];
+        let retry = self.blocking.retries.first().map(|&(at, _)| at);
+        let others = [self.pause_end(), self.failover_deadline(), retry];
         others.into_iter().chain([waiting]).flatten().min()
     }
 
     /// Gives up for those whose time has passed.
     pub(super) fn expire_blocked(&mut self, now: Instant) {
+        // Before giving up, as this may be the last chance to find something.
+        self.retry_blocked(now);
+
         while let Some(&(at, id)) = self.blocking.deadlines.first() {
             if at > now {
                 return;

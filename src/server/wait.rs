@@ -261,6 +261,7 @@ impl Store {
             empty: Reply::NullArray,
             wait: Some(wait),
             deadline,
+            retry: None,
         });
         self.blocking.acks.push(id);
         self.ask_acks = true;

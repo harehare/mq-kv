@@ -110,6 +110,9 @@ pub struct Group {
     /// Kept with each consumer's set, so changed only through methods.
     pending: BTreeMap<StreamId, Pending>,
     consumers: BTreeMap<ConsumerName, Consumer>,
+    /// The pending entries by when each was last given out. Made when first
+    /// asked for, as most groups never are.
+    by_age: Option<BTreeSet<(u64, StreamId)>>,
 }
 
 impl Group {
@@ -162,6 +165,52 @@ impl Group {
             deliveries,
         };
         self.pending.insert(id, pending);
+
+        if let Some(by_age) = &mut self.by_age {
+            by_age.insert((delivered_at, id));
+        }
+    }
+
+    /// Up to `count` pending entries last given out at `cutoff` or before, the
+    /// longest ago first. Those that `exists` denies are passed over, then and
+    /// later.
+    pub fn idle_since(
+        &mut self,
+        cutoff: u64,
+        count: usize,
+        exists: impl Fn(StreamId) -> bool,
+    ) -> Vec<StreamId> {
+        let pending = &self.pending;
+        let by_age = self.by_age.get_or_insert_with(|| {
+            let ages = pending.iter().map(|(&id, p)| (p.delivered_at, id));
+            ages.collect()
+        });
+        let (mut found, mut gone) = (Vec::new(), Vec::new());
+
+        for &(at, id) in by_age.range(..=(cutoff, StreamId::MAX)) {
+            if found.len() >= count {
+                break;
+            }
+
+            if exists(id) {
+                found.push(id);
+            } else {
+                gone.push((at, id));
+            }
+        }
+
+        for old in gone {
+            by_age.remove(&old);
+        }
+
+        found
+    }
+
+    /// When the longest waiting of the pending entries was given out, if
+    /// `idle_since` has been asked.
+    pub fn oldest_delivery(&self) -> Option<u64> {
+        let oldest = self.by_age.as_ref()?.first();
+        oldest.map(|&(at, _)| at)
     }
 
     /// Notes that a consumer was given something.
@@ -181,6 +230,10 @@ impl Group {
             consumer.pending.remove(&id);
         }
 
+        if let Some(by_age) = &mut self.by_age {
+            by_age.remove(&(pending.delivered_at, id));
+        }
+
         true
     }
 
@@ -190,8 +243,12 @@ impl Group {
             return 0;
         };
 
-        for id in &consumer.pending {
-            self.pending.remove(id);
+        for &id in &consumer.pending {
+            let removed = self.pending.remove(&id);
+
+            if let (Some(by_age), Some(pending)) = (&mut self.by_age, removed) {
+                by_age.remove(&(pending.delivered_at, id));
+            }
         }
 
         consumer.pending.len()
@@ -229,6 +286,7 @@ impl Stream {
                 .pending
                 .values()
                 .map(|_| size_of::<(StreamId, Pending)>() + size_of::<StreamId>());
+            let aged = group.by_age.as_ref().map_or(0, BTreeSet::len);
             let consumers = group
                 .consumers
                 .keys()
@@ -237,6 +295,7 @@ impl Stream {
                 + name.capacity()
                 + samples.total(group.pending.len(), pending)
                 + consumers.sum::<usize>()
+                + aged * size_of::<(u64, StreamId)>()
         });
         samples.total(self.log.nodes.len(), nodes) + groups.sum::<usize>()
     }

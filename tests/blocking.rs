@@ -180,3 +180,37 @@ fn each_new_entry_goes_to_one_reader_of_a_group() {
     writer.run("SET s text");
     assert!(first.read().starts_with("-WRONGTYPE"));
 }
+
+#[test]
+fn a_waiting_group_reader_takes_over_what_waits_too_long() {
+    let addr = start(Config::default);
+    let (mut first, mut second) = (Client::new(addr), Client::new(addr));
+    first.run("XGROUP CREATE s g $ MKSTREAM");
+    first.run("XADD s 1-1 n 1");
+    assert_eq!(
+        first.run("XREADGROUP GROUP g a STREAMS s >"),
+        "[[s [[1-1 [n 1]]]]]"
+    );
+
+    // Nothing is written meanwhile: time alone wakes it.
+    let started = Instant::now();
+    let reply = second.run("XREADGROUP GROUP g b BLOCK 0 CLAIM 100 STREAMS s >");
+    assert!(started.elapsed() >= Duration::from_millis(50), "{reply}");
+    assert!(reply.starts_with("[[s [[1-1 [n 1] :1"), "{reply}");
+    assert!(reply.ends_with(":1]]]]"), "{reply}");
+    let held = second.run("XPENDING s g - + 10");
+    assert!(held.starts_with("[[1-1 b "), "{held}");
+
+    // What is given to another while it waits is taken over in turn.
+    second.run("XACK s g 1-1");
+    second.send("XREADGROUP GROUP g b BLOCK 0 CLAIM 200 STREAMS s >");
+    first.run("XADD s 2-1 n 2");
+    assert_eq!(second.read(), "[[s [[2-1 [n 2] :0 :0]]]]");
+
+    // And the timeout still ends it.
+    second.run("XACK s g 2-1");
+    assert_eq!(
+        second.run("XREADGROUP GROUP g b BLOCK 30 CLAIM 100000 STREAMS s >"),
+        "*-1"
+    );
+}

@@ -309,3 +309,92 @@ fn deleting_by_reference_is_logged_as_what_it_did() {
         pair.assert_same("s");
     }
 }
+
+#[test]
+fn a_read_takes_over_what_has_waited_long_and_then_reads_on() {
+    let mut pair = Pair {
+        now: 1000,
+        ..Pair::default()
+    };
+
+    for line in [
+        "XGROUP CREATE s g 0 MKSTREAM",
+        "XADD s 1-0 n 1",
+        "XADD s 2-0 n 2",
+        "XADD s 3-0 n 3",
+        "XREADGROUP GROUP g a COUNT 3 STREAMS s >",
+    ] {
+        pair.run(line);
+    }
+
+    // 2-0 has now waited the longest, then 1-0 and 3-0 alike.
+    pair.now = 1100;
+    pair.run("XCLAIM s g a 0 1-0 3-0");
+    pair.now = 1200;
+    pair.run("XADD s 4-0 n 4");
+    pair.run("XADD s 5-0 n 5");
+
+    // Not yet long enough for any: only what is new, told as such.
+    let reply = pair.run("XREADGROUP GROUP g b COUNT 1 CLAIM 500 STREAMS s >");
+    assert_eq!(ids_and_counts(&reply), [("4-0".into(), 0, 0)]);
+    pair.assert_same("s");
+
+    // The longest waiting first, then new ones, `COUNT` for both together.
+    let reply = pair.run("XREADGROUP GROUP g b COUNT 3 CLAIM 100 STREAMS s >");
+    let wanted = [("2-0", 200, 1), ("1-0", 100, 2), ("3-0", 100, 2)];
+    assert_eq!(
+        ids_and_counts(&reply),
+        wanted.map(|(id, idle, n)| (id.to_string(), idle, n))
+    );
+    pair.assert_same("s");
+
+    // A deleted one is passed over and stays pending; one's own can be taken.
+    pair.run("XDEL s 2-0");
+    pair.now = 1300;
+    let reply = pair.run("XREADGROUP GROUP g b CLAIM 0 NOACK STREAMS s >");
+    let ids: Vec<_> = ids_and_counts(&reply).into_iter().map(|e| e.0).collect();
+    assert_eq!(ids, ["1-0", "3-0", "4-0", "5-0"]);
+    let held = text(&pair.run("XPENDING s g"));
+    assert!(held.contains('4'), "{held}");
+    pair.assert_same("s");
+
+    // History is as without `CLAIM`.
+    let reply = pair.run("XREADGROUP GROUP g a CLAIM 0 STREAMS s 0");
+    assert!(!text(&reply).contains(":"), "{reply:?}");
+
+    for (line, why) in [
+        (
+            "XREADGROUP GROUP g a CLAIM -1 STREAMS s >",
+            "must be a positive",
+        ),
+        ("XREADGROUP GROUP g a CLAIM x STREAMS s >", "not an integer"),
+        ("XREAD CLAIM 1 STREAMS s 0", "only supported by XREADGROUP"),
+    ] {
+        let reply = text(&pair.run(line));
+        assert!(reply.contains(why), "{line}: {reply}");
+    }
+}
+
+/// The ID, waiting time and times given out of each entry of a `CLAIM` reply.
+fn ids_and_counts(reply: &Reply) -> Vec<(String, i64, i64)> {
+    let Reply::Array(streams) = reply else {
+        panic!("{reply:?}");
+    };
+    let Reply::Array(stream) = &streams[0] else {
+        panic!("{reply:?}");
+    };
+    let Reply::Array(entries) = &stream[1] else {
+        panic!("{reply:?}");
+    };
+
+    entries
+        .iter()
+        .map(|entry| match entry {
+            Reply::Array(e) => match e.as_slice() {
+                [id, _, Reply::Int(idle), Reply::Int(count)] => (text(id), *idle, *count),
+                _ => panic!("{entry:?}"),
+            },
+            _ => panic!("{entry:?}"),
+        })
+        .collect()
+}

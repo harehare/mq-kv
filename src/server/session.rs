@@ -75,6 +75,8 @@ pub(super) struct Blocked {
     pub wait: Option<Wait>,
     /// `None` waits for ever.
     pub deadline: Option<Instant>,
+    /// When to run it again though no key of it was written.
+    pub retry: Option<Instant>,
 }
 
 /// Keys that abort the next `EXEC` if they change.

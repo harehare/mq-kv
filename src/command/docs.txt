@@ -383,7 +383,7 @@ XGROUP DELCONSUMER key group consumer # Deletes a consumer from a group. # RW de
 XGROUP DESTROY key group # Deletes a group. # RW delete
 XGROUP HELP # Lists the subcommands.
 XGROUP SETID key group <id | $> [ENTRIESREAD entries-read:integer] # Sets the last entry that was given to a group. # RW update
-XREADGROUP {GROUP group consumer} [COUNT count:integer] [BLOCK milliseconds:integer] [NOACK] {STREAMS key... id...} # Gives a consumer entries that no other in the group was given. # RO access
+XREADGROUP {GROUP group consumer} [COUNT count:integer] [BLOCK milliseconds:integer] [CLAIM min-idle-time:integer] [NOACK] {STREAMS key... id...} # Gives a consumer entries that no other in the group was given. # RO access
 XACK key group id... # Marks entries as done. # RW update
 XPENDING key group [[IDLE min-idle-time:integer] start end count:integer [consumer]] # Tells which entries were given out and are not done. # RO access
 XCLAIM key group consumer min-idle-time id... [IDLE ms:integer] [TIME unix-time-milliseconds] [RETRYCOUNT count:integer] [FORCE] [JUSTID] [LASTID lastid] # Gives entries that are not done to another consumer. # RW update

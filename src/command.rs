@@ -589,6 +589,12 @@ pub enum Timeout {
     After(Duration),
 }
 
+/// How many ms from `now` a waiting command is to be run again with no key of
+/// it written, if it may then find something.
+pub(crate) fn retry_after(db: &Db, args: &[Bytes], now: u64) -> Option<u64> {
+    stream::claim_wait(db, args, now)
+}
+
 /// Reads how long `args` says to wait, where `blocks` says to look. `None` if
 /// this call does not wait at all.
 pub fn block_timeout(

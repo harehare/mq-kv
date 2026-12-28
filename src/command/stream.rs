@@ -11,7 +11,7 @@ use super::{
 };
 use crate::db::{Bytes, Db, Value};
 use crate::resp::Reply;
-use crate::stream::{EntryLog, Fields, MAX_FIELDS, StreamId, Trim};
+use crate::stream::{EntryLog, Fields, Group, MAX_FIELDS, StreamId, Trim};
 
 const INVALID_ID: Error =
     Error::Other("ERR Invalid stream ID specified as stream command argument");
@@ -309,6 +309,9 @@ struct Read<'a> {
     count: usize,
     block: Option<Timeout>,
     no_ack: bool,
+    /// How long in ms a pending entry has to have waited for `XREADGROUP` to
+    /// take it over, with `CLAIM`.
+    claim: Option<u64>,
     keys: &'a [Bytes],
     /// One for each key.
     ids: &'a [Bytes],
@@ -333,6 +336,7 @@ impl<'a> Read<'a> {
             count: usize::MAX,
             block: None,
             no_ack: false,
+            claim: None,
             keys,
             ids,
         };
@@ -348,6 +352,8 @@ impl<'a> Read<'a> {
                     .unwrap_or(usize::MAX);
             } else if option.eq_ignore_ascii_case(b"BLOCK") {
                 read.block = Some(timeout(options.next().ok_or(Error::Syntax)?)?);
+            } else if option.eq_ignore_ascii_case(b"CLAIM") {
+                read.claim = Some(min_idle(options.next().ok_or(Error::Syntax)?)?);
             } else if option.eq_ignore_ascii_case(b"NOACK") {
                 read.no_ack = true;
             } else if option.eq_ignore_ascii_case(b"GROUP") {
@@ -360,6 +366,40 @@ impl<'a> Read<'a> {
 
         Ok(read)
     }
+}
+
+/// The time of `CLAIM`, in ms.
+fn min_idle(text: &[u8]) -> std::result::Result<u64, Error> {
+    let millis = parse_int(text)
+        .map_err(|_| Error::Other("ERR min-idle-time is not an integer or out of range"))?;
+    u64::try_from(millis).map_err(|_| Error::Other("ERR min-idle-time must be a positive integer"))
+}
+
+/// How many ms from `now` a waiting `XREADGROUP ... CLAIM` is to look again, as
+/// by then a pending entry may have waited long enough. `None` without `CLAIM`.
+pub(super) fn claim_wait(db: &Db, args: &[Bytes], now: u64) -> Option<u64> {
+    // With nothing pending, what is given out from here on is not due before
+    // the whole time has passed.
+    const SOONEST: u64 = 10;
+
+    let read = Read::parse(args).ok()?;
+    let (min_idle, (group, _)) = (read.claim?.min(1 << 50), read.group?);
+    let waits = read.keys.iter().zip(read.ids).filter(|(_, id)| *id == b">");
+
+    waits
+        .map(|(key, _)| {
+            let oldest = match db.value(key) {
+                Some(Value::Stream(stream)) => {
+                    stream.groups.get(group).and_then(Group::oldest_delivery)
+                }
+                _ => None,
+            };
+            match oldest {
+                Some(at) => at.saturating_add(min_idle).saturating_sub(now).max(1),
+                None => min_idle.max(SOONEST),
+            }
+        })
+        .min()
 }
 
 /// A `BLOCK` time in ms, where 0 is for ever.
@@ -402,6 +442,12 @@ pub(super) fn settle(db: &Db, args: &mut [Bytes]) {
 /// `XREAD [COUNT n] [BLOCK ms] STREAMS key... id...`
 fn read(ctx: &mut Context, args: &[Bytes]) -> Result {
     let wanted = Read::parse(args)?;
+
+    if wanted.claim.is_some() && wanted.group.is_none() {
+        return Err(Error::Other(
+            "ERR The CLAIM option is only supported by XREADGROUP. You called XREAD instead.",
+        ));
+    }
 
     if wanted.group.is_some() || wanted.no_ack {
         return Err(Error::Syntax);
