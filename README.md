@@ -29,6 +29,9 @@ and **agent memory** that can be searched within a token budget.
 cargo install --path .
 ```
 
+To run it in a container or as a service, see
+[Getting started](docs/books/src/start/index.md).
+
 ## Usage
 
 ```sh

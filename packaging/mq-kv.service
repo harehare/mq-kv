@@ -1,0 +1,25 @@
+[Unit]
+Description=mq-kv key-value store
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mq-kv
+Group=mq-kv
+ExecStart=/usr/local/bin/mq-kv /etc/mq-kv/mq-kv.conf
+Restart=on-failure
+# For 10000 clients, the default of maxclients, and the files.
+LimitNOFILE=10032
+
+StateDirectory=mq-kv
+# For CONFIG REWRITE, which puts a new file in place of the old.
+ReadWritePaths=/etc/mq-kv
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target
