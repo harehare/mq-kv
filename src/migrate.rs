@@ -3,6 +3,7 @@
 use std::io::{self, BufRead, BufReader, Read as _};
 use std::time::Duration;
 
+use crate::address::Address;
 use crate::db::Bytes;
 use crate::replication::{Credentials, Stream, connect};
 use crate::resp::{encode_command, number};
@@ -156,7 +157,8 @@ fn deliver(
     let (Some(host), Some(port)) = (host, port) else {
         return Err(failed(CONNECTING)(io::Error::other("no address")));
     };
-    let stream = connect(host, port, known, request.timeout).map_err(failed(CONNECTING))?;
+    let stream =
+        connect(&Address::new(host, port), known, request.timeout).map_err(failed(CONNECTING))?;
     let mut stream = BufReader::new(stream);
     let mut out = Vec::new();
     let mut greetings = 1;

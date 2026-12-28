@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{Client, serve, start, temp};
+use mq_kv::address::Address;
 use mq_kv::aof::{Aof, Fsync};
 use mq_kv::server::{Config, Store};
 
@@ -13,7 +14,7 @@ fn store(path: &Path, policy: Fsync, primary: Option<u16>) -> Store {
     store.aof = Some(Aof::open(path, policy, &mut store.dbs).unwrap());
 
     if let Some(port) = primary {
-        store.follow("127.0.0.1".into(), port);
+        store.follow(Address::new("127.0.0.1", port));
     }
 
     store

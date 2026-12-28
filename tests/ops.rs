@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use common::{Client, serve, start, temp};
 
 use mq_kv::acl::Acl;
+use mq_kv::address::Address;
 use mq_kv::aof::{Aof, Fsync};
 use mq_kv::command::table;
 use mq_kv::db::{Databases, DbIndex};
@@ -303,7 +304,7 @@ fn a_replica_copies_follows_and_takes_over() {
         config.primary.password = Some("pw".into());
         let mut store = Store::new(config);
         store.aof = Some(Aof::open(&aof, Fsync::Always, &mut store.dbs).unwrap());
-        store.follow("127.0.0.1".into(), primary.port());
+        store.follow(Address::new("127.0.0.1", primary.port()));
         store
     });
     let mut r = Client::new(replica);

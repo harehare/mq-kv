@@ -30,6 +30,7 @@ mod tracking;
 mod transaction;
 mod wait;
 
+use crate::address::Address;
 use crate::position::{HistoryId, Offset};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -211,7 +212,7 @@ struct Replica {
     /// Which server of the group it is.
     member: Option<String>,
     /// Where it listens, once it says.
-    address: Option<(String, u16)>,
+    address: Option<Address>,
 }
 
 /// The data, its log and everything shared between connections.
@@ -282,7 +283,7 @@ pub struct Store {
     hold: Option<Offset>,
     /// Held replies will never be confirmed.
     abandoned: bool,
-    primary: Option<(String, u16)>,
+    primary: Option<Address>,
     upstream: Option<replica::Upstream>,
     waker: Option<Arc<Waker>>,
     log: Log,

@@ -7,12 +7,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
 
 use common::{Client, serve, start};
+use mq_kv::address::Address;
 use mq_kv::server::{Config, Store};
 
 fn replica(primary: SocketAddr) -> SocketAddr {
     let addr = serve(move || {
         let mut store = Store::new(Config::default());
-        store.follow("127.0.0.1".into(), primary.port());
+        store.follow(Address::new("127.0.0.1", primary.port()));
         store
     });
     linked(addr);

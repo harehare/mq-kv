@@ -153,8 +153,8 @@ fn run() -> io::Result<()> {
 
     eprintln!("mq-kv listening on {addr}");
 
-    if let Some((host, port)) = primary {
-        store.follow(host, port);
+    if let Some(primary) = primary {
+        store.follow(primary);
     }
 
     if let Some(file) = options.file {

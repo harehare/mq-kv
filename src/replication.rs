@@ -1,6 +1,7 @@
 //! The replica's side of replication: a thread that reads the primary's stream
 //! and hands the commands to the event loop.
 
+use crate::address::Address;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -62,7 +63,7 @@ pub enum Event {
     /// Commands of such a primary, and the offset they end at.
     Foreign(Vec<Args>, u64),
     /// The other is a replica itself, of this host and port.
-    Referred(String, u16),
+    Referred(Address),
     /// The connection ended. Nothing more comes from this link.
     Disconnected {
         /// What went wrong.
@@ -85,10 +86,8 @@ pub struct Ack {
 
 /// A connection to a primary.
 pub struct Link {
-    /// The primary's host.
-    pub host: String,
-    /// The primary's port.
-    pub port: u16,
+    /// Where the primary is.
+    pub primary: Address,
     /// What arrives from the primary.
     pub events: Receiver<Event>,
     /// Answers `Commands`; `None` while there is no offset to report.
@@ -100,8 +99,7 @@ pub(crate) trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
 pub(crate) fn connect(
-    host: &str,
-    port: u16,
+    address: &Address,
     credentials: &Credentials,
     timeout: Duration,
 ) -> io::Result<Box<dyn Stream>> {
@@ -109,7 +107,9 @@ pub(crate) fn connect(
     // other one only.
     let mut socket = Err(io::Error::other("host has no address"));
 
-    for addr in (host, port).to_socket_addrs()? {
+    let Address { host, port } = address;
+
+    for addr in (host.as_str(), *port).to_socket_addrs()? {
         socket = TcpStream::connect_timeout(&addr, timeout);
 
         if socket.is_ok() {
@@ -122,7 +122,7 @@ pub(crate) fn connect(
     socket.set_write_timeout(Some(timeout))?;
     Ok(match &credentials.tls {
         Some(config) => {
-            let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
+            let name = ServerName::try_from(host.clone()).map_err(io::Error::other)?;
             let tls = ClientConnection::new(config.clone(), name).map_err(io::Error::other)?;
             Box::new(StreamOwned::new(tls, socket))
         }
@@ -139,12 +139,8 @@ fn log_in(credentials: &Credentials, out: &mut Vec<u8>) {
 }
 
 /// Connects to another server and logs in, for commands to be sent after.
-pub(crate) fn open(
-    host: &str,
-    port: u16,
-    credentials: &Credentials,
-) -> io::Result<Box<dyn Stream>> {
-    let mut stream = connect(host, port, credentials, QUESTION_TIMEOUT)?;
+pub(crate) fn open(address: &Address, credentials: &Credentials) -> io::Result<Box<dyn Stream>> {
+    let mut stream = connect(address, credentials, QUESTION_TIMEOUT)?;
     let mut out = Vec::new();
     log_in(credentials, &mut out);
 
@@ -172,8 +168,8 @@ pub(crate) fn open(
 }
 
 /// Puts one question to another server, which answers with an array of strings.
-pub fn ask(host: &str, port: u16, credentials: &Credentials, question: &Args) -> io::Result<Args> {
-    let mut stream = connect(host, port, credentials, QUESTION_TIMEOUT)?;
+pub fn ask(address: &Address, credentials: &Credentials, question: &Args) -> io::Result<Args> {
+    let mut stream = connect(address, credentials, QUESTION_TIMEOUT)?;
     let mut out = Vec::new();
     log_in(credentials, &mut out);
     resp::encode_command(question, &mut out);
@@ -216,8 +212,7 @@ pub fn ask(host: &str, port: u16, credentials: &Credentials, question: &Args) ->
 /// is set while `SYNC` waits for its answer.
 #[allow(clippy::too_many_arguments)]
 fn follow(
-    host: &str,
-    port: u16,
+    address: &Address,
     credentials: &Credentials,
     sync: &Args,
     send: &SyncSender<Event>,
@@ -225,7 +220,7 @@ fn follow(
     waker: &Waker,
     asked: &mut bool,
 ) -> Result<(), Ended> {
-    let mut stream = connect(host, port, credentials, TIMEOUT)?;
+    let mut stream = connect(address, credentials, TIMEOUT)?;
     let emit = |event| send.send(event).is_ok() && waker.wake().is_ok();
     let mut hello = Vec::new();
 
@@ -299,7 +294,7 @@ fn follow(
 
                 if let Some((host, port)) = referral.and_then(|to| to.trim().split_once(' '))
                     && let Ok(port) = port.parse()
-                    && !emit(Event::Referred(host.to_string(), port))
+                    && !emit(Event::Referred(Address::new(host, port)))
                 {
                     return Ok(());
                 }
@@ -582,11 +577,10 @@ impl Foreign {
 }
 
 impl Link {
-    /// Follows `host:port` after `delay`, starting with the command `sync`, until
+    /// Follows the primary after `delay`, starting with the command `sync`, until
     /// the connection ends or the `Link` is dropped.
     pub fn start(
-        host: String,
-        port: u16,
+        primary: Address,
         credentials: Credentials,
         sync: Args,
         waker: Arc<Waker>,
@@ -594,7 +588,7 @@ impl Link {
     ) -> Self {
         let (send, events) = sync_channel(QUEUE);
         let (acks, ack_receiver) = channel();
-        let target = host.clone();
+        let target = primary.clone();
         std::thread::spawn(move || {
             // Nothing is acknowledged yet, so this only waits, or ends early if the
             // link is let go.
@@ -605,7 +599,6 @@ impl Link {
             let mut asked = false;
             let ended = follow(
                 &target,
-                port,
                 &credentials,
                 &sync,
                 &send,
@@ -627,8 +620,7 @@ impl Link {
             }
         });
         Self {
-            host,
-            port,
+            primary,
             events,
             acks,
         }

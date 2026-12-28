@@ -7,9 +7,9 @@
 //! In a group the primary cannot name its successor, but only have it stand for
 //! election first; see `election.rs`.
 
+use crate::address::Address;
 use std::time::{Duration, Instant};
 
-use super::replica::join_address;
 use super::{Replica, Store};
 use crate::command::parse_int;
 use crate::db::Bytes;
@@ -38,7 +38,7 @@ const VOTING: Duration = Duration::from_secs(4);
 
 pub(super) struct Failover {
     /// The replica to take over, or whichever is ready first.
-    target: Option<(String, u16)>,
+    target: Option<Address>,
     deadline: Option<Instant>,
     /// Whether to go on when the time is up, rather than give up.
     force: bool,
@@ -48,7 +48,7 @@ pub(super) struct Failover {
 /// What `FAILOVER` was told.
 #[derive(Default)]
 struct Options {
-    target: Option<(String, u16)>,
+    target: Option<Address>,
     timeout: Option<Duration>,
     force: bool,
 }
@@ -67,7 +67,7 @@ impl Options {
                 (b"TO", [host, port, rest @ ..]) if options.target.is_none() => {
                     let number = parse_int(port).map_err(|e| error(e.message()))?;
                     let port = u16::try_from(number).map_err(|_| not_a_replica())?;
-                    options.target = Some((String::from_utf8_lossy(host).into_owned(), port));
+                    options.target = Some(Address::new(String::from_utf8_lossy(host), port));
                     rest
                 }
                 (b"TIMEOUT", [time, rest @ ..]) if options.timeout.is_none() => {
@@ -252,7 +252,7 @@ impl Store {
             None => None,
         };
 
-        if let Some((host, port)) = target {
+        if let Some(target) = target {
             let in_group = self.group.is_some();
 
             if let Some(failover) = &mut self.failover {
@@ -265,12 +265,12 @@ impl Store {
                 };
             }
 
-            eprintln!("mq-kv: handing over to {}", join_address(&host, port));
+            eprintln!("mq-kv: handing over to {target}");
 
             if in_group {
-                self.hand_over(&(host, port));
+                self.hand_over(&target);
             } else {
-                self.follow(host, port);
+                self.follow(target);
             }
         } else if late {
             eprintln!("mq-kv: no replica caught up in time to take over");
@@ -292,9 +292,9 @@ impl Store {
     /// The other took over: its stream has begun.
     pub(super) fn finish_failover(&mut self) {
         if self.failover.take().is_some()
-            && let Some((host, port)) = &self.primary
+            && let Some(primary) = &self.primary
         {
-            eprintln!("mq-kv: {} took over", join_address(host, *port));
+            eprintln!("mq-kv: {primary} took over");
         }
     }
 

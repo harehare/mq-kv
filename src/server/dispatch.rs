@@ -5,7 +5,6 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::denials::Origin;
-use super::replica::join_address;
 use super::session::Replies;
 use super::{ClientId, Store, resp3};
 use crate::acl::{Denial, Reason};
@@ -323,8 +322,8 @@ impl Store {
             let mut why = String::from("READONLY You can't write against a read only replica.");
 
             // Saves the client from asking around.
-            if let Some((host, port)) = &self.primary {
-                why += &format!(" The primary is {}.", join_address(host, *port));
+            if let Some(primary) = &self.primary {
+                why += &format!(" The primary is {primary}.");
             }
 
             return Err(error(why));

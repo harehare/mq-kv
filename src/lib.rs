@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod acl;
+pub mod address;
 pub mod aof;
 pub mod backup;
 pub mod cluster;

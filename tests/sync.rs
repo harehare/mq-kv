@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use common::{Client, serve, start};
+use mq_kv::address::Address;
 use mq_kv::server::{Config, Store};
 
 /// A primary holding replies until `replicas` have the writes.
@@ -101,7 +102,7 @@ fn a_real_replica_confirms() {
     let addr = primary(1, 0);
     let replica = serve(move || {
         let mut store = Store::new(Config::default());
-        store.follow("127.0.0.1".into(), addr.port());
+        store.follow(Address::new("127.0.0.1", addr.port()));
         store
     });
     let (mut p, mut r) = (Client::new(addr), Client::new(replica));
@@ -128,7 +129,7 @@ fn replicas_number_the_stream_as_their_primary_does() {
     let follow = move || {
         serve(move || {
             let mut store = Store::new(Config::default());
-            store.follow("127.0.0.1".into(), addr.port());
+            store.follow(Address::new("127.0.0.1", addr.port()));
             store
         })
     };
@@ -190,7 +191,7 @@ fn an_empty_command_from_the_primary_does_no_harm() {
     let port = listener.local_addr().unwrap().port();
     let replica = serve(move || {
         let mut store = Store::new(Config::default());
-        store.follow("127.0.0.1".into(), port);
+        store.follow(Address::new("127.0.0.1", port));
         store
     });
 

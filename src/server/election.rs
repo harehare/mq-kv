@@ -14,6 +14,7 @@
 //! then asks a replica that has everything to stand. As nobody leads any more, the
 //! others may vote in that one election at once.
 
+use crate::address::Address;
 use crate::command::Logged;
 use crate::position::{Offset, Term};
 use std::num::NonZeroUsize;
@@ -22,7 +23,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use super::Store;
-use super::replica::split_address;
 use crate::db::Bytes;
 use crate::eviction::Rng;
 use crate::replication;
@@ -120,7 +120,7 @@ fn args<const N: usize>(parts: [&str; N]) -> Vec<Bytes> {
 impl Store {
     /// Makes this server, reached by the others at `me`, one of `members`.
     pub fn join_group(&mut self, members: Vec<String>, me: &str) -> Result<(), String> {
-        if let Some(bad) = members.iter().find(|m| split_address(m).is_none()) {
+        if let Some(bad) = members.iter().find(|m| Address::parse(m).is_none()) {
             return Err(format!("'{bad}' in the group is not HOST:PORT"));
         }
 
@@ -197,7 +197,7 @@ impl Store {
     }
 
     /// Puts a question to those servers that are `wanted`.
-    fn ask_some(&mut self, purpose: Purpose, wanted: impl Fn(&(String, u16)) -> bool) {
+    fn ask_some(&mut self, purpose: Purpose, wanted: impl Fn(&Address) -> bool) {
         let (data, offset) = self.data_position();
         let heard = self.terms.heard;
         let (Some(group), Some(waker)) = (&mut self.group, &self.waker) else {
@@ -231,7 +231,7 @@ impl Store {
         };
 
         for peer in &group.peers {
-            let Some((host, port)) = split_address(peer).filter(&wanted) else {
+            let Some(peer) = Address::parse(peer).filter(&wanted) else {
                 continue;
             };
             let (round, question) = (group.round, question.clone());
@@ -240,7 +240,7 @@ impl Store {
 
             std::thread::spawn(move || {
                 // One that does not answer says neither yes nor no.
-                let Ok(reply) = replication::ask(&host, port, &credentials, &question) else {
+                let Ok(reply) = replication::ask(&peer, &credentials, &question) else {
                     return;
                 };
 
@@ -296,7 +296,7 @@ impl Store {
 
     /// Stops being the primary, and has the replica at `target` stand for election.
     /// If that comes to nothing, there will be an election as after a crash.
-    pub(super) fn hand_over(&mut self, target: &(String, u16)) {
+    pub(super) fn hand_over(&mut self, target: &Address) {
         self.give_up_leading();
         self.ask_some(Purpose::Handover, |peer| peer == target);
     }
@@ -411,7 +411,7 @@ impl Store {
             _ => return Reply::Error("ERR syntax error".into()),
         };
         let leader = String::from_utf8_lossy(leader).into_owned();
-        let (Some(term), Some(target)) = (self.term(term), split_address(&leader)) else {
+        let (Some(term), Some(target)) = (self.term(term), Address::parse(&leader)) else {
             return Reply::Error("ERR syntax error".into());
         };
 
@@ -445,7 +445,7 @@ impl Store {
         }
 
         if self.primary.as_ref() != Some(&target) {
-            self.follow(target.0, target.1);
+            self.follow(target);
         }
 
         self.answer(true)

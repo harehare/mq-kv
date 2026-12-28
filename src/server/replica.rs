@@ -1,5 +1,6 @@
 //! Replication as the event loop sees it, on both sides.
 
+use crate::address::Address;
 use crate::position::{HistoryId, LogPos, Offset, Term};
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,8 +56,8 @@ impl Upstream {
 
 impl Store {
     /// Starts following `host:port`.
-    pub fn follow(&mut self, host: String, port: u16) {
-        self.primary = Some((host, port));
+    pub fn follow(&mut self, primary: Address) {
+        self.primary = Some(primary);
         // The data stays until the new copy, so how far it got does too.
         if self.upstream.is_some() || self.backlog.is_some() {
             self.held = self.data_position().1;
@@ -75,7 +76,7 @@ impl Store {
 
     /// Connects after `delay`. Needs the event loop's waker, so waits for it.
     pub(super) fn connect_primary(&mut self, delay: Duration) {
-        if let (Some((host, port)), Some(waker)) = (self.primary.clone(), &self.waker) {
+        if let (Some(primary), Some(waker)) = (self.primary.clone(), &self.waker) {
             // The newest term this server knows of, not that of its data: an older
             // primary must learn that it was replaced.
             let mut hello = vec![b"SYNC".to_vec(), self.terms.heard.to_string().into_bytes()];
@@ -97,8 +98,7 @@ impl Store {
             hello.extend(self.take_over_word().map(<[u8]>::to_vec));
 
             let link = Link::start(
-                host,
-                port,
+                primary,
                 self.config.primary.clone(),
                 hello,
                 Arc::clone(waker),
@@ -171,7 +171,7 @@ impl Store {
 
         match (std::str::from_utf8(host), port) {
             (Ok(host), Some(port)) => {
-                self.follow(host.to_string(), port);
+                self.follow(Address::new(host, port));
                 Reply::ok()
             }
             _ => Reply::Error("ERR Invalid master port".into()),
@@ -191,7 +191,9 @@ impl Store {
     fn refer(&self) -> Reply {
         match (&self.primary, &self.upstream) {
             // Its own primary may be as good, once it is known to be one.
-            (Some((host, port)), Some(upstream)) if upstream.up && self.group.is_none() => {
+            (Some(Address { host, port }), Some(upstream))
+                if upstream.up && self.group.is_none() =>
+            {
                 Reply::Error(format!("{} {host} {port}", crate::replication::REFERRAL))
             }
             _ => Reply::Error("ERR a replica cannot have replicas".into()),
@@ -279,10 +281,12 @@ impl Store {
             }
         };
         let port = number(5).flatten().and_then(|n| u16::try_from(n).ok());
-        let seen = self.sessions.get(&id).and_then(|s| split_address(&s.addr));
-        let address = match member.as_deref().and_then(split_address) {
+        let seen = self.sessions.get(&id).and_then(|s| Address::parse(&s.addr));
+        let address = match member.as_deref().and_then(Address::parse) {
             Some(address) => Some(address),
-            None => seen.map(|(host, _)| host).zip(port),
+            None => seen
+                .zip(port)
+                .map(|(seen, port)| Address::new(seen.host, port)),
         };
         let replica = Replica {
             address,
@@ -308,7 +312,7 @@ impl Store {
 
         if self.is_replica() || self.primary.is_some() {
             let (host, port) = match &self.primary {
-                Some((host, port)) => (host.as_str(), *port),
+                Some(primary) => (primary.host.as_str(), primary.port),
                 None => ("", 0),
             };
             let state = match &self.upstream {
@@ -328,9 +332,9 @@ impl Store {
 
         let replicas = self.replicas.iter().map(|(id, replica)| {
             let seen = self.sessions.get(id).map_or("", |s| s.addr.as_str());
-            let (host, port) = match &replica.address {
+            let Address { host, port } = match &replica.address {
                 Some(address) => address.clone(),
-                None => (split_address(seen).map_or(String::new(), |(h, _)| h), 0),
+                None => Address::new(Address::parse(seen).map_or(String::new(), |a| a.host), 0),
             };
             Reply::Array(vec![
                 text(&host),
@@ -347,10 +351,10 @@ impl Store {
 
     /// The replication section of `INFO`.
     pub(super) fn replication_info(&self) -> String {
-        let nobody = (String::from("?"), 0);
+        let nobody = Address::new("?", 0);
         let mut info = match (&self.primary, &self.upstream) {
             (primary, upstream) if self.is_replica() || primary.is_some() => {
-                let (host, port) = primary.as_ref().unwrap_or(&nobody);
+                let Address { host, port } = primary.as_ref().unwrap_or(&nobody);
                 format!(
                     "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
                  master_link_status:{}\r\nslave_repl_offset:{}\r\nmaster_repl_term:{}\r\n",
@@ -436,11 +440,11 @@ impl Store {
                         upstream.applied = Offset::new(offset);
                     }
                 }
-                Ok(Event::Referred(host, port)) if self.group.is_none() => {
-                    eprintln!("mq-kv: the primary is now {}", join_address(&host, port));
-                    self.primary = Some((host, port));
+                Ok(Event::Referred(primary)) if self.group.is_none() => {
+                    eprintln!("mq-kv: the primary is now {primary}");
+                    self.primary = Some(primary);
                 }
-                Ok(Event::Referred(..)) => {}
+                Ok(Event::Referred(_)) => {}
                 Ok(Event::Disconnected { why, asked, fatal }) => {
                     if fatal {
                         self.stop_following(&why);
@@ -755,21 +759,6 @@ impl Store {
             }
             _ => {}
         }
-    }
-}
-
-/// Splits `host:port`, where an IPv6 host is in brackets.
-pub(super) fn split_address(address: &str) -> Option<(String, u16)> {
-    let (host, port) = address.rsplit_once(':')?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    (!host.is_empty()).then_some((host.to_string(), port.parse().ok()?))
-}
-
-pub(super) fn join_address(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
     }
 }
 

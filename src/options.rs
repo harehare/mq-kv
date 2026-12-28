@@ -9,6 +9,7 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum};
 
+use mq_kv::address::Address;
 use mq_kv::aof::{Fix, Fsync};
 use mq_kv::config_file;
 use mq_kv::eviction::{self, Policy};
@@ -443,14 +444,14 @@ impl Options {
     }
 
     /// The primary to follow.
-    pub fn primary(&self) -> io::Result<Option<(String, u16)>> {
+    pub fn primary(&self) -> io::Result<Option<Address>> {
         let Some([host, port]) = self.replicaof.as_deref() else {
             return Ok(None);
         };
         let port = port
             .parse()
             .map_err(|_| io::Error::other(format!("invalid number '{port}'")))?;
-        Ok(Some((host.clone(), port)))
+        Ok(Some(Address::new(host, port)))
     }
 
     /// How the server is to behave, but for TLS.

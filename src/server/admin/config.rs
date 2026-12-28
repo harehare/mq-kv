@@ -222,7 +222,7 @@ impl Store {
         // A group chooses its primary itself.
         if self.group.is_none() {
             let primary = self.primary.iter();
-            let primary = primary.flat_map(|(host, port)| [host.clone(), port.to_string()]);
+            let primary = primary.flat_map(|p| [p.host.clone(), p.port.to_string()]);
             out.push(("replicaof", primary.collect()));
         }
 

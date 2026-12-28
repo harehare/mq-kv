@@ -3,6 +3,7 @@
 
 mod request;
 
+use crate::address::Address;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -27,9 +28,6 @@ const OUT_OF_TOUCH: Duration = Duration::from_secs(5);
 const BAN: Duration = Duration::from_secs(60);
 /// Messages waiting to be passed on to the others.
 const MESSAGES: usize = 10_000;
-
-/// Where a member is reached.
-type Address = (String, u16);
 
 /// What came of telling one member.
 struct Answer {
@@ -125,7 +123,7 @@ fn pass_on(messages: Receiver<(Vec<Address>, Vec<u8>)>, credentials: Credentials
                 let link = match links.entry(member.clone()) {
                     std::collections::hash_map::Entry::Occupied(link) => link.into_mut(),
                     std::collections::hash_map::Entry::Vacant(free) => {
-                        free.insert(replication::open(&member.0, member.1, &credentials)?)
+                        free.insert(replication::open(&member, &credentials)?)
                     }
                 };
                 link.write_all(&bytes)?;
@@ -281,7 +279,7 @@ impl Store {
             cluster.asking.remove(&from);
 
             if let Some(records) = records
-                && cluster.hear(&records, &from.0).is_some()
+                && cluster.hear(&records, &from.host).is_some()
             {
                 cluster.meeting.remove(&from);
             }
@@ -294,8 +292,9 @@ impl Store {
         if cluster.told_at.elapsed() >= ROUND {
             cluster.told_at = Instant::now();
             let known = cluster.view.others.values().filter(|m| !m.ip.is_empty());
-            let mut addresses: HashMap<Address, &str> =
-                known.map(|m| ((m.ip.clone(), m.port), "PING")).collect();
+            let mut addresses: HashMap<Address, &str> = known
+                .map(|m| (Address::new(&m.ip, m.port), "PING"))
+                .collect();
             addresses.extend(cluster.meeting.keys().map(|a| (a.clone(), "MEET")));
             let records: Vec<Bytes> = cluster.records().collect();
 
@@ -307,14 +306,13 @@ impl Store {
                 // The other learns from this where it is itself.
                 let head = [b"CLUSTER".as_slice(), b"GOSSIP", word.as_bytes()];
                 let mut question: Vec<Bytes> = head.map(<[u8]>::to_vec).to_vec();
-                question.push(address.0.clone().into_bytes());
+                question.push(address.host.clone().into_bytes());
                 question.extend_from_slice(&records);
                 let credentials = self.config.primary.clone();
                 let answer_to = cluster.answer_to.clone();
 
                 std::thread::spawn(move || {
-                    let (host, port) = &address;
-                    let records = replication::ask(host, *port, &credentials, &question).ok();
+                    let records = replication::ask(&address, &credentials, &question).ok();
                     let _ = answer_to.send(Answer {
                         from: address,
                         records,
@@ -333,7 +331,7 @@ impl Store {
             return;
         };
         let others = cluster.view.others.values().filter(|m| !m.ip.is_empty());
-        let others: Vec<Address> = others.map(|m| (m.ip.clone(), m.port)).collect();
+        let others: Vec<Address> = others.map(|m| Address::new(&m.ip, m.port)).collect();
 
         if others.is_empty() {
             return;
@@ -554,7 +552,7 @@ impl Store {
             Request::Meet(ip, port) => {
                 cluster
                     .meeting
-                    .insert((ip.to_string(), port), Instant::now());
+                    .insert(Address::new(ip.to_string(), port), Instant::now());
                 Reply::ok()
             }
             Request::Forget(id) => {

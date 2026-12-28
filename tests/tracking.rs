@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use common::{Client, serve, start};
+use mq_kv::address::Address;
 use mq_kv::server::{Config, Store};
 
 /// A client that speaks RESP3 and has run `command`.
@@ -285,7 +286,7 @@ fn a_replica_tells_its_own_clients() {
     let primary = start(Config::default);
     let replica = serve(move || {
         let mut store = Store::new(Config::default());
-        store.follow("127.0.0.1".into(), primary.port());
+        store.follow(Address::new("127.0.0.1", primary.port()));
         store
     });
     let mut writer = Client::new(primary);
