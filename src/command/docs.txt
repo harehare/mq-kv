@@ -201,6 +201,18 @@ DELIFEQ key value # Deletes the key if its string is the given one. # RM delete
 INCRBYFLOAT key increment:double # Adds a number that may have a fraction. # RW access update
 
 # Hashes
+PHSET key path [FNX | FXX] {FIELDS numfields:integer {field value}...} # Sets fields at a path. # RW update
+PHMSET key {path FIELDS numfields:integer {field value}...}... # Sets fields at several paths. # RW update
+PHGET key path field... # Fields at a path. # RO access
+PHMGET key {path FIELDS numfields:integer field...}... # Fields at several paths. # RO access
+PHGETALL key path # Every field at a path. # RO access
+PHDEL key path [field...] # Deletes fields at a path, or the path. # RW delete
+PHPATHDEL key path [WITHSUBPATHS] # Deletes a path, or all that start with it. # RW delete
+PHPATHEXISTS key path # Whether a path is there. # RO
+PHPATHCOUNT key [PREFIX prefix] # How many paths there are. # RO
+PHPATHSCAN key cursor [PREFIX prefix] [COUNT count:integer] # Lists paths a few at a time, in order. # RO access
+PHPREFIXES key query [LENGTHS] [WITHVALUES | {FIELDS numfields:integer field...}] [COUNT count:integer] [MAXPATHLEN max-path-bytes:integer] [EXCLUDESELF] # Paths a string starts with, the longest first. # RO access
+PHSCAN key path cursor [MATCH pattern] [COUNT count:integer] # Lists the fields at a path a few at a time. # RO access
 HSET key {field value}... # Sets fields. # RW update
 HSETNX key field value # Sets a field, unless it exists. # RW insert
 HMSET key {field value}... # Is the old name of HSET. # RW update

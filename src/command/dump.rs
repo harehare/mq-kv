@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use aws_lc_rs::digest;
 
 use super::table::{self, Command, GroupVerb, HashCmd, ListCmd, MarkdownCmd, MemoryCmd};
-use super::table::{SetCmd, StreamCmd, StringCmd, ZSetCmd};
+use super::table::{PathHashCmd, SetCmd, StreamCmd, StringCmd, ZSetCmd};
 use super::{Context, Error, GENERIC_EVENT, Log, Result, UnixMillis, parse_int};
 use crate::aof::{Sink, write_value};
 use crate::db::{Bytes, Db, DbIndex, Value};
@@ -60,6 +60,7 @@ fn key_position(args: &[Bytes]) -> Option<usize> {
     let position = match command.command {
         Command::String(StringCmd::Set) if args.len() == 3 => 1,
         Command::Hash(HashCmd::Hset | HashCmd::Hpexpireat)
+        | Command::PathHash(PathHashCmd::Phset)
         | Command::List(ListCmd::Rpush)
         | Command::Set(SetCmd::Sadd)
         | Command::ZSet(ZSetCmd::Zadd)

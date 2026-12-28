@@ -31,6 +31,7 @@ pub mod markdown;
 pub mod memory;
 pub mod migrate;
 pub mod pack;
+pub mod pathhash;
 pub mod position;
 #[allow(unsafe_code)]
 pub mod prefetch;

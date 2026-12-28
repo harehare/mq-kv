@@ -605,6 +605,20 @@ commands! {
         Delifeq = "DELIFEQ": write(3).fast(),
         Incrbyfloat = "INCRBYFLOAT": write(3).grows().fast(),
     }
+    PathHash(PathHashCmd) {
+        Phset = "PHSET": write(-7).grows().fast(),
+        Phmset = "PHMSET": write(-7).grows().fast(),
+        Phget = "PHGET": read(-4).fast(),
+        Phmget = "PHMGET": read(-6).fast(),
+        Phgetall = "PHGETALL": read(3),
+        Phdel = "PHDEL": write(-3),
+        Phpathdel = "PHPATHDEL": write(-3),
+        Phpathexists = "PHPATHEXISTS": read(3).fast(),
+        Phpathcount = "PHPATHCOUNT": read(-2),
+        Phpathscan = "PHPATHSCAN": read(-3),
+        Phprefixes = "PHPREFIXES": read(-3),
+        Phscan = "PHSCAN": read(-4),
+    }
     Hash(HashCmd) {
         Hset = "HSET": write(-4).grows().fast(),
         Hsetnx = "HSETNX": write(4).grows().fast(),
@@ -918,6 +932,7 @@ pub static GROUPS: &[Group] = {
         group("@scripting", |c| matches!(c.command, Command::Script(_))),
         group("@markdown", |c| matches!(c.command, Command::Markdown(_))),
         group("@memory", |c| matches!(c.command, Command::Memory(_))),
+        group("@pathhash", |c| matches!(c.command, Command::PathHash(_))),
     ]
 };
 

@@ -315,6 +315,15 @@ fn dump(db: &Db) -> Vec<String> {
                 Value::Set(s) => s.iter().map(|m| text(&m)).collect(),
                 Value::ZSet(z) => z.iter().map(|(m, s)| format!("{}={s}", text(m))).collect(),
                 Value::Stream(s) => stream_items(s),
+                Value::PathHash(p) => p
+                    .iter()
+                    .map(|(path, hash)| {
+                        let mut fields: Vec<String> =
+                            hash.iter().map(|(f, v)| text(f) + "=" + &text(v)).collect();
+                        fields.sort();
+                        format!("{} {fields:?}", text(path))
+                    })
+                    .collect(),
             };
 
             if matches!(value, Value::Hash(_) | Value::Set(_)) {
@@ -340,6 +349,9 @@ fn rewrite_keeps_the_data_and_what_came_after() {
             "INCR n".to_string(),
             format!("RPUSH l {i}"),
             format!("HSET h f{i} {i}"),
+            // One path with more fields than a command of the rewrite takes.
+            format!("PHSET p /a FIELDS 1 f{i} {i}"),
+            format!("PHMSET p /b/{} FIELDS 1 f {i}", i % 7),
             format!("SADD s {i}"),
             format!("ZADD z {i}.5 m{i}"),
             format!("SET k{} v", i % 3),

@@ -44,7 +44,17 @@ fn state(db: &mut Db, now: u64) -> BTreeMap<String, String> {
         }
         let ttl = db.expiry(&k[..]);
         let value = if kind.contains("string") {
-            format!("{:?}", run(db, &[b"GET", &k]))
+            match run(db, &[b"GET", &k]) {
+                // A HyperLogLog keeps the count `PFCOUNT` last worked out, which
+                // is not logged: whoever replays can work it out too.
+                mq_kv::resp::Reply::Bulk(mut bytes)
+                    if bytes.starts_with(b"HYLL") && bytes.len() >= 16 =>
+                {
+                    bytes[8..16].fill(0);
+                    format!("{bytes:?}")
+                }
+                other => format!("{other:?}"),
+            }
         } else if kind.contains("list") {
             format!("{:?}", run(db, &[b"LRANGE", &k, b"0", b"-1"]))
         } else if kind.contains("zset") {
@@ -61,6 +71,25 @@ fn state(db: &mut Db, now: u64) -> BTreeMap<String, String> {
                 }
                 other => format!("{other:?}"),
             }
+        } else if kind.contains("pathhash") {
+            let paths = run(db, &[b"PHPATHSCAN", &k, b"0", b"COUNT", b"100000"]);
+            let mut all = vec![format!("{paths:?}")];
+            if let mq_kv::resp::Reply::Array(scanned) = &paths
+                && let Some(mq_kv::resp::Reply::Array(paths)) = scanned.get(1)
+            {
+                for path in paths {
+                    let mq_kv::resp::Reply::Bulk(path) = path else {
+                        continue;
+                    };
+                    if let mq_kv::resp::Reply::Map(items) = run(db, &[b"PHGETALL", &k, path]) {
+                        let mut fields: Vec<String> =
+                            items.chunks(2).map(|c| format!("{c:?}")).collect();
+                        fields.sort();
+                        all.push(fields.join(","));
+                    }
+                }
+            }
+            all.join(" ")
         } else if kind.contains("hash") {
             match run(db, &[b"HGETALL", &k]) {
                 mq_kv::resp::Reply::Map(items) | mq_kv::resp::Reply::Array(items) => {
@@ -121,6 +150,9 @@ fn the_log_replays_to_the_same_data() {
         "g",
         "hl",
         "nokey",
+        "ph",
+        "WITHSUBPATHS",
+        "PREFIX",
         "f",
         "g1",
         "c1",
@@ -308,6 +340,7 @@ fn the_log_replays_to_the_same_data() {
         "MEM.ADD mem note",
         "GEOADD g 13.3 38.1 a 15.0 37.5 b",
         "PFADD hl a b c",
+        "PHMSET ph f FIELDS 1 a 1 fg FIELDS 1 b 2",
     ];
     let seed: u64 = std::env::var("SEED")
         .ok()

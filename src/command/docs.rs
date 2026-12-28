@@ -337,6 +337,7 @@ fn group(command: Command) -> &'static str {
         Command::Transaction(_) => "transactions",
         Command::String(_) => "string",
         Command::Hash(_) => "hash",
+        Command::PathHash(_) => "pathhash",
         Command::List(_) => "list",
         Command::Geo(_) => "geo",
         Command::Hll(_) => "hyperloglog",

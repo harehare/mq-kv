@@ -48,6 +48,7 @@ fn queueable(command: Command) -> bool {
         Command::Keys(_)
         | Command::String(_)
         | Command::Hash(_)
+        | Command::PathHash(_)
         | Command::List(_)
         | Command::Set(_)
         | Command::Hll(_)

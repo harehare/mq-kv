@@ -119,6 +119,27 @@ pub(crate) fn write_value(
                 }
             }
         }
+        Value::PathHash(p) => {
+            for (path, hash) in p.iter() {
+                let mut fields = hash.iter();
+
+                loop {
+                    let batch: Vec<_> = fields.by_ref().take(BATCH).collect();
+
+                    if batch.is_empty() {
+                        break;
+                    }
+
+                    let mut rest = vec![
+                        path.to_vec(),
+                        b"FIELDS".to_vec(),
+                        batch.len().to_string().into_bytes(),
+                    ];
+                    rest.extend(batch.iter().flat_map(|(f, v)| [f.to_vec(), v.to_vec()]));
+                    command(out, "PHSET", key, rest);
+                }
+            }
+        }
         Value::List(l) => batched(out, "RPUSH", key, l.iter().map(one)),
         Value::Set(s) => batched(out, "SADD", key, s.iter().map(|m| one(&m))),
         Value::ZSet(z) => batched(

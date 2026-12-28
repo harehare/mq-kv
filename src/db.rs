@@ -12,6 +12,7 @@ use crate::eviction::{Access, Rng};
 use crate::keyspace::Keyspace;
 use crate::list::List;
 use crate::pack::Pack;
+use crate::pathhash::PathHash;
 use crate::stream::Stream;
 use crate::text::{Field, Str};
 
@@ -288,10 +289,12 @@ pub enum Type {
     Markdown,
     /// Agent memory.
     Memory,
+    /// Paths, each with a hash.
+    PathHash,
 }
 
 impl Type {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::String,
         Self::Hash,
         Self::List,
@@ -300,6 +303,7 @@ impl Type {
         Self::Stream,
         Self::Markdown,
         Self::Memory,
+        Self::PathHash,
     ];
 
     /// How it is spelled.
@@ -313,6 +317,7 @@ impl Type {
             Self::Stream => "stream",
             Self::Markdown => "markdown",
             Self::Memory => "memory",
+            Self::PathHash => "pathhash",
         }
     }
 
@@ -345,6 +350,8 @@ pub enum Value {
     Markdown(Box<crate::markdown::Document>),
     /// Agent memory.
     Memory(Box<crate::recall::Memory>),
+    /// Paths, each with a hash.
+    PathHash(Box<PathHash>),
 }
 
 const _: () = assert!(size_of::<Object>() == 32);
@@ -361,6 +368,7 @@ impl Value {
             Self::Stream(_) => Type::Stream,
             Self::Markdown(_) => Type::Markdown,
             Self::Memory(_) => Type::Memory,
+            Self::PathHash(_) => Type::PathHash,
         }
     }
 
@@ -369,6 +377,7 @@ impl Value {
         match self {
             Self::Str(_) | Self::Stream(_) | Self::Markdown(_) => false,
             Self::Memory(m) => m.is_empty(),
+            Self::PathHash(p) => p.is_empty(),
             Self::Hash(h) => h.is_empty(),
             Self::List(l) => l.is_empty(),
             Self::Set(s) => s.is_empty(),
@@ -394,6 +403,7 @@ impl Value {
             Self::Set(s) => s.encoding(),
             Self::ZSet(z) => packed_or(z.is_packed(), "skiplist"),
             Self::Stream(_) => "stream",
+            Self::PathHash(_) => "pathhash",
         }
     }
 
@@ -413,6 +423,9 @@ impl Value {
             Self::Stream(s) => s.parts(),
             // It takes a copy to know their size.
             Self::Markdown(_) | Self::Memory(_) => return false,
+            // Counting the fields takes a visit to each path.
+            Self::PathHash(p) if p.len() > ITEMS => return false,
+            Self::PathHash(p) => p.fields(),
         };
         items <= ITEMS && self.heap_size(Samples(0)) <= BYTES
     }
@@ -428,6 +441,7 @@ impl Value {
             Self::Stream(s) => size_of::<Stream>() + s.heap_size(samples),
             Self::Markdown(d) => cloned_size(d),
             Self::Memory(m) => cloned_size(m),
+            Self::PathHash(p) => size_of::<PathHash>() + p.heap_size(samples),
         }
     }
 }

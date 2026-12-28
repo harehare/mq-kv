@@ -41,6 +41,21 @@ A hash field can expire on its own: `HEXPIRE key seconds FIELDS n field...`. `HS
 field's expiry, and `HINCRBY` keeps it. `HSETEX` sets fields together with an expiry, and
 `HGETEX` reads them while changing it.
 
+## Path hashes
+
+A path hash keeps a hash at each path under one key, as Valkey 9.2 does: `PHSET`, `PHGET`,
+`PHGETALL`, `PHDEL` and `PHSCAN` work on one path, `PHMSET` and `PHMGET` on several.
+
+```
+PHSET conf /app FIELDS 1 log info
+PHSET conf /app/db FIELDS 2 host localhost port 5432
+PHPREFIXES conf /app/db/pool WITHVALUES   # /app/db, then /app
+```
+
+`PHPATHSCAN` lists the paths in the order of their bytes, and `PHPATHDEL ... WITHSUBPATHS`
+removes all that start with one. A path is any string: `/` has no meaning of its own, so
+`/a` is also a prefix of `/ab`. Fields do not expire on their own.
+
 ## Scripts
 
 `MQ.EVAL script numkeys key... arg...` runs a script written in mq, with no other command
@@ -72,8 +87,9 @@ sees no files or environment variables, `input` fails and `print` is discarded.
 `DUMP` gives a value in a format of `mq-kv`'s own, which `RESTORE` takes. It is not
 Valkey's RDB encoding, so keys cannot be moved between the two this way.
 
-`COMMAND`, `COMMAND COUNT`, `INFO`, `LIST` and `GETKEYS` describe the commands.
-`COMMAND DOCS` answers that there is none.
+`COMMAND`, `COMMAND COUNT`, `INFO`, `LIST`, `GETKEYS`, `GETKEYSANDFLAGS` and `DOCS`
+describe the commands. `DOCS` gives a summary and the arguments, not Valkey's version and
+complexity.
 
 ## Databases
 
@@ -99,7 +115,7 @@ PSUBSCRIBE __key*
 
 `K` publishes on `__keyspace@<db>__:<key>` and `E` on `__keyevent@<db>__:<event>`. The events are
 chosen by class: `g` generic, `$` string, `l` list, `s` set, `h` hash, `z` sorted set, `x`
-expired, `e` evicted and `d` the `MD.*` and `MEM.*` commands. `A` stands for all of them.
+expired, `e` evicted, `p` path hash and `d` the `MD.*` and `MEM.*` commands. `A` stands for all of them.
 Replicas do not publish events.
 
 ## Blocking

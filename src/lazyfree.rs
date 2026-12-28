@@ -24,6 +24,7 @@ fn start() -> Option<Sender<Value>> {
 fn elements(value: &Value) -> usize {
     match value {
         Value::Hash(hash) => hash.len(),
+        Value::PathHash(paths) => paths.fields(),
         Value::List(list) => list.len(),
         Value::Set(set) => set.len(),
         Value::ZSet(set) => set.len(),

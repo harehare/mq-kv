@@ -1259,3 +1259,37 @@ fn config_info_tells_what_settings_take() {
     assert!(client.run("CONFIG INFO databases").contains("immutable"));
     assert_eq!(client.run("CONFIG INFO nosuch"), "[]");
 }
+
+#[test]
+fn path_hashes_travel_and_tell_of_their_changes() {
+    let addr = start(Config::default);
+    let (mut client, mut heard) = (Client::new(addr), Client::new(addr));
+    assert_eq!(client.run("CONFIG SET notify-keyspace-events Ep"), "+OK");
+    heard.send("SUBSCRIBE __keyevent@0__:phset __keyevent@0__:phdel");
+    heard.read();
+    heard.read();
+
+    assert_eq!(client.run("PHSET k /a FIELDS 1 x 1"), "+OK");
+    assert_eq!(client.run("PHSET k /a/b FIELDS 1 y 2"), "+OK");
+    assert!(heard.read().contains("phset"));
+    assert!(heard.read().contains("phset"));
+
+    client.send("DUMP k");
+    let payload = client.read_bytes().unwrap();
+    let mut restore = Vec::new();
+    mq_kv::resp::encode_command(
+        &[
+            b"RESTORE".to_vec(),
+            b"copy".to_vec(),
+            b"0".to_vec(),
+            payload,
+        ],
+        &mut restore,
+    );
+    client.write(&restore);
+    assert_eq!(client.read(), "+OK");
+    assert_eq!(client.run("PHPREFIXES copy /a/b/c"), "[/a/b /a]");
+
+    assert_eq!(client.run("PHDEL k /a x"), ":1");
+    assert!(heard.read().contains("phdel"));
+}

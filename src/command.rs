@@ -12,6 +12,7 @@ mod keys;
 mod list;
 mod log;
 mod markdown;
+mod pathhash;
 mod recall;
 pub mod script;
 
@@ -677,6 +678,7 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::Keys(c) => keys::execute(ctx, c, args),
         Command::String(c) => string::execute(ctx, c, args),
         Command::Hash(c) => hash::execute(ctx, c, args),
+        Command::PathHash(c) => pathhash::execute(ctx, c, args),
         Command::List(c) => list::execute(ctx, c, args),
         Command::Set(c) => set::execute(ctx, c, args),
         Command::Hll(c) => hll::execute(ctx, c, args),

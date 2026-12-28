@@ -6,7 +6,7 @@ use crate::command::table::GeoCmd as G;
 use crate::command::table::KeyCmd;
 use crate::command::table::{
     BitCmd as B, Command, GroupVerb, HashCmd as H, KeyCmd as K, ListCmd as L, MarkdownCmd as Md,
-    MemoryCmd as Mem, SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
+    MemoryCmd as Mem, PathHashCmd as P, SetCmd as S, StreamCmd as X, StringCmd as St, ZSetCmd as Z,
 };
 use crate::command::{CopyArgs, Logged, Removal};
 use crate::db::Bytes;
@@ -27,9 +27,10 @@ const STREAM: u16 = 1 << 11;
 pub(super) const EXPIRED: u16 = 1 << 8;
 pub(super) const EVICTED: u16 = 1 << 9;
 const MODULE: u16 = 1 << 10;
+const PATHHASH: u16 = 1 << 12;
 
 /// What `A` stands for, in the order `CONFIG GET` spells them.
-const ALL: [(char, u16); 10] = [
+const ALL: [(char, u16); 11] = [
     ('g', GENERIC),
     ('$', STRING),
     ('l', LIST),
@@ -40,6 +41,7 @@ const ALL: [(char, u16); 10] = [
     ('e', EVICTED),
     ('t', STREAM),
     ('d', MODULE),
+    ('p', PATHHASH),
 ];
 
 /// Reads a `notify-keyspace-events` value such as `KEA` or `Ex`.
@@ -228,6 +230,20 @@ fn events<'a>(
             K::Persist => keep(GENERIC, "persist"),
             K::Restore => keep(GENERIC, "restore"),
             _ => (Vec::new(), None),
+        },
+        Command::PathHash(c) => match c {
+            P::Phset => keep(PATHHASH, "phset"),
+            P::Phmset => keep(PATHHASH, "phmset"),
+            P::Phdel => shrink(PATHHASH, "phdel"),
+            P::Phpathdel => shrink(PATHHASH, "phpathdel"),
+            P::Phget
+            | P::Phmget
+            | P::Phgetall
+            | P::Phpathexists
+            | P::Phpathcount
+            | P::Phpathscan
+            | P::Phprefixes
+            | P::Phscan => (Vec::new(), None),
         },
         Command::Hash(c) => match c {
             H::Hset | H::Hsetnx | H::Hmset => keep(HASH, "hset"),
