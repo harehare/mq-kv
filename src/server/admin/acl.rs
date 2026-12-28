@@ -211,7 +211,7 @@ fn user_reply(user: &User) -> Reply {
         bulk("flags"),
         Reply::Set(user.flags().into_iter().map(bulk).collect()),
         bulk("passwords"),
-        Reply::Array(user.passwords().map(bulk).collect()),
+        Reply::Array(user.passwords().map(|p| bulk(p.to_string())).collect()),
     ];
     fields.extend(grants_reply(&user.grants));
     let roles = user.roles().iter().map(bulk).collect();
