@@ -23,5 +23,5 @@ times cannot take all the memory. This covers `MGET`, `HMGET`, the random picks,
 1 KiB past the limit are replaced by the error. A transaction holds at most 1 GiB
 of commands.
 
-A [cluster](../guide/cluster.md) redirects clients as Valkey does. It has replicas and
-failover, but no `CLUSTER FAILOVER` or moving of slots yet.
+A [cluster](../guide/cluster.md) redirects clients as Valkey does. It has replicas,
+failover and moving of slots, but no `CLUSTER FAILOVER` or `CLUSTER MIGRATESLOTS` yet.

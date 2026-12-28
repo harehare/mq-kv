@@ -10,4 +10,4 @@ the Redis protocol (RESP2 and RESP3), so existing clients work.
 - [Agent memory](guide/memory.md), searched within a token budget
 
 The API may still change. A [cluster](guide/cluster.md) spreads keys over servers, with
-replicas and failover, but no moving of slots so far. Not supported: Lua scripts and a prompt type.
+replicas, failover and moving of slots. Not supported: Lua scripts and a prompt type.

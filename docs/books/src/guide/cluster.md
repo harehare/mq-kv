@@ -52,6 +52,26 @@ when it comes back, becomes a replica of the new one.
 - `FAILOVER` and `REPLICAOF` are refused: the cluster decides who leads. There is no
   `CLUSTER FAILOVER` yet.
 
+## Adding and removing servers
+
+A server that joins serves nothing until slots are moved to it:
+
+```sh
+valkey-cli --cluster add-node 10.0.0.4:6380 10.0.0.1:6380
+valkey-cli --cluster rebalance 10.0.0.1:6380 --cluster-use-empty-masters
+```
+
+`--cluster reshard` moves a number of slots from where you say. To remove a server, move its
+slots away with `reshard` and then `del-node` it.
+
+Keys stay usable while their slot moves. Those already gone are answered `ASK slot
+host:port`, which cluster clients follow, and a command on several keys that are on both
+sides is answered `TRYAGAIN`. A server waits while a key is sent, so a very large one holds
+up the others on it.
+
+If a move is cut short, by a server failing for instance, `valkey-cli --cluster check` shows
+the open slot and `--cluster fix` closes it, once every server that serves slots is back.
+
 ## Running it
 
 - The cluster file holds the server's id, its slots and what it knows of the others. Keep
@@ -67,8 +87,7 @@ when it comes back, becomes a replica of the new one.
 
 ## Not yet
 
-- **Moving slots.** `--cluster reshard` and `rebalance` do not work, so settle the number of
-  servers before filling them.
+- **Atomic slot migration** (`CLUSTER MIGRATESLOTS`), which moves a slot in one step.
 - **`CLUSTER FAILOVER`**, to hand over to a replica by hand.
 - **Replicas moving to another primary** that has been left with none.
 - `mq-kv` and Valkey servers cannot be in one cluster.
