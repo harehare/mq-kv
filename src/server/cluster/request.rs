@@ -1,5 +1,6 @@
 //! What a `CLUSTER` command asks for, read in full before anything is done.
 
+use super::migration::SlotState;
 use super::{error, named_slots, number, slot_of, unknown};
 use crate::{db::Bytes, resp::Reply, slot::Slot};
 use std::net::IpAddr;
@@ -39,6 +40,7 @@ pub(super) enum Request<'a> {
     Shards,
     Replicas(&'a [u8]),
     Replicate(String),
+    SetSlot(Slot, SlotState),
     AskVote {
         epoch: &'a [u8],
         candidate: &'a [u8],
@@ -75,6 +77,18 @@ impl<'a> Request<'a> {
             ("SLOTS", []) => Self::Slots,
             ("SHARDS", []) => Self::Shards,
             ("REPLICAS" | "SLAVES", [id]) => Self::Replicas(id),
+            ("SETSLOT", [slot, state, id @ ..]) => {
+                let slot = slot_of(slot)?;
+                let named = |id: &Bytes| String::from_utf8_lossy(id).into_owned();
+                let state = match (state.to_ascii_uppercase().as_slice(), id) {
+                    (b"IMPORTING", [id]) => SlotState::Importing(named(id)),
+                    (b"MIGRATING", [id]) => SlotState::Migrating(named(id)),
+                    (b"NODE", [id]) => SlotState::Node(named(id)),
+                    (b"STABLE", []) => SlotState::Stable,
+                    _ => return Err(unknown(sub)),
+                };
+                Self::SetSlot(slot, state)
+            }
             ("REPLICATE", [id]) => Self::Replicate(String::from_utf8_lossy(id).into_owned()),
             ("VOTE-REQUEST", [epoch, candidate, primary]) => Self::AskVote {
                 epoch,

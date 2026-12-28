@@ -46,6 +46,7 @@ CLUSTER REPLICATE node-id:string # Makes this server a replica of another.
 CLUSTER RESET [HARD | SOFT] # Forgets the other servers and gives up every slot.
 CLUSTER SAVECONFIG # Writes the cluster file.
 CLUSTER SET-CONFIG-EPOCH config-epoch:integer # Sets the epoch of a server not yet joined.
+CLUSTER SETSLOT slot:integer <IMPORTING node-id | MIGRATING node-id | NODE node-id | STABLE> # Moves a slot to another server.
 CLUSTER SHARDS # Lists the shards with their slots and servers.
 CLUSTER SLOTS # Lists ranges of slots and who serves them.
 CLUSTER VOTE-REQUEST epoch:integer candidate:string primary:string # A replica asks to take over.

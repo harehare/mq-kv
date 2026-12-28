@@ -2,6 +2,7 @@
 //! cluster. What the members are is in `crate::cluster`.
 
 mod health;
+mod migration;
 mod request;
 
 use crate::address::Address;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use self::health::Health;
 use self::request::{Request, Reset, SlotChange};
 use super::{ClientId, Store};
-use crate::cluster::{Member, Slots, View};
+use crate::cluster::{Member, Move, Slots, View};
 use crate::command::table::{self, Category, Command, KeyCmd, PubSubCmd, Spec, TransactionCmd};
 use crate::db::{Bytes, DbIndex};
 use crate::replication::{self, Credentials};
@@ -45,6 +46,26 @@ enum Answer {
     },
 }
 
+/// What a client has said that bears on where its commands go.
+#[derive(Clone, Copy)]
+struct Client {
+    /// By `READONLY`.
+    readonly: bool,
+    /// By `ASKING`.
+    asking: bool,
+}
+
+/// What a command does with its keys, as far as routing goes.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Read,
+    Write,
+    /// `MIGRATE`, which runs wherever the keys may be.
+    Here,
+    /// Channels, which are no keys that could have moved.
+    ByOwner,
+}
+
 /// What makes this server one of a cluster.
 pub(super) struct Cluster {
     pub view: View,
@@ -55,6 +76,8 @@ pub(super) struct Cluster {
     /// Told to meet and not heard from yet, and since when.
     meeting: HashMap<Address, Instant>,
     health: Health,
+    /// The view's revision when those waiting were last looked at.
+    seen_revision: u64,
     /// How long a member may be silent before it is taken to have failed.
     timeout: Duration,
     /// Members that `FORGET` named, and until when.
@@ -95,6 +118,24 @@ impl Cluster {
         }
 
         self.health.hear_from(&sender.id);
+
+        // A replica keeps its primary's moves, to go on with them in its place.
+        if self.view.me.primary.as_ref() == Some(&sender.id) {
+            let moves = records
+                .iter()
+                .filter_map(|r| std::str::from_utf8(r).ok()?.strip_prefix("moving"))
+                .next_back();
+
+            if let Some(moves) = moves {
+                let moves = moves.split_whitespace().filter_map(Move::parse).collect();
+
+                if self.view.moving != moves {
+                    self.view.moving = moves;
+                    self.dirty = true;
+                }
+            }
+        }
+
         let id = sender.id.clone();
         notes.for_each(|note| self.health.take_note(&id, note));
 
@@ -288,6 +329,7 @@ impl Store {
             dirty: false,
             meeting: HashMap::new(),
             health: Health::default(),
+            seen_revision: 0,
             timeout,
             banned: HashMap::new(),
             asking: HashSet::new(),
@@ -347,6 +389,7 @@ impl Store {
         cluster.assess();
         self.elect();
         self.take_role();
+        self.redirect_blocked();
         self.save_cluster();
     }
 
@@ -438,10 +481,27 @@ impl Store {
 
     /// Why this server, being one of a cluster, does not take a command: its keys
     /// are another's, or it has no meaning here.
-    pub(super) fn route(&self, id: ClientId, spec: &Spec, args: &[Bytes]) -> Result<(), Reply> {
+    pub(super) fn route(&mut self, id: ClientId, spec: &Spec, args: &[Bytes]) -> Result<(), Reply> {
         if self.cluster.is_none() {
             return Ok(());
         }
+
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        let client = Client {
+            readonly: session.readonly,
+            asking: session.asking,
+        };
+
+        // `ASKING` is for the next command, or the transaction it begins.
+        let spent = match spec.command {
+            Command::Transaction(TransactionCmd::Exec | TransactionCmd::Discard) => true,
+            Command::Transaction(TransactionCmd::Multi) => false,
+            Command::Connection(table::ConnectionCmd::Asking) => false,
+            _ => session.transaction.is_none(),
+        };
+        session.asking &= !spent;
 
         let denied = |what: &str| Err(error(format!("ERR {what} is not allowed in cluster mode")));
         let database = |arg: Option<&Bytes>| arg.and_then(|a| DbIndex::parse(a));
@@ -503,12 +563,17 @@ impl Store {
             _ => keys.extend(spec.keys(args)),
         }
 
-        // A replica reads for a client that knows it may be behind.
-        let readonly = self.sessions.get(&id).is_some_and(|s| s.readonly);
-        self.route_keys(&keys, reads && readonly)
+        let how = match spec.command {
+            // They go where they are, moving or not.
+            Command::Keys(KeyCmd::Migrate) => How::Here,
+            Command::PubSub(_) => How::ByOwner,
+            _ if reads => How::Read,
+            _ => How::Write,
+        };
+        self.route_keys(&keys, client, how)
     }
 
-    fn route_keys(&self, keys: &[&[u8]], may_read_copy: bool) -> Result<(), Reply> {
+    fn route_keys(&self, keys: &[&[u8]], client: Client, how: How) -> Result<(), Reply> {
         let (Some(cluster), Some((first, rest))) = (&self.cluster, keys.split_first()) else {
             return Ok(());
         };
@@ -521,9 +586,14 @@ impl Store {
             ));
         }
 
-        let Some(owner) = view.owner(slot) else {
+        let owner = view.owner(slot);
+        let way = view.moving.get(&slot);
+        // What another is giving away is taken from those it sends here.
+        let importing = matches!(way, Some(Move::From(_))) && (client.asking || how == How::Here);
+
+        if owner.is_none() && !importing {
             return Err(error("CLUSTERDOWN Hash slot not served"));
-        };
+        }
 
         let stale = cluster.health.stale_at;
 
@@ -531,14 +601,31 @@ impl Store {
             return Err(error("CLUSTERDOWN The cluster is down"));
         }
 
-        let copied = may_read_copy && view.me.primary.as_ref() == Some(&owner.id);
+        if importing {
+            return match how {
+                How::Here => Ok(()),
+                _ => self.while_importing(keys),
+            };
+        }
+
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        // A replica reads for a client that knows it may be behind.
+        let copied =
+            how == How::Read && client.readonly && view.me.primary.as_ref() == Some(&owner.id);
 
         if owner.id != view.me.id && !copied {
             let (slot, ip, port) = (slot.get(), &owner.ip, owner.port);
             return Err(error(format!("MOVED {slot} {ip}:{port}")));
         }
 
-        Ok(())
+        match way {
+            Some(Move::To(to)) if matches!(how, How::Read | How::Write) => {
+                self.while_migrating(cluster, slot, to, keys)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `CLUSTER subcommand ...` of `id`.
@@ -684,6 +771,7 @@ impl Store {
                 }
 
                 view.others.clear();
+                view.moving.clear();
                 view.me.slots = Slots::default();
 
                 if reset == Reset::Hard {
@@ -821,6 +909,14 @@ impl Store {
                     Reply::Simple("BUMPED")
                 }
             }
+            Request::SetSlot(slot, state) => {
+                if self.set_slot(slot, state)? {
+                    self.save_cluster();
+                }
+
+                self.redirect_blocked();
+                return Ok(Reply::ok());
+            }
             Request::SaveConfig => {
                 cluster.dirty = true;
                 Reply::ok()
@@ -923,6 +1019,16 @@ fn node_line(cluster: &Cluster, m: &Member) -> String {
 
     if !served.is_empty() {
         line = line + " " + &served.text(" ");
+    }
+
+    if m.id == view.me.id && m.primary.is_none() {
+        for (slot, way) in &view.moving {
+            let slot = slot.get();
+            line += &match way {
+                Move::To(id) => format!(" [{slot}->-{id}]"),
+                Move::From(id) => format!(" [{slot}-<-{id}]"),
+            };
+        }
     }
 
     line + "\n"

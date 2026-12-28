@@ -129,9 +129,10 @@ pub fn send(
     request: &Request,
     known: &Credentials,
     parcels: &[Parcel],
+    asking: bool,
 ) -> (Vec<Bytes>, Option<Refusal>) {
     let mut taken = Vec::new();
-    let error = deliver(request, known, parcels, &mut taken).err();
+    let error = deliver(request, known, parcels, asking, &mut taken).err();
     (taken, error)
 }
 
@@ -144,6 +145,7 @@ fn deliver(
     request: &Request,
     known: &Credentials,
     parcels: &[Parcel],
+    asking: bool,
     taken: &mut Vec<Bytes>,
 ) -> Result<(), Refusal> {
     const CONNECTING: &str = "connecting to the client";
@@ -194,6 +196,11 @@ fn deliver(
             parcel.payload.clone(),
         ];
         command.extend(request.replace.then(|| b"REPLACE".to_vec()));
+
+        if asking {
+            encode_command(&[b"ASKING".to_vec()], &mut out);
+        }
+
         encode_command(&command, &mut out);
     }
 
@@ -201,6 +208,10 @@ fn deliver(
     let mut outcome = Ok(());
 
     for parcel in parcels {
+        if asking {
+            reply(&mut stream).map_err(failed(READING))??;
+        }
+
         match reply(&mut stream).map_err(failed(READING))? {
             Ok(()) => taken.push(parcel.key.clone()),
             Err(refusal) => outcome = outcome.and(Err(refusal)),

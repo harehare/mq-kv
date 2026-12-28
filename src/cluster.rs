@@ -199,6 +199,45 @@ pub fn new_id() -> String {
     id
 }
 
+/// A slot on its way, as the primary that serves it or will sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Move {
+    /// To the server of this id.
+    To(String),
+    /// From the server of this id.
+    From(String),
+}
+
+impl Move {
+    /// `slot>id` or `slot<id`.
+    pub fn text(&self, slot: Slot) -> String {
+        match self {
+            Self::To(id) => format!("{}>{id}", slot.get()),
+            Self::From(id) => format!("{}<{id}", slot.get()),
+        }
+    }
+
+    /// Reads what `text` wrote.
+    pub fn parse(text: &str) -> Option<(Slot, Self)> {
+        let at = text.find(['<', '>'])?;
+        let (slot, rest) = text.split_at(at);
+        let slot: u16 = slot.parse().ok().filter(|&n| usize::from(n) < SLOTS)?;
+        let (way, id) = rest.split_at(1);
+
+        if id.len() != 40 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        let id = id.to_string();
+        let way = if way == ">" {
+            Self::To(id)
+        } else {
+            Self::From(id)
+        };
+        Some((Slot::wrapping(slot.into()), way))
+    }
+}
+
 /// The cluster as this server sees it.
 pub struct View {
     /// This server.
@@ -219,6 +258,10 @@ pub struct View {
     pub voted: u64,
     /// The shard whose data this server has a whole copy of, as a replica.
     pub copied: Option<String>,
+    /// Slots on their way, of this server or of the primary it copies.
+    pub moving: BTreeMap<Slot, Move>,
+    /// Goes up whenever who serves what was worked out again.
+    pub revision: u64,
 }
 
 const NOBODY: u16 = u16::MAX;
@@ -249,6 +292,8 @@ impl View {
             served: BTreeMap::new(),
             voted: 0,
             copied: None,
+            moving: BTreeMap::new(),
+            revision: 0,
         };
         view.settle();
         view
@@ -300,6 +345,32 @@ impl View {
             .filter(move |m| m.primary.as_deref() == Some(id))
     }
 
+    /// Gives `slot` to the member `id`, over what anyone claims.
+    pub fn assign(&mut self, slot: Slot, id: &str) {
+        let imported = matches!(self.moving.remove(&slot), Some(Move::From(_)));
+        self.me.slots.set(slot, false);
+        self.others
+            .values_mut()
+            .for_each(|m| m.slots.set(slot, false));
+
+        if id != self.me.id {
+            if let Some(member) = self.others.get_mut(id) {
+                member.slots.set(slot, true);
+            }
+        } else {
+            self.me.slots.set(slot, true);
+            let highest = self.others.values().all(|m| m.epoch < self.me.epoch);
+
+            // The claim has to win over that of the server it came from, which
+            // no vote is asked for.
+            if imported && !(self.me.epoch > 0 && highest) {
+                self.take_new_epoch();
+            }
+        }
+
+        self.changed();
+    }
+
     /// Takes over what the primary of this replica served, in `epoch`.
     pub fn take_over(&mut self, epoch: u64) {
         let Some(primary) = self.me.primary.take() else {
@@ -343,7 +414,9 @@ impl View {
     }
 
     /// Works out who serves what, after any member changed. A slot that two claim
-    /// goes to the higher epoch, and this server gives up what it lost.
+    /// goes to the higher epoch, and this server gives up what it lost. One that
+    /// another had and nobody claims stays with it, as word of its new owner may
+    /// be on the way.
     pub fn settle(&mut self) {
         let mut claims: Vec<&Member> = self.members().collect();
         claims.sort_by(|a, b| (a.epoch, &a.id).cmp(&(b.epoch, &b.id)));
@@ -356,6 +429,21 @@ impl View {
         }
 
         let serving: Vec<String> = claims.iter().map(|m| m.id.clone()).collect();
+
+        // What this server gives up, it knows to be given up.
+        for (slot, &before) in self.owners.iter().enumerate() {
+            if owners[slot] != NOBODY {
+                continue;
+            }
+
+            let id = self.serving.get(usize::from(before));
+            let kept = id.filter(|&id| *id != self.me.id);
+
+            if let Some(at) = kept.and_then(|id| serving.iter().position(|s| s == id)) {
+                owners[slot] = at as u16;
+            }
+        }
+
         let mine = serving.iter().position(|id| *id == self.me.id);
         let lost: Vec<Slot> = self
             .me
@@ -373,6 +461,7 @@ impl View {
         }
 
         self.assigned = owners.iter().filter(|&&at| at != NOBODY).count();
+        self.revision = self.revision.wrapping_add(1);
         self.served.clear();
 
         for (slot, &at) in owners.iter().enumerate() {
@@ -381,6 +470,14 @@ impl View {
                 slots.set(Slot::wrapping(slot as u64), true);
             }
         }
+
+        // A move is over once the slot has changed hands.
+        let holder = self.me.primary.as_ref().unwrap_or(&self.me.id);
+        let held = self.served.get(holder);
+        self.moving.retain(|&slot, way| {
+            let serves = held.is_some_and(|slots| slots.has(slot));
+            matches!(way, Move::To(_)) == serves
+        });
         self.owners = owners;
         self.serving = serving;
     }
@@ -449,6 +546,10 @@ impl View {
             let _ = writeln!(text, "copied {shard}");
         }
 
+        for (&slot, way) in &self.moving {
+            let _ = writeln!(text, "moving {}", way.text(slot));
+        }
+
         for member in self.others.values() {
             let _ = writeln!(text, "node {}", member.record());
         }
@@ -470,6 +571,7 @@ impl View {
         let damaged = || io::Error::other(format!("{}: not a cluster file", path.display()));
         let (mut epoch, mut me, mut others) = (0, None, BTreeMap::new());
         let (mut voted, mut copied) = (0, None);
+        let mut moving = BTreeMap::new();
 
         for line in text.lines() {
             let (word, rest) = line.split_once(' ').ok_or_else(damaged)?;
@@ -478,6 +580,7 @@ impl View {
                 "epoch" => epoch = rest.parse().map_err(|_| damaged())?,
                 "voted" => voted = rest.parse().map_err(|_| damaged())?,
                 "copied" => copied = Some(rest.to_string()),
+                "moving" => moving.extend([Move::parse(rest).ok_or_else(damaged)?]),
                 "myself" => me = Some(Member::parse(rest).ok_or_else(damaged)?),
                 "node" => {
                     let member = Member::parse(rest).ok_or_else(damaged)?;
@@ -491,6 +594,7 @@ impl View {
         view.others = others;
         view.current_epoch = epoch;
         (view.voted, view.copied) = (voted, copied);
+        view.moving = moving;
         view.settle();
         Ok(Some(view))
     }
@@ -531,6 +635,49 @@ mod tests {
         assert!(old.follow_shard());
         assert_eq!(old.me.primary.as_ref(), Some(&replica.me.id));
         assert!(old.me.slots.is_empty());
+    }
+
+    #[test]
+    fn a_slot_changes_hands() {
+        let mut from = View::alone(String::new(), 1);
+        from.me.epoch = 1;
+        from.me.slots = slots("0-9");
+        from.changed();
+        let mut to = View::alone(String::new(), 2);
+        to.learn(from.me.clone());
+        from.learn(to.me.clone());
+        let slot = Slot::wrapping(3);
+        from.moving.insert(slot, Move::To(to.me.id.clone()));
+        to.moving.insert(slot, Move::From(from.me.id.clone()));
+        let text = to.moving[&slot].text(slot);
+        assert_eq!(Move::parse(&text), Some((slot, to.moving[&slot].clone())));
+
+        to.assign(slot, &to.me.id.clone());
+        assert!(to.me.epoch > from.me.epoch && to.moving.is_empty());
+        // The server it came from needs no telling but the other's claim.
+        assert!(from.learn(to.me.clone()));
+        assert!(!from.me.slots.has(slot) && from.moving.is_empty());
+        assert_eq!(from.owner(slot).map(|m| m.port), Some(2));
+    }
+
+    #[test]
+    fn a_slot_keeps_its_owner_until_another_claims_it() {
+        let mut other = View::alone(String::new(), 1);
+        other.me.slots = slots("0-9");
+        other.changed();
+        let mut view = View::alone(String::new(), 2);
+        view.learn(other.me.clone());
+        other.me.slots = slots("0-8");
+        other.changed();
+        view.learn(other.me.clone());
+        assert_eq!(view.assigned(), 10);
+
+        // Its own it gives up at once.
+        view.me.slots = slots("10");
+        view.changed();
+        view.me.slots = Slots::default();
+        view.changed();
+        assert_eq!(view.assigned(), 10);
     }
 
     #[test]

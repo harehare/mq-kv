@@ -366,3 +366,97 @@ fn a_replica_takes_over_from_a_primary_that_fails() {
         }
     }
 }
+
+#[test]
+fn a_slot_moves_with_its_keys() {
+    let dir = temp("cluster-move");
+    let at: Vec<String> = (0..2).map(|_| common::free_addr().to_string()).collect();
+    let mut servers: Vec<_> = (0..2).map(|n| member(&dir, n, Some(&at[n]))).collect();
+    let [first, second] = &mut servers[..] else {
+        unreachable!();
+    };
+    let (from, to) = (&mut first.1, &mut second.1);
+    assert_eq!(from.run("CLUSTER ADDSLOTSRANGE 0 16383"), "+OK");
+    let (ip, port) = at[1].rsplit_once(':').unwrap();
+    assert_eq!(from.run(&format!("CLUSTER MEET {ip} {port}")), "+OK");
+
+    for client in [&mut *from, &mut *to] {
+        client.until("CLUSTER INFO", |info| {
+            info.contains("cluster_state:ok") && info.contains("cluster_known_nodes:2")
+        });
+    }
+
+    let (source, target) = (from.run("CLUSTER MYID"), to.run("CLUSTER MYID"));
+    let slot = Slot::of(b"{t}").get();
+    assert_eq!(from.run("SET {t}a 1"), "+OK");
+    assert_eq!(from.run("SET {t}b 2"), "+OK");
+
+    let importing = format!("CLUSTER SETSLOT {slot} IMPORTING {source}");
+    let migrating = format!("CLUSTER SETSLOT {slot} MIGRATING {target}");
+    assert_eq!(to.run(&importing), "+OK");
+    assert_eq!(from.run(&migrating), "+OK");
+    assert!(
+        from.run("CLUSTER NODES")
+            .contains(&format!("[{slot}->-{target}]"))
+    );
+    assert!(
+        to.run("CLUSTER NODES")
+            .contains(&format!("[{slot}-<-{source}]"))
+    );
+
+    // What is still here is answered here, and what is not is asked for there.
+    let ask = format!("-ASK {slot} {}", at[1]);
+    let moved = format!("-MOVED {slot} {}", at[0]);
+    assert_eq!(from.run("GET {t}a"), "1");
+    assert_eq!(from.run("SET {t}new 3"), ask);
+    assert_eq!(to.run("GET {t}a"), moved);
+
+    let migrate = format!("MIGRATE {ip} {port} {{t}}a 0 5000 AUTH");
+    let mut command: Vec<&str> = migrate.split(' ').collect();
+    command.push(PASSWORD);
+    from.send_args(&command);
+    assert_eq!(from.read(), "+OK");
+
+    assert_eq!(from.run("GET {t}a"), ask);
+    assert_eq!(from.run("GET {t}b"), "2");
+    let again = "-TRYAGAIN Multiple keys request during rehashing of slot";
+    assert_eq!(from.run("MGET {t}a {t}b"), again);
+
+    // Only the command after `ASKING` is taken, or the transaction it begins.
+    assert_eq!(to.run("ASKING"), "+OK");
+    assert_eq!(to.run("GET {t}a"), "1");
+    assert_eq!(to.run("GET {t}a"), moved);
+    assert_eq!(to.run("ASKING"), "+OK");
+    assert_eq!(to.run("MGET {t}a {t}b"), again);
+    assert_eq!(to.run("ASKING"), "+OK");
+    assert_eq!(to.run("MULTI"), "+OK");
+    assert_eq!(to.run("SET {t}a 10"), "+QUEUED");
+    assert_eq!(to.run("INCR {t}a"), "+QUEUED");
+    assert_eq!(to.run("EXEC"), "[+OK :11]");
+    assert_eq!(to.run("GET {t}a"), moved);
+
+    let held = "-ERR Can't assign hashslot";
+    let give = format!("CLUSTER SETSLOT {slot} NODE {target}");
+    assert!(from.run(&give).starts_with(held));
+
+    // One that waits for a key of the slot is sent on with it.
+    let mut waiting = Client::new(at[0].parse().unwrap());
+    waiting.send_args(&["AUTH", PASSWORD]);
+    assert_eq!(waiting.read(), "+OK");
+    let migrate = format!("MIGRATE {ip} {port} {{t}}b 0 5000 AUTH");
+    let mut command: Vec<&str> = migrate.split(' ').collect();
+    command.push(PASSWORD);
+    from.send_args(&command);
+    assert_eq!(from.read(), "+OK");
+    assert_eq!(from.run(&format!("CLUSTER SETSLOT {slot} STABLE")), "+OK");
+    waiting.send("BLPOP {t}list 0");
+    std::thread::sleep(Duration::from_millis(100));
+
+    assert_eq!(to.run(&give), "+OK");
+    assert_eq!(from.run(&give), "+OK");
+    let moved = format!("-MOVED {slot} {}", at[1]);
+    assert_eq!(waiting.read(), moved);
+    assert_eq!(from.run("GET {t}b"), moved);
+    assert_eq!(to.run("GET {t}b"), "2");
+    assert!(!to.run("CLUSTER NODES").contains(&format!("[{slot}")));
+}

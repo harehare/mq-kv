@@ -382,9 +382,6 @@ impl Store {
         {
             if self.primary.is_none() {
                 // Those who wait here for keys ask again, and are sent on.
-                let waiting = self.sessions.iter().filter(|(_, s)| s.blocked.is_some());
-                let waiting: Vec<_> = waiting.map(|(&id, _)| id).collect();
-                self.doomed.extend(waiting);
                 self.step_down();
             }
 
@@ -393,7 +390,7 @@ impl Store {
     }
 
     /// How far the data goes and who is out of reach, to be told with the records.
-    pub(super) fn notes(&self, cluster: &Cluster) -> [Vec<u8>; 2] {
+    pub(super) fn notes(&self, cluster: &Cluster) -> [Vec<u8>; 3] {
         let health = &cluster.health;
         let mut failing = String::from("failing");
 
@@ -405,6 +402,17 @@ impl Store {
         }
 
         let offset = format!("offset {}", self.data_position().1);
-        [offset.into_bytes(), failing.into_bytes()]
+        let mut moving = String::from("moving");
+
+        for (&slot, way) in &cluster.view.moving {
+            moving.push(' ');
+            moving.push_str(&way.text(slot));
+        }
+
+        [
+            offset.into_bytes(),
+            failing.into_bytes(),
+            moving.into_bytes(),
+        ]
     }
 }

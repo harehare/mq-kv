@@ -427,8 +427,13 @@ impl Store {
             }
             Command::Connection(ConnectionCmd::Reset) => self.reset(id),
             Command::Connection(ConnectionCmd::Cluster) => self.cluster_command(id, args),
-            // Nothing is in the middle of being moved.
-            Command::Connection(ConnectionCmd::Asking) if self.cluster.is_some() => Reply::ok(),
+            Command::Connection(ConnectionCmd::Asking) if self.cluster.is_some() => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.asking = true;
+                }
+
+                Reply::ok()
+            }
             Command::Connection(mode @ (ConnectionCmd::Readonly | ConnectionCmd::Readwrite))
                 if self.cluster.is_some() =>
             {
@@ -558,7 +563,9 @@ impl Store {
             return Reply::Simple("NOKEY");
         }
 
-        let (taken, refusal) = migrate::send(&request, &self.config.primary, &parcels);
+        // A server of a cluster takes a key of a slot not yet its own only so.
+        let asking = self.cluster.is_some();
+        let (taken, refusal) = migrate::send(&request, &self.config.primary, &parcels, asking);
 
         // Also after an error: what has arrived must not be in two places.
         if !request.copy && !taken.is_empty() {
@@ -689,6 +696,7 @@ impl Store {
             session.transaction = None;
             session.name.clear();
             session.readonly = false;
+            session.asking = false;
             session.user = user;
             session.db = DbIndex::FIRST;
             session.replies = Replies::On;

@@ -986,6 +986,7 @@ impl Spec {
                     "RESET",
                     "SAVECONFIG",
                     "SET-CONFIG-EPOCH",
+                    "SETSLOT",
                     "VOTE-REQUEST",
                 ]
                 .into_iter()
@@ -1054,6 +1055,7 @@ impl Command {
                 "RESET",
                 "SAVECONFIG",
                 "SET-CONFIG-EPOCH",
+                "SETSLOT",
                 "SHARDS",
                 "SLOTS",
                 "VOTE-REQUEST",

@@ -135,6 +135,8 @@ pub(super) struct Session {
     pub quit: bool,
     /// Told by `READONLY`, in cluster mode, that a replica may answer reads.
     pub readonly: bool,
+    /// Told by `ASKING`: the next command may go to a slot being imported.
+    pub asking: bool,
     pub transaction: Option<Transaction>,
     pub watch: Watch,
     pub subscriptions: Subscriptions,
@@ -168,6 +170,7 @@ impl Session {
             last_command: "NULL",
             quit: false,
             readonly: false,
+            asking: false,
             transaction: None,
             watch: Watch::default(),
             subscriptions: Subscriptions::default(),

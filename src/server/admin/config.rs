@@ -388,6 +388,8 @@ impl Store {
                 Kind::Number(DATABASES, DATABASES),
                 DbIndex::COUNT.to_string(),
             ),
+            // A cluster has database 0 alone.
+            ("cluster-databases", Kind::Number(1, 1), "1".into()),
             ("min-replicas-to-write", ANY, c.min_replicas.to_string()),
             ("min-replicas-max-lag", ANY, seconds(c.min_replicas_max_lag)),
             ("sync-replicas", ANY, c.sync_replicas.to_string()),
@@ -644,7 +646,7 @@ impl Store {
                 found.retain(|(name, ..)| asked(patterns, name));
                 found.sort_by_key(|&(name, ..)| name);
                 let fixed = |name: &str| match name {
-                    "appendonly" | "databases" | "save" => true,
+                    "appendonly" | "cluster-databases" | "databases" | "save" => true,
                     // Follows from the members.
                     "group-size" => self.group.is_some(),
                     _ => false,
