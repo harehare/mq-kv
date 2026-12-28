@@ -120,21 +120,26 @@ pub struct Member {
     pub shard: String,
     /// The slots it claims.
     pub slots: Slots,
+    /// The id of the server it copies, if it is a replica.
+    pub primary: Option<String>,
 }
 
 impl Member {
-    /// `id ip port epoch version shard slots`, a `-` for no address or slots.
+    /// `id ip port epoch version shard slots [primary]`, a `-` for no address or
+    /// slots.
     pub fn record(&self) -> String {
         let or_dash = |s: String| if s.is_empty() { "-".into() } else { s };
+        let primary = self.primary.as_ref().map(|id| format!(" {id}"));
         format!(
-            "{} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}{}",
             self.id,
             or_dash(self.ip.clone()),
             self.port,
             self.epoch,
             self.version,
             self.shard,
-            or_dash(self.slots.text(","))
+            or_dash(self.slots.text(",")),
+            primary.unwrap_or_default()
         )
     }
 
@@ -161,6 +166,11 @@ impl Member {
             }
         }
 
+        let primary = match next() {
+            Some(primary) => Some(Some(primary).filter(|s| hex(s))?.to_string()),
+            None => None,
+        };
+
         next().is_none().then_some(Self {
             id,
             ip,
@@ -169,6 +179,7 @@ impl Member {
             version,
             shard,
             slots,
+            primary,
         })
     }
 }
@@ -202,6 +213,12 @@ pub struct View {
     serving: Vec<String>,
     /// Slots that someone serves.
     assigned: usize,
+    /// What each member serves of what it claims.
+    served: BTreeMap<String, Slots>,
+    /// The last epoch this server gave its vote in.
+    pub voted: u64,
+    /// The shard whose data this server has a whole copy of, as a replica.
+    pub copied: Option<String>,
 }
 
 const NOBODY: u16 = u16::MAX;
@@ -217,6 +234,7 @@ impl View {
             version: 1,
             shard: new_id(),
             slots: Slots::default(),
+            primary: None,
         })
     }
 
@@ -228,6 +246,9 @@ impl View {
             owners: Vec::new(),
             serving: Vec::new(),
             assigned: 0,
+            served: BTreeMap::new(),
+            voted: 0,
+            copied: None,
         };
         view.settle();
         view
@@ -257,9 +278,68 @@ impl View {
         self.assigned
     }
 
+    /// The slots `id` serves: those it claims that no higher epoch took.
+    pub fn served(&self, id: &str) -> Slots {
+        self.served.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The primaries that serve a slot, who say which servers have failed and
+    /// which replica takes over.
+    pub fn voters(&self) -> impl Iterator<Item = &str> {
+        self.served.keys().map(String::as_str)
+    }
+
     /// Members that serve a slot.
     pub fn size(&self) -> usize {
-        self.members().filter(|m| !m.slots.is_empty()).count()
+        self.served.len()
+    }
+
+    /// The replicas of `id`.
+    pub fn replicas<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Member> {
+        self.members()
+            .filter(move |m| m.primary.as_deref() == Some(id))
+    }
+
+    /// Takes over what the primary of this replica served, in `epoch`.
+    pub fn take_over(&mut self, epoch: u64) {
+        let Some(primary) = self.me.primary.take() else {
+            return;
+        };
+
+        self.me.slots = self.served(&primary);
+        self.me.epoch = epoch;
+        self.current_epoch = self.current_epoch.max(epoch);
+        self.changed();
+    }
+
+    /// Keeps a shard to one primary: the one that serves its slots. Within a
+    /// shard only, so that no server is made to drop data of its own for that of
+    /// a stranger. Returns whether this server changed whom it copies.
+    pub fn follow_shard(&mut self) -> bool {
+        let serves = |id: &str| self.served.contains_key(id);
+        // Whoever has taken the place of the one this server copies, or of itself.
+        let heir = self
+            .others
+            .values()
+            .find(|m| m.shard == self.me.shard && m.primary.is_none() && serves(&m.id));
+        let next = match &self.me.primary {
+            None if !serves(&self.me.id) => heir.map(|m| m.id.clone()),
+            Some(primary) if !serves(primary) => heir.map(|m| m.id.clone()).or_else(|| {
+                // A replica has no replicas: copy what it copies.
+                let theirs = self.others.get(primary)?.primary.clone()?;
+                (theirs != self.me.id).then_some(theirs)
+            }),
+            _ => None,
+        };
+
+        match next {
+            Some(next) if self.me.primary.as_ref() != Some(&next) => {
+                self.me.primary = Some(next);
+                self.changed();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Works out who serves what, after any member changed. A slot that two claim
@@ -293,6 +373,14 @@ impl View {
         }
 
         self.assigned = owners.iter().filter(|&&at| at != NOBODY).count();
+        self.served.clear();
+
+        for (slot, &at) in owners.iter().enumerate() {
+            if let Some(id) = serving.get(usize::from(at)) {
+                let slots = self.served.entry(id.clone()).or_default();
+                slots.set(Slot::wrapping(slot as u64), true);
+            }
+        }
         self.owners = owners;
         self.serving = serving;
     }
@@ -316,8 +404,10 @@ impl View {
         }
 
         self.current_epoch = self.current_epoch.max(told.epoch);
-        // Two must not have the same epoch: of those, one takes a new one.
-        let collides = told.epoch == self.me.epoch && self.me.id < told.id;
+        // Two primaries must not have the same epoch: of those, one takes a new
+        // one.
+        let primaries = self.me.primary.is_none() && told.primary.is_none();
+        let collides = primaries && told.epoch == self.me.epoch && self.me.id < told.id;
         self.others.insert(told.id.clone(), told);
 
         if collides {
@@ -349,10 +439,15 @@ impl View {
     /// Writes the file, in place of the old one only once it is whole.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut text = format!(
-            "epoch {}\nmyself {}\n",
+            "epoch {}\nvoted {}\nmyself {}\n",
             self.current_epoch,
+            self.voted,
             self.me.record()
         );
+
+        if let Some(shard) = &self.copied {
+            let _ = writeln!(text, "copied {shard}");
+        }
 
         for member in self.others.values() {
             let _ = writeln!(text, "node {}", member.record());
@@ -374,12 +469,15 @@ impl View {
         };
         let damaged = || io::Error::other(format!("{}: not a cluster file", path.display()));
         let (mut epoch, mut me, mut others) = (0, None, BTreeMap::new());
+        let (mut voted, mut copied) = (0, None);
 
         for line in text.lines() {
             let (word, rest) = line.split_once(' ').ok_or_else(damaged)?;
 
             match word {
                 "epoch" => epoch = rest.parse().map_err(|_| damaged())?,
+                "voted" => voted = rest.parse().map_err(|_| damaged())?,
+                "copied" => copied = Some(rest.to_string()),
                 "myself" => me = Some(Member::parse(rest).ok_or_else(damaged)?),
                 "node" => {
                     let member = Member::parse(rest).ok_or_else(damaged)?;
@@ -392,6 +490,7 @@ impl View {
         let mut view = Self::of(me.ok_or_else(damaged)?);
         view.others = others;
         view.current_epoch = epoch;
+        (view.voted, view.copied) = (voted, copied);
         view.settle();
         Ok(Some(view))
     }
@@ -412,11 +511,35 @@ mod tests {
     }
 
     #[test]
+    fn a_replica_takes_over_and_the_old_primary_follows_it() {
+        let mut old = View::alone(String::new(), 1);
+        old.me.epoch = 1;
+        old.me.slots = slots("0-9");
+        old.changed();
+        let mut replica = View::alone(String::new(), 2);
+        replica.me.shard = old.me.shard.clone();
+        replica.me.primary = Some(old.me.id.clone());
+        replica.changed();
+        replica.learn(old.me.clone());
+        old.learn(replica.me.clone());
+
+        replica.take_over(5);
+        assert_eq!(replica.served(&replica.me.id), slots("0-9"));
+        assert!(!replica.follow_shard(), "it has nobody to follow");
+
+        assert!(old.learn(replica.me.clone()));
+        assert!(old.follow_shard());
+        assert_eq!(old.me.primary.as_ref(), Some(&replica.me.id));
+        assert!(old.me.slots.is_empty());
+    }
+
+    #[test]
     fn a_record_reads_back() {
         let mut member = View::alone(String::new(), 7000).me;
         assert_eq!(Member::parse(&member.record()), Some(member.clone()));
         member.ip = "::1".into();
         member.slots = slots("0-5,7,16383");
+        member.primary = Some(new_id());
         assert_eq!(member.slots.text(" "), "0-5 7 16383");
         assert_eq!(member.slots.len(), 8);
         assert_eq!(Member::parse(&member.record()), Some(member));

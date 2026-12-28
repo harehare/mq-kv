@@ -27,7 +27,11 @@ impl Store {
     /// Whether a newer primary has taken this one's place. In a group, a primary
     /// that hears of one becomes a replica instead.
     pub(super) fn is_replaced(&self) -> bool {
-        self.group.is_none() && self.primary.is_none() && self.terms.heard > self.terms.data
+        // In a cluster it is the epochs that say who leads.
+        self.group.is_none()
+            && self.cluster.is_none()
+            && self.primary.is_none()
+            && self.terms.heard > self.terms.data
     }
 
     /// Whether the server copies a primary, or in a group, would if it had one.
@@ -178,7 +182,7 @@ impl Store {
     /// Refuses a replica that has heard of a newer term than ours, which means
     /// we have been replaced: nothing more is written here.
     pub(super) fn check_term(&mut self, theirs: Term) -> Result<(), Reply> {
-        if theirs <= self.terms.data {
+        if theirs <= self.terms.data || self.cluster.is_some() {
             return Ok(());
         }
 

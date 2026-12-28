@@ -259,6 +259,9 @@ pub struct Options {
     /// Where clients and the others reach this server
     #[arg(long, value_name = "IP", help_heading = "Cluster")]
     pub cluster_announce_ip: Option<IpAddr>,
+    /// A server silent for this long has failed
+    #[arg(long, value_name = "MILLIS", default_value_t = 15_000, value_parser = clap::value_parser!(u64).range(100..), help_heading = "Cluster")]
+    pub cluster_node_timeout: u64,
 
     /// The file the settings began with, which `CONFIG REWRITE` writes.
     #[arg(skip)]

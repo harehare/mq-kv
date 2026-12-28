@@ -288,7 +288,15 @@ impl Store {
             self.role_refusal(Category::Read)?;
         }
 
-        self.role_refusal(spec.category)
+        // A replica of a cluster sends a command with keys on to whoever takes
+        // it, rather than refusing it.
+        let sent_on =
+            self.cluster.is_some() && self.is_replica() && spec.keys(args).next().is_some();
+        self.role_refusal(if sent_on {
+            Category::Read
+        } else {
+            spec.category
+        })
     }
 
     /// Why this server, as it stands, takes no command of `category`.
@@ -421,6 +429,15 @@ impl Store {
             Command::Connection(ConnectionCmd::Cluster) => self.cluster_command(id, args),
             // Nothing is in the middle of being moved.
             Command::Connection(ConnectionCmd::Asking) if self.cluster.is_some() => Reply::ok(),
+            Command::Connection(mode @ (ConnectionCmd::Readonly | ConnectionCmd::Readwrite))
+                if self.cluster.is_some() =>
+            {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.readonly = mode == ConnectionCmd::Readonly;
+                }
+
+                Reply::ok()
+            }
             Command::Connection(ConnectionCmd::Select) => self.select(id, args),
             Command::Connection(ConnectionCmd::Ping)
                 if self.is_subscribed(id) && self.protocol(id) == Protocol::Resp2 =>
@@ -671,6 +688,7 @@ impl Store {
         if let Some(session) = self.sessions.get_mut(&id) {
             session.transaction = None;
             session.name.clear();
+            session.readonly = false;
             session.user = user;
             session.db = DbIndex::FIRST;
             session.replies = Replies::On;

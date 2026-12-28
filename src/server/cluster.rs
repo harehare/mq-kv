@@ -1,20 +1,22 @@
 //! Cluster mode: which commands this server takes, and what it tells of the
 //! cluster. What the members are is in `crate::cluster`.
 
+mod health;
 mod request;
 
 use crate::address::Address;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+use self::health::Health;
 use self::request::{Request, Reset, SlotChange};
 use super::{ClientId, Store};
 use crate::cluster::{Member, Slots, View};
-use crate::command::table::{self, Command, KeyCmd, PubSubCmd, Spec, TransactionCmd};
+use crate::command::table::{self, Category, Command, KeyCmd, PubSubCmd, Spec, TransactionCmd};
 use crate::db::{Bytes, DbIndex};
 use crate::replication::{self, Credentials};
 use crate::resp::{self, Reply};
@@ -29,11 +31,18 @@ const BAN: Duration = Duration::from_secs(60);
 /// Messages waiting to be passed on to the others.
 const MESSAGES: usize = 10_000;
 
-/// What came of telling one member.
-struct Answer {
-    from: Address,
-    /// The records it sent back, its own first.
-    records: Option<Vec<Bytes>>,
+/// What came of asking another member.
+enum Answer {
+    Gossip {
+        from: Address,
+        /// The records it sent back, its own first.
+        records: Option<Vec<Bytes>>,
+    },
+    Vote {
+        from: String,
+        granted: bool,
+        epoch: u64,
+    },
 }
 
 /// What makes this server one of a cluster.
@@ -45,13 +54,15 @@ pub(super) struct Cluster {
     dirty: bool,
     /// Told to meet and not heard from yet, and since when.
     meeting: HashMap<Address, Instant>,
-    /// When each member was last heard from, by id.
-    heard: HashMap<String, Instant>,
+    health: Health,
+    /// How long a member may be silent before it is taken to have failed.
+    timeout: Duration,
     /// Members that `FORGET` named, and until when.
     banned: HashMap<String, Instant>,
     /// Those being told something right now.
     asking: HashSet<Address>,
-    told_at: Instant,
+    /// When the others were last told; `None` to tell them at once.
+    told_at: Option<Instant>,
     answers: Receiver<Answer>,
     answer_to: Sender<Answer>,
     /// To the thread that passes published messages on; made when first needed.
@@ -68,6 +79,7 @@ impl Cluster {
     /// address it was heard at.
     fn hear(&mut self, records: &[Bytes], from: &str) -> Option<()> {
         let parse = |r: &Bytes| Member::parse(std::str::from_utf8(r).ok()?);
+        let notes = records.iter().filter_map(|r| std::str::from_utf8(r).ok());
         let (sender, passed_on) = records.split_first()?;
         let mut sender = parse(sender)?;
 
@@ -82,7 +94,9 @@ impl Cluster {
             return None;
         }
 
-        self.heard.insert(sender.id.clone(), now);
+        self.health.hear_from(&sender.id);
+        let id = sender.id.clone();
+        notes.for_each(|note| self.health.take_note(&id, note));
 
         for member in std::iter::once(sender).chain(passed_on.iter().filter_map(parse)) {
             if !self.banned.contains_key(&member.id) {
@@ -96,9 +110,20 @@ impl Cluster {
     fn connected(&self, id: &str) -> bool {
         id == self.view.me.id
             || self
+                .health
                 .heard
                 .get(id)
-                .is_some_and(|at| at.elapsed() < OUT_OF_TOUCH)
+                .is_some_and(|at| at.elapsed() < OUT_OF_TOUCH.min(self.timeout))
+    }
+
+    /// How often each other member is told what this one knows.
+    fn round(&self) -> Duration {
+        // Several times within the time a silent member is given.
+        ROUND.min(self.timeout / 4)
+    }
+
+    fn assess(&mut self) {
+        self.health.assess(&self.view, self.timeout);
     }
 }
 
@@ -232,6 +257,7 @@ impl Store {
         file: PathBuf,
         addr: SocketAddr,
         announced: Option<IpAddr>,
+        timeout: Duration,
     ) -> io::Result<()> {
         // Nobody is reached at `0.0.0.0`.
         let ip = announced
@@ -251,20 +277,27 @@ impl Store {
             None => View::alone(ip, addr.port()),
         };
         view.save(&file)?;
+        let primary = view.me.primary.as_ref().and_then(|id| view.others.get(id));
+        self.primary = primary
+            .filter(|m| !m.ip.is_empty())
+            .map(|m| Address::new(&m.ip, m.port));
         let (answer_to, answers) = channel();
-        self.cluster = Some(Box::new(Cluster {
+        let mut cluster = Cluster {
             view,
             file,
             dirty: false,
             meeting: HashMap::new(),
-            heard: HashMap::new(),
+            health: Health::default(),
+            timeout,
             banned: HashMap::new(),
             asking: HashSet::new(),
-            told_at: Instant::now(),
+            told_at: None,
             answers,
             answer_to,
             messages: None,
-        }));
+        };
+        cluster.assess();
+        self.cluster = Some(Box::new(cluster));
         Ok(())
     }
 
@@ -275,10 +308,25 @@ impl Store {
             return;
         };
 
-        while let Ok(Answer { from, records }) = cluster.answers.try_recv() {
+        let mut votes = Vec::new();
+        // What waits here may be from before a stall.
+        let stalled = cluster.health.tend(cluster.timeout);
+
+        while let Ok(answer) = cluster.answers.try_recv() {
+            let (from, records) = match answer {
+                Answer::Gossip { from, records } => (from, records),
+                Answer::Vote {
+                    from,
+                    granted,
+                    epoch,
+                } => {
+                    votes.push((from, granted, epoch));
+                    continue;
+                }
+            };
             cluster.asking.remove(&from);
 
-            if let Some(records) = records
+            if let Some(records) = records.filter(|_| !stalled)
                 && cluster.hear(&records, &from.host).is_some()
             {
                 cluster.meeting.remove(&from);
@@ -289,14 +337,41 @@ impl Store {
             .meeting
             .retain(|_, since| since.elapsed() < OUT_OF_TOUCH * 3);
 
-        if cluster.told_at.elapsed() >= ROUND {
-            cluster.told_at = Instant::now();
+        votes
+            .into_iter()
+            .for_each(|(from, granted, epoch)| self.count_vote(from, granted, epoch));
+        self.gossip_round();
+        let Some(cluster) = &mut self.cluster else {
+            return;
+        };
+        cluster.assess();
+        self.elect();
+        self.take_role();
+        self.save_cluster();
+    }
+
+    /// Tells every other member what this one knows, when it is time.
+    fn gossip_round(&mut self) {
+        let Some(cluster) = &self.cluster else {
+            return;
+        };
+
+        if cluster
+            .told_at
+            .is_none_or(|at| at.elapsed() >= cluster.round())
+        {
+            let notes = self.notes(cluster);
+            let Some(cluster) = &mut self.cluster else {
+                return;
+            };
+            cluster.told_at = Some(Instant::now());
             let known = cluster.view.others.values().filter(|m| !m.ip.is_empty());
             let mut addresses: HashMap<Address, &str> = known
                 .map(|m| (Address::new(&m.ip, m.port), "PING"))
                 .collect();
             addresses.extend(cluster.meeting.keys().map(|a| (a.clone(), "MEET")));
-            let records: Vec<Bytes> = cluster.records().collect();
+            let mut records: Vec<Bytes> = cluster.records().collect();
+            records.extend(notes);
 
             for (address, word) in addresses {
                 if !cluster.asking.insert(address.clone()) {
@@ -313,15 +388,13 @@ impl Store {
 
                 std::thread::spawn(move || {
                     let records = replication::ask(&address, &credentials, &question).ok();
-                    let _ = answer_to.send(Answer {
+                    let _ = answer_to.send(Answer::Gossip {
                         from: address,
                         records,
                     });
                 });
             }
         }
-
-        self.save_cluster();
     }
 
     /// Passes a published message on to the other members, whose subscribers
@@ -406,13 +479,17 @@ impl Store {
         }
 
         let mut keys: Vec<&[u8]> = Vec::new();
+        let mut reads = spec.category == Category::Read;
 
         match spec.command {
             // What it runs is what is routed.
             Command::Transaction(TransactionCmd::Exec) => {
                 let waiting = self.sessions.get(&id).and_then(|s| s.transaction.as_ref());
 
+                reads = true;
+
                 for (spec, args) in waiting.iter().flat_map(|t| &t.queued) {
+                    reads &= spec.category != Category::Write;
                     keys.extend(spec.keys(args));
                 }
             }
@@ -426,10 +503,12 @@ impl Store {
             _ => keys.extend(spec.keys(args)),
         }
 
-        self.route_keys(&keys)
+        // A replica reads for a client that knows it may be behind.
+        let readonly = self.sessions.get(&id).is_some_and(|s| s.readonly);
+        self.route_keys(&keys, reads && readonly)
     }
 
-    fn route_keys(&self, keys: &[&[u8]]) -> Result<(), Reply> {
+    fn route_keys(&self, keys: &[&[u8]], may_read_copy: bool) -> Result<(), Reply> {
         let (Some(cluster), Some((first, rest))) = (&self.cluster, keys.split_first()) else {
             return Ok(());
         };
@@ -446,11 +525,15 @@ impl Store {
             return Err(error("CLUSTERDOWN Hash slot not served"));
         };
 
-        if view.assigned() < SLOTS {
+        let stale = cluster.health.stale_at;
+
+        if cluster.health.down || stale.is_some_and(|at| self.clock.reached(at)) {
             return Err(error("CLUSTERDOWN The cluster is down"));
         }
 
-        if owner.id != view.me.id {
+        let copied = may_read_copy && view.me.primary.as_ref() == Some(&owner.id);
+
+        if owner.id != view.me.id && !copied {
             let (slot, ip, port) = (slot.get(), &owner.ip, owner.port);
             return Err(error(format!("MOVED {slot} {ip}:{port}")));
         }
@@ -525,7 +608,12 @@ impl Store {
             return error("ERR forgotten node");
         }
 
-        Reply::Array(cluster.records().map(Reply::Bulk).collect())
+        cluster.assess();
+        let Some(cluster) = &self.cluster else {
+            return error("ERR This instance has cluster support disabled");
+        };
+        let records = cluster.records().chain(self.notes(cluster));
+        Reply::Array(records.map(Reply::Bulk).collect())
     }
 
     /// Does what is asked of a server of a cluster.
@@ -537,6 +625,9 @@ impl Store {
         };
         let view = &mut cluster.view;
 
+        // A replica that is reset drops what it copied.
+        let mut flush = false;
+
         let reply = match request {
             // Answered at once: neither changes anything to save here.
             Request::Gossip { meet, you, records } => {
@@ -545,9 +636,14 @@ impl Store {
             Request::Publish { channel, message } => {
                 return Ok(int(self.pubsub.publish(channel, message)));
             }
+            Request::AskVote {
+                epoch,
+                candidate,
+                primary,
+            } => return Ok(self.cluster_vote(epoch, candidate, primary)),
             Request::MyId => bulk(&view.me.id),
             Request::MyShardId => bulk(&view.me.shard),
-            Request::Info => bulk(cluster_info(view)),
+            Request::Info => bulk(cluster_info(cluster)),
             Request::Nodes => bulk(nodes(cluster)),
             Request::Meet(ip, port) => {
                 cluster
@@ -560,6 +656,10 @@ impl Store {
                     return Err(error("ERR I tried hard but I can't forget myself..."));
                 }
 
+                if view.me.primary.as_ref() == Some(&id) {
+                    return Err(error("ERR Can't forget my master!"));
+                }
+
                 if view.others.remove(&id).is_none() {
                     return Err(error(format!("ERR Unknown node {id}")));
                 }
@@ -570,10 +670,17 @@ impl Store {
                 Reply::ok()
             }
             Request::Reset(reset) => {
-                if keys > 0 {
+                if keys > 0 && view.me.primary.is_none() {
                     return Err(error(
                         "ERR CLUSTER RESET can't be called with master nodes containing keys",
                     ));
+                }
+
+                flush = view.me.primary.take().is_some();
+                (view.copied, view.voted) = (None, 0);
+
+                if flush {
+                    view.me.shard = crate::cluster::new_id();
                 }
 
                 view.others.clear();
@@ -587,16 +694,56 @@ impl Store {
 
                 view.changed();
                 cluster.meeting.clear();
-                cluster.heard.clear();
+                cluster.health = Health::default();
                 cluster.dirty = true;
                 Reply::ok()
             }
-            Request::Slots => slots(view),
-            Request::Shards => shards(view, offset.get()),
+            Request::Slots => slots(cluster),
+            Request::Shards => shards(cluster, offset.get()),
             Request::Replicas(id) => {
                 let known = std::str::from_utf8(id).ok().and_then(|id| view.member(id));
-                known.ok_or_else(|| error("ERR Unknown node"))?;
-                Reply::Array(Vec::new())
+                let known = known.ok_or_else(|| error("ERR Unknown node"))?;
+
+                if known.primary.is_some() {
+                    return Err(error("ERR The specified node is not a master"));
+                }
+
+                let replicas: Vec<String> =
+                    view.replicas(&known.id).map(|m| m.id.clone()).collect();
+                let line = |id: &String| {
+                    let member = cluster.view.member(id)?;
+                    Some(bulk(node_line(cluster, member).trim_end()))
+                };
+                Reply::Array(replicas.iter().filter_map(line).collect())
+            }
+            Request::Replicate(id) => {
+                if id == view.me.id {
+                    return Err(error("ERR Can't replicate myself"));
+                }
+
+                let Some(primary) = view.others.get(&id) else {
+                    return Err(error(format!("ERR Unknown node {id}")));
+                };
+
+                if primary.primary.is_some() {
+                    return Err(error("ERR I can only replicate a master, not a replica."));
+                }
+
+                // What it holds would be dropped for the other's data.
+                if view.me.primary.is_none() && (keys > 0 || !view.served(&view.me.id).is_empty()) {
+                    return Err(error(
+                        "ERR To set a master the node must be empty and without assigned slots.",
+                    ));
+                }
+
+                view.me.shard = primary.shard.clone();
+                view.me.primary = Some(id);
+                view.me.slots = Slots::default();
+                view.changed();
+                cluster.dirty = true;
+                // Told at once: the others are to know of the replica.
+                cluster.told_at = None;
+                Reply::ok()
             }
             Request::CountKeys(slot) => int(self.dbs[DbIndex::FIRST].dict.slot_len(slot)),
             Request::GetKeys(slot, count) => {
@@ -605,6 +752,10 @@ impl Store {
             }
             Request::ChangeSlots(change, slots) => {
                 let adding = change == SlotChange::Add;
+
+                if adding && view.me.primary.is_some() {
+                    return Err(error("ERR A replica serves no slots of its own"));
+                }
 
                 for &slot in &slots {
                     let taken = view.owner(slot).is_some();
@@ -675,7 +826,14 @@ impl Store {
                 Reply::ok()
             }
         };
+        cluster.assess();
         self.save_cluster();
+        self.take_role();
+
+        if flush && let Some(spec) = table::lookup(b"FLUSHALL") {
+            self.run_on_data(DbIndex::FIRST, spec, &[b"FLUSHALL".to_vec()]);
+        }
+
         Ok(reply)
     }
 
@@ -685,25 +843,36 @@ impl Store {
     }
 }
 
-fn state(view: &View) -> &'static str {
-    match view.assigned() == SLOTS {
-        true => "ok",
-        false => "fail",
-    }
-}
-
-fn cluster_info(view: &View) -> String {
+fn cluster_info(cluster: &Cluster) -> String {
+    let view = &cluster.view;
+    let health = &cluster.health;
+    let slots_of = |failed: bool| {
+        view.voters()
+            .filter(|id| health.failed.contains(*id) == failed)
+            .map(|id| view.served(id).len())
+            .sum::<usize>()
+    };
+    let suspected = view
+        .voters()
+        .filter(|id| !health.failed.contains(*id) && health.suspects(id, cluster.timeout))
+        .map(|id| view.served(id).len())
+        .sum::<usize>();
+    let epoch = |m: &Member| {
+        let primary = m.primary.as_ref().and_then(|id| view.member(id));
+        primary.unwrap_or(m).epoch
+    };
     let fields = [
-        ("cluster_slots_assigned", view.assigned()),
-        ("cluster_slots_ok", view.assigned()),
-        ("cluster_slots_pfail", 0),
-        ("cluster_slots_fail", 0),
-        ("cluster_known_nodes", view.members().count()),
-        ("cluster_size", view.size()),
-        ("cluster_current_epoch", view.current_epoch as usize),
-        ("cluster_my_epoch", view.me.epoch as usize),
+        ("cluster_slots_assigned", view.assigned() as u64),
+        ("cluster_slots_ok", slots_of(false) as u64),
+        ("cluster_slots_pfail", suspected as u64),
+        ("cluster_slots_fail", slots_of(true) as u64),
+        ("cluster_known_nodes", view.members().count() as u64),
+        ("cluster_size", view.size() as u64),
+        ("cluster_current_epoch", view.current_epoch),
+        ("cluster_my_epoch", epoch(&view.me)),
     ];
-    let mut info = format!("cluster_state:{}\r\n", state(view));
+    let state = if health.down { "fail" } else { "ok" };
+    let mut info = format!("cluster_state:{state}\r\n");
 
     for (name, value) in fields {
         info += &format!("{name}:{value}\r\n");
@@ -712,58 +881,97 @@ fn cluster_info(view: &View) -> String {
     info
 }
 
-/// One line a member, as Valkey writes them. Nothing listens at a port of its
-/// own for the others, so the one after `@` is that of the clients.
-fn nodes(cluster: &Cluster) -> String {
+/// One member as Valkey writes it. Nothing listens at a port of its own for the
+/// others, so the one after `@` is that of the clients.
+fn node_line(cluster: &Cluster, m: &Member) -> String {
     let view = &cluster.view;
-    let line = |m: &Member| {
-        let flags = if m.id == view.me.id {
-            "myself,master"
-        } else {
-            "master"
-        };
-        let link = if cluster.connected(&m.id) {
-            "connected"
-        } else {
-            "disconnected"
-        };
-        let mut line = format!(
-            "{} {}:{}@{} {flags} - 0 0 {} {link}",
-            m.id, m.ip, m.port, m.port, m.epoch
-        );
+    let primary = m.primary.as_ref().and_then(|id| view.member(id));
+    let mut flags = Vec::new();
 
-        if !m.slots.is_empty() {
-            line = line + " " + &m.slots.text(" ");
-        }
+    if m.id == view.me.id {
+        flags.push("myself");
+    }
 
-        line + "\n"
+    flags.push(if m.primary.is_some() {
+        "slave"
+    } else {
+        "master"
+    });
+
+    if cluster.health.failed.contains(&m.id) {
+        flags.push("fail");
+    } else if cluster.health.suspects(&m.id, cluster.timeout) {
+        flags.push("fail?");
+    }
+
+    let link = if cluster.connected(&m.id) {
+        "connected"
+    } else {
+        "disconnected"
     };
-    view.members().map(line).collect()
+    let mut line = format!(
+        "{} {}:{}@{} {} {} 0 0 {} {link}",
+        m.id,
+        m.ip,
+        m.port,
+        m.port,
+        flags.join(","),
+        m.primary.as_deref().unwrap_or("-"),
+        primary.unwrap_or(m).epoch
+    );
+    let served = view.served(&m.id);
+
+    if !served.is_empty() {
+        line = line + " " + &served.text(" ");
+    }
+
+    line + "\n"
 }
 
-fn slots(view: &View) -> Reply {
-    let mut ranges: Vec<(u16, u16, &Member)> = view
-        .members()
-        .flat_map(|m| m.slots.ranges().into_iter().map(move |(a, b)| (a, b, m)))
-        .collect();
-    ranges.sort_by_key(|&(first, ..)| first);
-    let entry = |(first, last, m): (u16, u16, &Member)| {
-        let node = vec![
+fn nodes(cluster: &Cluster) -> String {
+    let members = cluster.view.members();
+    members.map(|m| node_line(cluster, m)).collect()
+}
+
+fn slots(cluster: &Cluster) -> Reply {
+    let view = &cluster.view;
+    let node = |m: &Member| {
+        Reply::Array(vec![
             bulk(&m.ip),
             int(m.port),
             bulk(&m.id),
             Reply::Map(Vec::new()),
-        ];
-        Reply::Array(vec![int(first), int(last), Reply::Array(node)])
+        ])
+    };
+    let mut ranges: Vec<(u16, u16, &Member)> = view
+        .members()
+        .flat_map(|m| {
+            let served = view.served(&m.id).ranges().into_iter();
+            served.map(move |(a, b)| (a, b, m))
+        })
+        .collect();
+    ranges.sort_by_key(|&(first, ..)| first);
+    let entry = |(first, last, primary): (u16, u16, &Member)| {
+        let replicas = view
+            .replicas(&primary.id)
+            .filter(|m| !cluster.health.failed.contains(&m.id));
+        let mut entry = vec![int(first), int(last), node(primary)];
+        entry.extend(replicas.map(node));
+        Reply::Array(entry)
     };
     Reply::Array(ranges.into_iter().map(entry).collect())
 }
 
-fn shards(view: &View, offset: u64) -> Reply {
-    let shard = |m: &Member| {
-        let ranges = m.slots.ranges().into_iter();
-        let ranges = ranges.flat_map(|(a, b)| [int(a), int(b)]).collect();
-        let node = Reply::Map(vec![
+fn shards(cluster: &Cluster, offset: u64) -> Reply {
+    let view = &cluster.view;
+    let node = |m: &Member| {
+        let theirs = cluster.health.offsets.get(&m.id).copied().unwrap_or(0);
+        let health = if cluster.health.failed.contains(&m.id) {
+            "fail"
+        } else {
+            "online"
+        };
+        Reply::Map(vec![
             bulk("id"),
             bulk(&m.id),
             bulk("port"),
@@ -773,20 +981,34 @@ fn shards(view: &View, offset: u64) -> Reply {
             bulk("endpoint"),
             bulk(&m.ip),
             bulk("role"),
-            bulk("master"),
+            bulk(if m.primary.is_some() {
+                "replica"
+            } else {
+                "master"
+            }),
             bulk("replication-offset"),
-            int(if m.id == view.me.id { offset } else { 0 }),
+            int(if m.id == view.me.id { offset } else { theirs }),
             bulk("health"),
-            bulk("online"),
-        ]);
+            bulk(health),
+        ])
+    };
+    let mut shards: BTreeMap<&str, Vec<&Member>> = BTreeMap::new();
+
+    for member in view.members() {
+        shards.entry(&member.shard).or_default().push(member);
+    }
+
+    let shard = |(id, members): (&str, Vec<&Member>)| {
+        let ranges = members.iter().flat_map(|m| view.served(&m.id).ranges());
+        let ranges = ranges.flat_map(|(a, b)| [int(a), int(b)]).collect();
         Reply::Map(vec![
             bulk("slots"),
             Reply::Array(ranges),
             bulk("nodes"),
-            Reply::Array(vec![node]),
+            Reply::Array(members.into_iter().map(node).collect()),
             bulk("id"),
-            bulk(&m.shard),
+            bulk(id),
         ])
     };
-    Reply::Array(view.members().map(shard).collect())
+    Reply::Array(shards.into_iter().map(shard).collect())
 }

@@ -982,9 +982,11 @@ impl Spec {
                     "GOSSIP",
                     "MEET",
                     "PUBLISH",
+                    "REPLICATE",
                     "RESET",
                     "SAVECONFIG",
                     "SET-CONFIG-EPOCH",
+                    "VOTE-REQUEST",
                 ]
                 .into_iter()
                 .any(is) =>
@@ -1048,11 +1050,13 @@ impl Command {
                 "NODES",
                 "PUBLISH",
                 "REPLICAS",
+                "REPLICATE",
                 "RESET",
                 "SAVECONFIG",
                 "SET-CONFIG-EPOCH",
                 "SHARDS",
                 "SLOTS",
+                "VOTE-REQUEST",
             ],
             Self::Server(ServerCmd::Client) => &[
                 "CACHING",

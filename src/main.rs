@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use mq_kv::acl::Acl;
 use mq_kv::aof::{self, Aof, Fix};
@@ -118,7 +119,8 @@ fn run() -> io::Result<()> {
             .unwrap_or_else(|| "nodes.conf".into());
         let bound = addr.to_socket_addrs()?.next();
         let bound = bound.ok_or_else(|| io::Error::other("no such address"))?;
-        store.join_cluster(file, bound, options.cluster_announce_ip)?;
+        let timeout = Duration::from_millis(options.cluster_node_timeout);
+        store.join_cluster(file, bound, options.cluster_announce_ip, timeout)?;
     }
 
     if let Some(members) = options.group.clone() {

@@ -116,6 +116,10 @@ impl Store {
             return Err(error("ERR a group cannot give up writes with FORCE"));
         }
 
+        if self.cluster.is_some() {
+            return Err(error("ERR FAILOVER not allowed in cluster mode."));
+        }
+
         if self.is_replica() {
             return Err(error("ERR FAILOVER is not valid when server is a replica."));
         }

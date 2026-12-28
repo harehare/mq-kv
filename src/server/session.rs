@@ -133,6 +133,8 @@ pub(super) struct Session {
     pub last_command: &'static str,
     /// `QUIT` was run: close once the replies have been sent.
     pub quit: bool,
+    /// Told by `READONLY`, in cluster mode, that a replica may answer reads.
+    pub readonly: bool,
     pub transaction: Option<Transaction>,
     pub watch: Watch,
     pub subscriptions: Subscriptions,
@@ -165,6 +167,7 @@ impl Session {
             active: now,
             last_command: "NULL",
             quit: false,
+            readonly: false,
             transaction: None,
             watch: Watch::default(),
             subscriptions: Subscriptions::default(),

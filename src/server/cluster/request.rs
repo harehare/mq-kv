@@ -38,6 +38,12 @@ pub(super) enum Request<'a> {
     Slots,
     Shards,
     Replicas(&'a [u8]),
+    Replicate(String),
+    AskVote {
+        epoch: &'a [u8],
+        candidate: &'a [u8],
+        primary: &'a [u8],
+    },
     CountKeys(Slot),
     GetKeys(Slot, usize),
     Meet(IpAddr, u16),
@@ -69,6 +75,12 @@ impl<'a> Request<'a> {
             ("SLOTS", []) => Self::Slots,
             ("SHARDS", []) => Self::Shards,
             ("REPLICAS" | "SLAVES", [id]) => Self::Replicas(id),
+            ("REPLICATE", [id]) => Self::Replicate(String::from_utf8_lossy(id).into_owned()),
+            ("VOTE-REQUEST", [epoch, candidate, primary]) => Self::AskVote {
+                epoch,
+                candidate,
+                primary,
+            },
             ("COUNTKEYSINSLOT", [slot]) => Self::CountKeys(slot_of(slot)?),
             ("GETKEYSINSLOT", [slot, count]) => {
                 let slot = slot_of(slot)?;

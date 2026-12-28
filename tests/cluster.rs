@@ -114,13 +114,33 @@ fn without_cluster_mode_there_is_no_cluster() {
 
 const PASSWORD: &str = "a password";
 
+/// Stopped when dropped, so that a test that fails leaves none running.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A server of a cluster that asks for a password, on `port` or a free one.
-fn member(dir: &std::path::Path, n: usize, at: Option<&str>) -> (std::process::Child, Client) {
+fn member(dir: &std::path::Path, n: usize, at: Option<&str>) -> (Server, Client) {
+    member_with(dir, n, at, &[])
+}
+
+fn member_with(
+    dir: &std::path::Path,
+    n: usize,
+    at: Option<&str>,
+    more: &[&str],
+) -> (Server, Client) {
     let file = dir.join(format!("{n}.conf"));
     let at = at.map_or_else(|| common::free_addr().to_string(), str::to_string);
     let child = Command::new(env!("CARGO_BIN_EXE_mq-kv"))
         .args(["--cluster-enabled", "yes", "--cluster-config-file"])
         .arg(file)
+        .args(more)
         .args(["--requirepass", PASSWORD, "--primaryauth", PASSWORD, &at])
         .stderr(Stdio::null())
         .spawn()
@@ -136,7 +156,7 @@ fn member(dir: &std::path::Path, n: usize, at: Option<&str>) -> (std::process::C
     let mut client = Client::new(addr);
     client.send_args(&["AUTH", PASSWORD]);
     assert_eq!(client.read(), "+OK");
-    (child, client)
+    (Server(child), client)
 }
 
 #[test]
@@ -189,9 +209,7 @@ fn servers_that_meet_agree_on_who_has_what() {
 
     // One that was away comes back as itself.
     let id = servers[2].1.run("CLUSTER MYID");
-    let (mut gone, _) = servers.pop().unwrap();
-    gone.kill().unwrap();
-    gone.wait().unwrap();
+    drop(servers.pop());
     servers[0]
         .1
         .until("CLUSTER NODES", |nodes| nodes.contains("disconnected"));
@@ -206,11 +224,6 @@ fn servers_that_meet_agree_on_who_has_what() {
     assert_eq!(servers[0].1.run(&format!("CLUSTER FORGET {third}")), "+OK");
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!servers[0].1.run("CLUSTER NODES").contains(&third));
-
-    for (mut server, _) in servers {
-        server.kill().unwrap();
-        server.wait().unwrap();
-    }
 }
 
 #[test]
@@ -234,4 +247,122 @@ fn epochs_stop_at_the_largest_number() {
 
     server.kill().unwrap();
     server.wait().unwrap();
+}
+
+#[test]
+fn a_replica_takes_over_from_a_primary_that_fails() {
+    let dir = temp("cluster-failover");
+    let quick = ["--cluster-node-timeout", "1000"];
+    let at: Vec<String> = (0..4).map(|_| common::free_addr().to_string()).collect();
+    let start = |n: usize| member_with(&dir, n, Some(&at[n]), &quick);
+    let mut servers: Vec<_> = (0..4).map(start).collect();
+    let ranges = ["0 5460", "5461 10922", "10923 16383"];
+
+    for (n, (_, client)) in servers.iter_mut().take(3).enumerate() {
+        let added = client.run(&format!("CLUSTER ADDSLOTSRANGE {}", ranges[n]));
+        assert_eq!(added, "+OK");
+        assert_eq!(
+            client.run(&format!("CLUSTER SET-CONFIG-EPOCH {}", n + 1)),
+            "+OK"
+        );
+    }
+
+    for other in &at[1..] {
+        let (ip, port) = other.rsplit_once(':').unwrap();
+        let met = servers[0].1.run(&format!("CLUSTER MEET {ip} {port}"));
+        assert_eq!(met, "+OK");
+    }
+
+    for (_, client) in &mut servers {
+        client.until("CLUSTER INFO", |info| {
+            info.contains("cluster_state:ok") && info.contains("cluster_known_nodes:4")
+        });
+    }
+
+    // The fourth copies the third, which has `foo`.
+    assert_eq!(servers[2].1.run("SET foo 1"), "+OK");
+    let third = servers[2].1.run("CLUSTER MYID");
+    let replicate = format!("CLUSTER REPLICATE {third}");
+    assert!(servers[1].1.run(&replicate).contains("must be empty"));
+    assert_eq!(servers[3].1.run(&replicate), "+OK");
+    servers[3]
+        .1
+        .until("INFO replication", |i| i.contains("master_link_status:up"));
+
+    // It sends clients to its primary, unless they ask to read what it has.
+    let moved = format!("-MOVED 12182 {}", at[2]);
+    assert_eq!(servers[3].1.run("GET foo"), moved);
+    assert_eq!(servers[3].1.run("READONLY"), "+OK");
+    assert_eq!(servers[3].1.run("GET foo"), "1");
+    assert_eq!(servers[3].1.run("SET foo 2"), moved);
+    assert_eq!(servers[3].1.run("READWRITE"), "+OK");
+    assert_eq!(servers[3].1.run("GET foo"), moved);
+    let port = at[3].rsplit_once(':').unwrap().1;
+    servers[0]
+        .1
+        .until("CLUSTER SLOTS", |slots| slots.contains(port));
+
+    let fourth = servers[3].1.run("CLUSTER MYID");
+    let replicas = servers[0].1.run(&format!("CLUSTER REPLICAS {third}"));
+    assert!(replicas.contains(&fourth), "{replicas}");
+
+    // The third dies: the fourth takes its slots, with its data.
+    drop(servers.remove(2));
+    servers[2]
+        .1
+        .until("INFO replication", |i| i.contains("role:master"));
+    let moved = format!("-MOVED 12182 {}", at[3]);
+    servers[0].1.until("GET foo", |reply| reply == moved);
+    servers[2]
+        .1
+        .until("CLUSTER INFO", |i| i.contains("cluster_state:ok"));
+    assert_eq!(servers[2].1.run("GET foo"), "1");
+    assert_eq!(servers[2].1.run("SET foo 2"), "+OK");
+
+    // The third comes back, and copies the one that took its place.
+    servers.push(start(2));
+    servers[3]
+        .1
+        .until("INFO replication", |i| i.contains("master_link_status:up"));
+    assert_eq!(servers[3].1.run("READONLY"), "+OK");
+    servers[3].1.until("GET foo", |reply| reply == "2");
+    let follows = format!("slave {fourth}");
+    servers[0]
+        .1
+        .until("CLUSTER NODES", |nodes| nodes.contains(&follows));
+
+    // And takes over in turn.
+    drop(servers.remove(2));
+    servers[2]
+        .1
+        .until("INFO replication", |i| i.contains("role:master"));
+    servers[2].1.until("GET foo", |reply| reply == "2");
+
+    // A primary that stood still while it was replaced takes no writes after.
+    #[cfg(unix)]
+    {
+        servers.push(start(3));
+        servers[3]
+            .1
+            .until("INFO replication", |i| i.contains("master_link_status:up"));
+        let signal = |server: &Server, name: &str| {
+            let pid = server.0.id().to_string();
+            let sent = Command::new("kill").args([name, &pid]).status().unwrap();
+            assert!(sent.success());
+        };
+        signal(&servers[2].0, "-STOP");
+        servers[3]
+            .1
+            .until("INFO replication", |i| i.contains("role:master"));
+        signal(&servers[2].0, "-CONT");
+
+        for _ in 0..20 {
+            let reply = servers[2].1.run("SET foo stale");
+            assert!(
+                reply.starts_with("-MOVED") || reply.starts_with("-CLUSTERDOWN"),
+                "{reply}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
