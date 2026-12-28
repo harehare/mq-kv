@@ -212,3 +212,26 @@ fn servers_that_meet_agree_on_who_has_what() {
         server.wait().unwrap();
     }
 }
+
+#[test]
+fn epochs_stop_at_the_largest_number() {
+    let (mut server, mut client) = start("cluster-epoch");
+    let most = u64::MAX;
+    assert_eq!(
+        client.run(&format!("CLUSTER SET-CONFIG-EPOCH {most}")),
+        "+OK"
+    );
+    // Another server with as high an epoch, so there is a higher one to ask for.
+    let other = "f".repeat(40);
+    let record = format!("{other} 127.0.0.1 1 {most} 1 {other} -");
+    client.send_args(&["CLUSTER", "GOSSIP", "MEET", "127.0.0.1", &record]);
+    client.read();
+
+    assert_eq!(client.run("CLUSTER BUMPEPOCH"), "+BUMPED");
+    assert_eq!(client.run("CLUSTER ADDSLOTS 1"), "+OK");
+    let info = client.run("CLUSTER INFO");
+    assert!(info.contains(&format!("cluster_my_epoch:{most}")), "{info}");
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+}

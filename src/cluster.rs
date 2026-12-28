@@ -289,7 +289,7 @@ impl View {
                 self.me.slots.set(slot, false);
             }
 
-            self.me.version += 1;
+            self.raise_version();
         }
 
         self.assigned = owners.iter().filter(|&&at| at != NOBODY).count();
@@ -321,18 +321,28 @@ impl View {
         self.others.insert(told.id.clone(), told);
 
         if collides {
-            self.current_epoch += 1;
-            self.me.epoch = self.current_epoch;
-            self.me.version += 1;
+            self.take_new_epoch();
+            self.raise_version();
         }
 
         self.settle();
         true
     }
 
+    /// Gives this server an epoch above all it knows of, so that its claims win.
+    pub fn take_new_epoch(&mut self) {
+        // Others may tell of any number, up to the largest.
+        self.current_epoch = self.current_epoch.saturating_add(1);
+        self.me.epoch = self.current_epoch;
+    }
+
+    fn raise_version(&mut self) {
+        self.me.version = self.me.version.saturating_add(1);
+    }
+
     /// Notes that this server changed something about itself.
     pub fn changed(&mut self) {
-        self.me.version += 1;
+        self.raise_version();
         self.settle();
     }
 

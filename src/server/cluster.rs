@@ -664,8 +664,7 @@ impl Store {
                 if epoch > 0 && view.others.values().all(|m| m.epoch < epoch) {
                     Reply::Simple("STILL")
                 } else {
-                    view.current_epoch += 1;
-                    view.me.epoch = view.current_epoch;
+                    view.take_new_epoch();
                     view.changed();
                     cluster.dirty = true;
                     Reply::Simple("BUMPED")
