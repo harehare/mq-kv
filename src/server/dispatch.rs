@@ -297,6 +297,13 @@ impl Store {
             ));
         }
 
+        if category == Category::Write
+            && let Some(e) = self.aof.as_ref().and_then(crate::aof::Aof::write_error)
+        {
+            let why = format!("MISCONF Errors writing to the AOF file: {e}");
+            return Err(Reply::Error(why));
+        }
+
         if category == Category::Write && self.lacks_replicas() {
             return Err(error("NOREPLICAS Not enough good replicas to write."));
         }

@@ -150,7 +150,12 @@ pub struct Aof {
     /// When to rewrite without being asked.
     pub auto: AutoRewrite,
     pending: Vec<u8>,
-    /// Of the file, without `pending`.
+    /// How much of `pending` the checksum has taken in: more than none only
+    /// after a write that failed.
+    covered: usize,
+    /// Set while the file cannot be written.
+    stalled: Option<Stalled>,
+    /// Of the file, and of the covered part of `pending`.
     sum: Checksum,
     /// Whether something was written that no checksum follows yet.
     bare: bool,
@@ -170,6 +175,16 @@ pub struct Aof {
     written: Arc<AtomicU64>,
     /// How much of `written` is known to be on disk.
     synced: Arc<AtomicU64>,
+}
+
+/// How often a file that could not be written is tried again.
+const WRITE_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// Why the file cannot be written.
+struct Stalled {
+    error: String,
+    /// When it was last tried; `None` to try at once.
+    tried: Option<Instant>,
 }
 
 fn options() -> OpenOptions {
@@ -588,6 +603,8 @@ impl Aof {
             policy,
             auto: AutoRewrite::default(),
             pending: Vec::new(),
+            covered: 0,
+            stalled: None,
             sum,
             bare: false,
             sealed_at: Instant::now(),
@@ -634,6 +651,11 @@ impl Aof {
     /// `always` the one sync makes both last. Without replicas nothing is counted,
     /// which is said once if something was before.
     pub fn mark(&mut self, position: Position) {
+        // What is pending may be tried for long: it is not to grow with each try.
+        if self.stalled.is_some() {
+            return;
+        }
+
         let counted = |p: Position| p.offset != Offset::default();
         let due = if counted(position) {
             self.policy == Fsync::Always
@@ -780,18 +802,34 @@ impl Aof {
         }
     }
 
-    /// Writes appended commands. An error means durability is lost.
+    /// Why the file cannot be written, while it cannot. What is pending is kept
+    /// and tried again.
+    pub fn write_error(&self) -> Option<&str> {
+        self.stalled.as_ref().map(|s| s.error.as_str())
+    }
+
+    /// Writes appended commands. An error means durability is lost. Unless the
+    /// policy is `always`, a write that fails is no error: see `write_error`.
     pub fn commit(&mut self) -> io::Result<()> {
         if self.failed.load(Ordering::Acquire) {
             return Err(io::Error::other("an earlier fsync failed"));
         }
 
-        if self.pending.is_empty() {
+        let waiting = self
+            .stalled
+            .as_ref()
+            .is_some_and(|s| s.tried.is_some_and(|t| t.elapsed() < WRITE_AGAIN_AFTER));
+
+        if self.pending.is_empty() || waiting {
             return Ok(());
         }
 
-        self.sum.cover(&mut self.pending);
-        self.bare = self.sum.is_bare();
+        if self.covered < self.pending.len() {
+            let mut added = self.pending.split_off(self.covered);
+            self.sum.cover(&mut added);
+            self.bare = self.sum.is_bare();
+            self.pending.append(&mut added);
+        }
         let added = self.write_out()?;
         let written = self.written.fetch_add(added, Ordering::AcqRel) + added;
 
@@ -828,7 +866,7 @@ impl Aof {
     fn seal(&mut self) -> io::Result<()> {
         self.commit()?;
 
-        if std::mem::take(&mut self.bare) {
+        if self.stalled.is_none() && std::mem::take(&mut self.bare) {
             self.sealed_at = Instant::now();
             self.sum.seal(&mut self.pending);
             self.write_out()?;
@@ -837,18 +875,60 @@ impl Aof {
         Ok(())
     }
 
-    /// Writes what is pending as it is, and returns how much that was.
+    /// Writes what is pending as it is, and returns how much that was: nothing
+    /// if it could not be written and is to be tried again.
     fn write_out(&mut self) -> io::Result<u64> {
         let added = self.pending.len() as u64;
-        (&*self.current()).write_all(&self.pending)?;
+        let file = self.current();
+
+        if let Err(e) = (&*file).write_all(&self.pending) {
+            // What got in of it would be damage with more after it.
+            file.set_len(self.size)?;
+            (&*file).seek(io::SeekFrom::Start(self.size))?;
+
+            if self.policy == Fsync::Always {
+                return Err(e);
+            }
+
+            if self.stalled.is_none() {
+                eprintln!("mq-kv: cannot write the AOF, refusing writes: {e}");
+            }
+
+            self.covered = self.pending.len();
+            self.stalled = Some(Stalled {
+                error: e.to_string(),
+                tried: Some(Instant::now()),
+            });
+            return Ok(0);
+        }
+
         self.size += added;
-        self.pending.clear();
+        self.written_whole();
         Ok(added)
+    }
+
+    /// Forgets what is pending, as the file has it now.
+    fn written_whole(&mut self) {
+        self.pending.clear();
+        self.covered = 0;
+
+        if self.stalled.take().is_some() {
+            eprintln!("mq-kv: the AOF can be written again");
+        }
     }
 
     /// Writes appended commands and waits for the disk to have them.
     pub fn sync(&mut self) -> io::Result<()> {
+        if let Some(stalled) = &mut self.stalled {
+            stalled.tried = None;
+        }
+
         self.seal()?;
+
+        if let Some(stalled) = &self.stalled {
+            return Err(io::Error::other(stalled.error.clone()));
+        }
+
         self.current().sync_data()
     }
 
@@ -972,6 +1052,11 @@ impl Aof {
         match switched {
             Ok((file, size)) => {
                 sync_dir(&self.path)?;
+                // What the old file could not take is part of the new one, and
+                // is not to be written after it.
+                self.written
+                    .fetch_add(self.pending.len() as u64, Ordering::AcqRel);
+                self.written_whole();
                 // The new file was synced whole.
                 let written = self.written.load(Ordering::Acquire);
                 self.synced.fetch_max(written, Ordering::AcqRel);

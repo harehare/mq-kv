@@ -211,10 +211,16 @@ impl Store {
         if let Some(aof) = &self.aof {
             let _ = write!(
                 out,
-                "aof_rewrite_in_progress:{}\r\naof_current_size:{}\r\naof_base_size:{}\r\n",
+                "aof_rewrite_in_progress:{}\r\naof_current_size:{}\r\naof_base_size:{}\r\n\
+                 aof_last_write_status:{}\r\n",
                 u8::from(aof.is_rewriting()),
                 aof.size(),
-                aof.base_size()
+                aof.base_size(),
+                if aof.write_error().is_some() {
+                    "err"
+                } else {
+                    "ok"
+                }
             );
         }
 

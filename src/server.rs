@@ -530,9 +530,22 @@ impl Store {
         if self.aof.is_some() {
             let position = self.reached();
 
+            // A group has others to take over, and a replica cannot refuse what
+            // its primary sends: they stop, as they would under `always`.
+            let must_write = self.group.is_some() || self.is_replica();
+
             if let Some(aof) = &mut self.aof {
                 aof.mark(position);
                 aof.commit()?;
+
+                if let Some(e) = aof.write_error() {
+                    if must_write {
+                        return Err(io::Error::other(e.to_string()));
+                    }
+
+                    // The position may not say more than the file holds.
+                    return Ok(());
+                }
             }
         }
 

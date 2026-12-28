@@ -34,6 +34,20 @@ there is a replica or a backup, prefer that; else the file can be mended, with t
 The original stays beside it as `FILE.damaged`, which is never overwritten. The check loads the
 data as a start would, so it takes as much memory.
 
+## When the file cannot be written
+
+On a full disk, the server goes on answering reads, and refuses writes with `-MISCONF`. It
+tries the file again every second, and takes writes again once it can. `INFO persistence`
+says `aof_last_write_status:err` meanwhile. The write that met the failure was answered
+`OK` and is kept in memory until it can be written: it is lost if the server ends first.
+
+`DEL` is a write and is refused too. Free space on the disk, or run `BGREWRITEAOF`, which
+needs room for the new, smaller file.
+
+The server stops instead under `appendfsync always`, in a `--group`, where another member
+takes over, and as a replica, which cannot refuse what its primary sends. It also stops when
+the disk fails to sync, since what reached it is then unknown.
+
 ## Backups
 
 Set `--backup-dir`, then run `BGSAVE` or use `--backup-every`. Clients are
