@@ -55,6 +55,11 @@ const NAMES: [(&str, Policy); 8] = [
 ];
 
 impl Policy {
+    /// Every name that `CONFIG` takes.
+    pub fn names() -> [&'static str; 8] {
+        NAMES.map(|(name, _)| name)
+    }
+
     /// The name used by `CONFIG`.
     pub fn name(self) -> &'static str {
         NAMES

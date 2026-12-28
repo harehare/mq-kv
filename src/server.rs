@@ -83,6 +83,9 @@ pub struct Config {
     pub policy: Policy,
     /// Whether to pack data together when much memory lies free between it.
     pub defrag: bool,
+    /// While data is brought in from another server: expired keys are left for it
+    /// to delete.
+    pub import_mode: bool,
     /// How much has to lie free for that.
     pub defrag_from: Threshold,
     /// Keys looked at for each that is evicted: more choose better, and take longer.
@@ -157,6 +160,7 @@ impl Default for Config {
             max_memory: None,
             policy: Policy::default(),
             defrag: false,
+            import_mode: false,
             defrag_from: Threshold::default(),
             samples: eviction::SAMPLES,
             tls: None,
@@ -254,6 +258,8 @@ pub struct Store {
     denials: denials::Denials,
     /// Those whose use of a key does not count, by `CLIENT NO-TOUCH`.
     unseen: HashSet<ClientId>,
+    /// `CLIENT IMPORT-SOURCE ON`.
+    importing: HashSet<ClientId>,
     /// Whose command is running.
     running: Option<ClientId>,
     failover: Option<failover::Failover>,
@@ -323,6 +329,7 @@ impl Store {
             tracking: Default::default(),
             denials: Default::default(),
             unseen: HashSet::new(),
+            importing: HashSet::new(),
             running: None,
             failover: None,
             port: None,
@@ -532,11 +539,17 @@ impl Store {
         self.drop_postponed(id);
         self.tracking.stop(id);
         self.unseen.remove(&id);
+        self.importing.remove(&id);
     }
 
     /// Removes some of what has expired in one database.
     /// Removes some of what has expired in `db`, and notes whether much is left.
     fn expire_some(&mut self, db: DbIndex, now: u64) {
+        // The source it imports from says what is to go.
+        if self.config.import_mode {
+            return;
+        }
+
         let keys = self.dbs[db].expire_cycle(now, EXPIRE_BUDGET);
         let fields = self.dbs[db].field_expire_cycle(now, EXPIRE_BUDGET);
 

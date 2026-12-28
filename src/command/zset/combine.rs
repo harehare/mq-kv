@@ -194,11 +194,8 @@ pub(super) fn store(
     let wanted = combine_args(operation, rest, true)?;
     let result = combine(ctx, operation, &wanted)?;
     let size = result.len();
-    let existed = ctx.db.remove(to).is_some();
-
-    if size > 0 {
-        ctx.db.set(to, Value::ZSet(result), ctx.now);
-    }
+    let stored = (size > 0).then(|| Value::ZSet(result));
+    let existed = ctx.db.store(to, stored, ctx.now);
 
     if existed || size > 0 {
         ctx.record(args);

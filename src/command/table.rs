@@ -998,6 +998,7 @@ impl Command {
                 "GETREDIR",
                 "HELP",
                 "ID",
+                "IMPORT-SOURCE",
                 "INFO",
                 "KILL",
                 "LIST",
@@ -1017,7 +1018,7 @@ impl Command {
                 "HELP", "LIST", "LOAD", "LOG", "ROLES", "SAVE", "SETROLE", "SETUSER", "USERS",
                 "WHOAMI",
             ],
-            Self::Server(ServerCmd::Config) => &["GET", "HELP", "RESETSTAT", "SET"],
+            Self::Server(ServerCmd::Config) => &["GET", "HELP", "INFO", "RESETSTAT", "SET"],
             Self::Server(ServerCmd::Slowlog | ServerCmd::Commandlog) => {
                 &["GET", "HELP", "LEN", "RESET"]
             }

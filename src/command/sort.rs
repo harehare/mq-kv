@@ -232,19 +232,15 @@ fn select(
 /// Replaces `to` with a list of `values`, or removes it if there are none, and
 /// logs that rather than the sort, whose lookups could come out differently.
 fn store(ctx: &mut Context, to: &[u8], values: Vec<Bytes>) {
-    let existed = ctx.db.remove(to).is_some();
+    let stored = (!values.is_empty()).then(|| {
+        let mut list = List::default();
+        values.iter().for_each(|v| list.push(Side::Right, v));
+        Value::List(list)
+    });
 
-    if existed {
+    if ctx.db.store(to, stored, ctx.now) {
         ctx.log.del(to);
     }
-
-    if values.is_empty() {
-        return;
-    }
-
-    let mut list = List::default();
-    values.iter().for_each(|v| list.push(Side::Right, v));
-    ctx.db.set(to, Value::List(list), ctx.now);
 
     for part in values.chunks(BATCH) {
         ctx.log.rpush(to, part);

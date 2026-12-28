@@ -3013,6 +3013,23 @@ XTRIM x LIMIT x MAXLEN ~ 1
 LREM none -9223372036854775808 a
 LREM l -9223372036854775807 a
 XLEN x
+# What settings take, where the ranges are the same.
+CONFIG INFO maxmemory
+CONFIG INFO maxmemory-samples
+CONFIG INFO hotkeys-top-k hotkeys-window-seconds
+CONFIG INFO slowlog-log-slower-than commandlog-execution-slower-than
+CONFIG INFO nosuch
+CONFIG GET import-mode
+CLIENT IMPORT-SOURCE on
+CLIENT IMPORT-SOURCE off
+CLIENT IMPORT-SOURCE x
+CONFIG SET import-mode yes
+CLIENT IMPORT-SOURCE x
+CLIENT IMPORT-SOURCE on
+SET imported v PXAT 1
+EXISTS imported
+CLIENT IMPORT-SOURCE off
+CONFIG SET import-mode no
 """.strip().splitlines()
 
 

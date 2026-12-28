@@ -33,7 +33,7 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use crate::collections::Cell;
-use crate::db::{Bytes, Databases, Db, Object, Value};
+use crate::db::{Bytes, Databases, Db, Due, Object, Value};
 use crate::resp::Reply;
 pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
 pub use databases::run_in;
@@ -117,6 +117,11 @@ impl<'a> Context<'a> {
     /// Removes `key` if its time has passed.
     pub fn expire_if_due(&mut self, key: &[u8]) {
         if self.db.is_expired(key, self.now) {
+            if self.db.due == Due::Hide {
+                self.db.park(key);
+                return;
+            }
+
             self.db.expired += 1;
             self.db.remove(key);
             self.log.del(key);

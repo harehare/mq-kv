@@ -419,11 +419,10 @@ fn search(set: &SortedSet, shape: &Shape, options: &Options) -> Vec<Found> {
 
 /// Replaces `to` with what was found.
 fn store(ctx: &mut Context, args: &[Bytes], into: &Store, unit: f64, found: Vec<Found>) -> Reply {
-    let existed = ctx.db.remove(into.to).is_some();
     let count = found.len();
 
     if count == 0 {
-        if existed {
+        if ctx.db.store(into.to, None, ctx.now) {
             ctx.log.del(into.to);
         }
     } else {

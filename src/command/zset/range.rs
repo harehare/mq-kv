@@ -251,17 +251,16 @@ pub(super) fn store_range(ctx: &mut Context, args: &[Bytes]) -> Result {
 
     let (found, _) = select(ctx, from, start, stop, options)?;
     let size = found.len();
-    let existed = ctx.db.remove(to).is_some();
-
-    if size > 0 {
+    let stored = (size > 0).then(|| {
         let mut set = SortedSet::default();
 
         for (member, score) in found {
             set.insert(&member, score);
         }
 
-        ctx.db.set(to, Value::ZSet(set), ctx.now);
-    }
+        Value::ZSet(set)
+    });
+    let existed = ctx.db.store(to, stored, ctx.now);
 
     if existed || size > 0 {
         ctx.record(args);

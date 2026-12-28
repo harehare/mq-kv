@@ -14,7 +14,7 @@ use crate::command::script::{self, Gate, Runner};
 use crate::command::table::{
     self, Category, Command, ConnectionCmd, InspectCmd, KeyCmd, ServerCmd, Spec, TransactionCmd,
 };
-use crate::db::{Bytes, Databases, Db, DbIndex};
+use crate::db::{Bytes, Databases, Db, DbIndex, Due};
 use crate::migrate::{self, Parcel, Request};
 use crate::resp::{Args, Protocol, Reply};
 use crate::stats::{self, Entry, LogKind};
@@ -539,10 +539,28 @@ impl Store {
         let unseen =
             !self.unseen.is_empty() && self.running.is_some_and(|id| self.unseen.contains(&id));
         self.dbs[db].unseen = unseen;
+
+        if self.config.import_mode {
+            let source = self.running.is_some_and(|id| self.importing.contains(&id));
+            let due = match spec.category {
+                _ if source => Due::Keep,
+                Category::Write => Due::Remove,
+                _ => Due::Hide,
+            };
+            DbIndex::all().for_each(|db| self.dbs[db].due = due);
+        }
+
         self.dbs[db].lookups.counting = spec.counts_lookups(args);
         let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, spec.command, args);
         // What a replica is told to run does not count.
         self.dbs[db].lookups.counting = false;
+
+        if self.config.import_mode {
+            for db in DbIndex::all() {
+                self.dbs[db].unpark();
+                self.dbs[db].due = Due::Remove;
+            }
+        }
 
         if let Some(hot) = &mut self.hot_keys {
             hot.note(db, spec, args, &reply);
@@ -640,6 +658,7 @@ impl Store {
 
         self.tracking.stop(id);
         self.unseen.remove(&id);
+        self.importing.remove(&id);
 
         Reply::Simple("RESET")
     }

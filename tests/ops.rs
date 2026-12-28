@@ -1152,3 +1152,110 @@ fn servers_with_the_same_users_have_the_same_digest() {
     two.run("ACL SETROLE r +get");
     assert_eq!(one.run("ACL DIGEST"), two.run("ACL DIGEST"));
 }
+
+/// How often `key` is used, as `OBJECT FREQ` tells it.
+fn frequency(client: &mut Client, key: &str) -> u32 {
+    let reply = client.run(&format!("OBJECT FREQ {key}"));
+    reply.trim_start_matches(':').parse().unwrap()
+}
+
+#[test]
+fn a_key_written_over_is_as_used_as_before_and_a_copy_is_new() {
+    let mut client = Client::new(start(Config::default));
+    client.run("CONFIG SET maxmemory-policy allkeys-lfu");
+
+    for command in ["SADD s a", "ZADD z 1 a", "RPUSH l 2 1", "SET str a"] {
+        client.run(command);
+    }
+
+    let used = |client: &mut Client| {
+        client.run("DEL d");
+        client.run("SADD d x");
+
+        for _ in 0..500 {
+            client.run("SCARD d");
+        }
+
+        let often = frequency(client, "d");
+        assert!(often > 7, "{often}");
+        often
+    };
+
+    for command in [
+        "SUNIONSTORE d s",
+        "SINTERSTORE d s",
+        "SDIFFSTORE d s",
+        "ZUNIONSTORE d 1 z",
+        "ZRANGESTORE d z 0 -1",
+        "SORT l STORE d",
+        "BITOP NOT d str",
+    ] {
+        let often = used(&mut client);
+        client.run(command);
+        assert!(frequency(&mut client, "d") >= often, "{command}");
+    }
+
+    for command in ["COPY s d REPLACE", "RENAME s d"] {
+        used(&mut client);
+        client.run(command);
+        assert!(frequency(&mut client, "d") <= 6, "{command}");
+    }
+}
+
+#[test]
+fn expired_keys_wait_for_the_source_in_import_mode() {
+    let addr = start(Config::default);
+    let (mut client, mut source) = (Client::new(addr), Client::new(addr));
+    assert_eq!(
+        source.run("CLIENT IMPORT-SOURCE ON"),
+        "-ERR Server is not in import mode"
+    );
+    assert_eq!(client.run("CONFIG SET import-mode yes"), "+OK");
+    assert_eq!(source.run("CLIENT IMPORT-SOURCE ON"), "+OK");
+    assert!(source.run("CLIENT INFO").contains("flags=I"));
+
+    for command in ["SET k v PX 30", "SET n 5 PX 30", "SET w 1 PX 30"] {
+        assert_eq!(client.run(command), "+OK");
+    }
+
+    // Past the time, and past a cycle that would have removed them.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(client.run("GET k"), "$-1");
+    assert_eq!(client.run("EXISTS k"), ":0");
+    assert_eq!(client.run("DBSIZE"), ":3");
+    // Reading left them, and the source sees them.
+    assert_eq!(source.run("GET k"), "v");
+    assert_eq!(source.run("PTTL k"), ":0");
+    assert_eq!(source.run("INCR n"), ":6");
+    // A write by another starts afresh.
+    assert_eq!(client.run("INCR w"), ":1");
+    assert_eq!(client.run("TTL w"), ":-1");
+    // Also from a transaction.
+    client.run("MULTI");
+    client.run("GET k");
+    client.run("EXEC");
+    assert_eq!(source.run("EXISTS k"), ":1");
+
+    assert_eq!(client.run("CONFIG SET import-mode no"), "+OK");
+    assert_eq!(client.run("EXISTS k"), ":0");
+    assert_eq!(client.run("GET k"), "$-1");
+    assert_eq!(source.run("EXISTS k"), ":0");
+}
+
+#[test]
+fn config_info_tells_what_settings_take() {
+    let mut client = Client::new(start(Config::default));
+    let one = client.run("CONFIG INFO maxmemory-samples");
+
+    for part in ["maxmemory-samples", "numeric", "range", "64"] {
+        assert!(one.contains(part), "{one}");
+    }
+
+    let policy = client.run("CONFIG INFO maxmemory-policy");
+    assert!(
+        policy.contains("enum") && policy.contains("volatile-ttl"),
+        "{policy}"
+    );
+    assert!(client.run("CONFIG INFO databases").contains("immutable"));
+    assert_eq!(client.run("CONFIG INFO nosuch"), "[]");
+}

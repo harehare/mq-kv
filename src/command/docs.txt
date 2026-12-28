@@ -41,6 +41,7 @@ CLIENT INFO # Describes the connection.
 CLIENT KILL <ip:port | {<ID client-id:integer... | TYPE <NORMAL | MASTER | PRIMARY | SLAVE | REPLICA | PUBSUB> | USER username | ADDR ip:port | LADDR ip:port | SKIPME <YES | NO> | MAXAGE maxage:integer>}...> # Closes the connections that match every filter.
 CLIENT LIST [TYPE <NORMAL | MASTER | REPLICA | PUBSUB>] [ID client-id:integer...] [USER username] [ADDR ip:port] [LADDR ip:port] [SKIPME <YES | NO>] [MAXAGE maxage:integer] [NAME name] [IDLE idle:integer] [FLAGS flags] [LIB-NAME lib-name] [LIB-VER lib-ver] [DB db:integer] [CAPA capa] [IP ip] # Describes the connections that match every filter, each of which may start with NOT-.
 CLIENT NO-EVICT <ON | OFF> # Is taken for the sake of clients; no connection is closed to save memory.
+CLIENT IMPORT-SOURCE <ON | OFF> # Says whether this client brings in the data, in import mode.
 CLIENT NO-TOUCH <ON | OFF> # Says whether reading keys counts as using them.
 CLIENT PAUSE timeout:integer [WRITE | ALL] # Holds up the commands of clients for a while.
 CLIENT REPLY <ON | OFF | SKIP> # Turns the replies to the connection on or off.
@@ -72,6 +73,7 @@ ACL WHOAMI # Tells the user of the connection.
 CONFIG # Manages the settings.
 CONFIG GET parameter... # Tells the settings that match the patterns.
 CONFIG HELP # Lists the subcommands.
+CONFIG INFO pattern... # Tells what the settings that match the patterns take.
 CONFIG RESETSTAT # Starts the statistics over.
 CONFIG SET {parameter value}... # Changes settings, all of them or none.
 INFO [section]... # Tells about the server and its statistics.

@@ -39,6 +39,7 @@ impl Store {
         add(session.quit, "c");
         add(session.spared, "e");
         add(self.unseen.contains(&id), "T");
+        add(self.importing.contains(&id), "I");
 
         if flags.is_empty() {
             flags.push('N');
@@ -184,6 +185,18 @@ impl Store {
                 self.unseen.remove(&id);
                 Reply::ok()
             }
+            (b"IMPORT-SOURCE", [switch]) if switch.eq_ignore_ascii_case(b"OFF") => {
+                self.importing.remove(&id);
+                Reply::ok()
+            }
+            (b"IMPORT-SOURCE", [_]) if !self.config.import_mode => {
+                error("ERR Server is not in import mode")
+            }
+            (b"IMPORT-SOURCE", [switch]) if switch.eq_ignore_ascii_case(b"ON") => {
+                self.importing.insert(id);
+                Reply::ok()
+            }
+            (b"IMPORT-SOURCE", [_]) => error("ERR syntax error"),
             (b"UNBLOCK", [target, how @ ..]) if how.len() <= 1 => {
                 self.unblock_command(target, how.first())
             }

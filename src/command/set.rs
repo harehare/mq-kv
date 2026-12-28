@@ -67,11 +67,8 @@ fn combine(ctx: &mut Context, command: SetCmd, keys: &[Bytes]) -> std::result::R
 fn store(ctx: &mut Context, command: SetCmd, to: &Bytes, args: &[Bytes]) -> Result {
     let result = combine(ctx, command, &args[2..])?;
     let size = result.len();
-    let existed = ctx.db.remove(to).is_some();
-
-    if size > 0 {
-        ctx.db.set(to, Value::Set(result), ctx.now);
-    }
+    let stored = (size > 0).then(|| Value::Set(result));
+    let existed = ctx.db.store(to, stored, ctx.now);
 
     if existed || size > 0 {
         ctx.record(args);

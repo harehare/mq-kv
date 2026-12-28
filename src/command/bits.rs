@@ -262,12 +262,8 @@ fn operate(
     }
 
     let len = result.len();
-    let existed = ctx.db.remove(to).is_some();
-
-    if len > 0 {
-        ctx.db
-            .set(to, Value::Str(result.as_slice().into()), ctx.now);
-    }
+    let stored = (len > 0).then(|| Value::Str(result.as_slice().into()));
+    let existed = ctx.db.store(to, stored, ctx.now);
 
     if existed || len > 0 {
         ctx.record(args);

@@ -629,9 +629,25 @@ impl Lookups {
     }
 }
 
+/// What happens to a key whose time has passed when a command comes to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Due {
+    /// It is deleted.
+    #[default]
+    Remove,
+    /// It is not there for this command, but stays. For reads in import mode.
+    Hide,
+    /// It is there. For the source that a server imports from.
+    Keep,
+}
+
 /// The data set of one database.
 #[derive(Default)]
 pub struct Db {
+    /// What becomes of expired keys for what runs now.
+    pub due: Due,
+    /// Hidden from what runs now.
+    parked: Vec<(Bytes, Object, UnixMillis)>,
     /// Keys and their values.
     pub dict: Keyspace<Object>,
     /// Randomness for sampling.
@@ -706,7 +722,7 @@ impl Db {
 
     /// Whether `key` has an expiry at or before `now`.
     pub fn is_expired(&self, key: &[u8], now: u64) -> bool {
-        self.expiry(key).is_some_and(|at| at.is_due(now))
+        self.due != Due::Keep && self.expiry(key).is_some_and(|at| at.is_due(now))
     }
 
     /// Deletes `key`, returning what it held.
@@ -724,6 +740,44 @@ impl Db {
     /// Sets `key`, dropping any expiry.
     pub fn set(&mut self, key: &[u8], value: Value, now: u64) {
         self.set_until(key, value, None, now);
+    }
+
+    /// Replaces what is at `key` with `value`, or removes it if there is none, and
+    /// tells whether something was there. A key that stays is not one that is
+    /// used any less for it.
+    pub fn store(&mut self, key: &[u8], value: Option<Value>, now: u64) -> bool {
+        match value {
+            Some(value) => {
+                let existed = self.dict.peek(key).is_some();
+                self.set(key, value, now);
+                existed
+            }
+            None => self.remove(key).is_some(),
+        }
+    }
+
+    /// Hides `key` from the command that runs, until `unpark`.
+    pub(crate) fn park(&mut self, key: &[u8]) {
+        let at = self.expiry(key);
+        self.persist(key);
+
+        if let (Some(object), Some(at)) = (self.dict.remove(key), at) {
+            self.parked.push((key.to_vec(), object, at));
+        }
+    }
+
+    /// Brings back what was hidden.
+    pub(crate) fn unpark(&mut self) {
+        for (key, object, at) in std::mem::take(&mut self.parked) {
+            if self.dict.peek(&key).is_none() {
+                if matches!(&object.value, Value::Hash(h) if h.is_volatile()) {
+                    self.field_keys.insert(&key, ());
+                }
+
+                self.dict.insert(&key, object);
+                self.expiries.insert(self.dict.place(&key), at);
+            }
+        }
     }
 
     /// Sets `key`, and when it expires if it is to.
@@ -754,8 +808,9 @@ impl Db {
 
     /// Deletes every key.
     pub fn clear(&mut self) {
-        let (expired, lookups) = (self.expired, self.lookups);
+        let (expired, lookups, due) = (self.expired, self.lookups, self.due);
         *self = Self::default();
+        self.due = due;
         self.expired = expired;
         self.lookups = lookups;
     }

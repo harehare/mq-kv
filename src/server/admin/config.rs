@@ -16,6 +16,83 @@ use crate::stats::LogKind;
 
 type Change = Box<dyn FnOnce(&mut Store)>;
 
+/// What a setting takes, for `CONFIG INFO`.
+#[derive(Clone, Copy)]
+enum Kind {
+    Bool,
+    /// From the first to the second.
+    Number(i128, i128),
+    Policy,
+    Fsync,
+    /// Text with a form of its own.
+    Special,
+}
+
+/// Most that a number which may also be -1 goes up to.
+const MOST: i128 = i64::MAX as i128;
+/// Any number that is not negative.
+const ANY: Kind = Kind::Number(0, u64::MAX as i128);
+const DATABASES: i128 = DbIndex::COUNT as i128;
+
+/// Names that stand for one setting, the older of each pair first.
+const ALIASES: [(&str, &str); 2] = [
+    (
+        "slowlog-log-slower-than",
+        "commandlog-execution-slower-than",
+    ),
+    ("slowlog-max-len", "commandlog-slow-execution-max-len"),
+];
+
+/// What `CONFIG INFO` says of the setting `name`.
+fn describe(name: &str, kind: Kind, fixed: bool) -> Reply {
+    let words = |words: &[&str]| Reply::Array(words.iter().map(|w| bulk(*w)).collect());
+    let (type_name, takes) = match kind {
+        Kind::Bool => ("bool", None),
+        Kind::Special => ("special", None),
+        Kind::Number(from, to) => {
+            let range = words(&[&from.to_string(), &to.to_string()]);
+            ("numeric", Some(("range", range)))
+        }
+        Kind::Policy => ("enum", Some(("values", words(&Policy::names())))),
+        Kind::Fsync => {
+            let values = words(&["everysec", "always", "no"]);
+            ("enum", Some(("values", values)))
+        }
+    };
+    let older = ALIASES.iter().find(|(old, _)| *old == name);
+    let newer = ALIASES.iter().find(|(_, new)| *new == name);
+    let mut flags = Vec::new();
+
+    if fixed {
+        flags.push("immutable");
+    }
+
+    if older.is_some() {
+        flags.push("alias");
+    }
+
+    let mut out = vec![
+        bulk("name"),
+        bulk(name),
+        bulk("type"),
+        bulk(type_name),
+        bulk("flags"),
+        words(&flags),
+    ];
+
+    let other = older.map(|(_, new)| new).or(newer.map(|(old, _)| old));
+
+    if let Some(other) = other {
+        out.extend([bulk("alias"), bulk(*other)]);
+    }
+
+    if let Some((word, takes)) = takes {
+        out.extend([bulk(word), takes]);
+    }
+
+    Reply::Map(out)
+}
+
 /// `123`, `10kb`, `100mb` or `2gb`.
 pub fn parse_bytes(text: &str) -> Option<usize> {
     let lower = text.to_ascii_lowercase();
@@ -55,82 +132,166 @@ fn limit(text: &str) -> Option<Option<u64>> {
     Some(u64::try_from(n).ok())
 }
 
+fn yes_or_no(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether one of `patterns` is for the setting `name`.
+fn asked(patterns: &[Bytes], name: &str) -> bool {
+    patterns
+        .iter()
+        .any(|p| matches(&p.to_ascii_lowercase(), name.as_bytes()))
+}
+
 impl Store {
-    fn parameters(&self) -> Vec<(&'static str, String)> {
+    fn parameters(&self) -> Vec<(&'static str, Kind, String)> {
         let c = &self.config;
         let mut out = vec![
-            ("maxmemory", size(c.max_memory).to_string()),
-            ("maxmemory-policy", c.policy.name().to_string()),
-            ("maxmemory-samples", c.samples.to_string()),
-            ("activedefrag", if c.defrag { "yes" } else { "no" }.into()),
+            ("maxmemory", ANY, size(c.max_memory).to_string()),
+            (
+                "maxmemory-policy",
+                Kind::Policy,
+                c.policy.name().to_string(),
+            ),
+            (
+                "maxmemory-samples",
+                Kind::Number(1, 64),
+                c.samples.to_string(),
+            ),
+            (
+                "activedefrag",
+                Kind::Bool,
+                if c.defrag { "yes" } else { "no" }.into(),
+            ),
             (
                 "active-defrag-ignore-bytes",
+                Kind::Number(1, MOST),
                 c.defrag_from.bytes.to_string(),
             ),
             (
                 "active-defrag-threshold-lower",
+                Kind::Number(0, 1000),
                 c.defrag_from.percent.to_string(),
             ),
-            ("maxclients", c.max_clients.to_string()),
-            ("tracking-table-max-keys", size(c.tracked_keys).to_string()),
-            ("timeout", seconds(c.idle_timeout)),
-            ("slowlog-log-slower-than", micros(c.slower_than)),
-            ("slowlog-max-len", c.slowlog_max.to_string()),
-            ("hotkeys-top-k", c.hot_keys.top.to_string()),
+            (
+                "maxclients",
+                Kind::Number(1, u64::MAX as i128),
+                c.max_clients.to_string(),
+            ),
+            (
+                "tracking-table-max-keys",
+                ANY,
+                size(c.tracked_keys).to_string(),
+            ),
+            ("timeout", ANY, seconds(c.idle_timeout)),
+            (
+                "slowlog-log-slower-than",
+                Kind::Number(-1, MOST),
+                micros(c.slower_than),
+            ),
+            (
+                "slowlog-max-len",
+                Kind::Number(0, 100_000),
+                c.slowlog_max.to_string(),
+            ),
+            (
+                "hotkeys-top-k",
+                Kind::Number(0, 1000),
+                c.hot_keys.top.to_string(),
+            ),
             (
                 "hotkeys-sampling-percentage",
+                Kind::Number(1, 100),
                 c.hot_keys.percent.to_string(),
             ),
             (
                 "hotkeys-window-seconds",
+                Kind::Number(1, 300),
                 c.hot_keys.window.as_secs().to_string(),
             ),
-            ("commandlog-execution-slower-than", micros(c.slower_than)),
+            (
+                "commandlog-execution-slower-than",
+                Kind::Number(-1, MOST),
+                micros(c.slower_than),
+            ),
             (
                 "commandlog-slow-execution-max-len",
+                Kind::Number(0, 100_000),
                 c.slowlog_max.to_string(),
             ),
             (
                 "commandlog-request-larger-than",
+                Kind::Number(-1, MOST),
                 signed(c.request_larger_than),
             ),
             (
                 "commandlog-large-request-max-len",
+                Kind::Number(0, 100_000),
                 c.large_request_max.to_string(),
             ),
-            ("commandlog-reply-larger-than", signed(c.reply_larger_than)),
+            (
+                "commandlog-reply-larger-than",
+                Kind::Number(-1, MOST),
+                signed(c.reply_larger_than),
+            ),
             (
                 "commandlog-large-reply-max-len",
+                Kind::Number(0, 100_000),
                 c.large_reply_max.to_string(),
             ),
             (
                 "latency-monitor-threshold",
+                ANY,
                 c.latency_threshold.map_or(0, |d| d.as_millis()).to_string(),
             ),
-            ("notify-keyspace-events", notify::describe(c.notify)),
-            ("save", String::new()),
-            ("databases", DbIndex::COUNT.to_string()),
-            ("min-replicas-to-write", c.min_replicas.to_string()),
-            ("min-replicas-max-lag", seconds(c.min_replicas_max_lag)),
-            ("sync-replicas", c.sync_replicas.to_string()),
-            ("repl-backlog-size", c.backlog_size.to_string()),
+            (
+                "notify-keyspace-events",
+                Kind::Special,
+                notify::describe(c.notify),
+            ),
+            ("save", Kind::Special, String::new()),
+            (
+                "import-mode",
+                Kind::Bool,
+                if c.import_mode { "yes" } else { "no" }.into(),
+            ),
+            (
+                "databases",
+                Kind::Number(DATABASES, DATABASES),
+                DbIndex::COUNT.to_string(),
+            ),
+            ("min-replicas-to-write", ANY, c.min_replicas.to_string()),
+            ("min-replicas-max-lag", ANY, seconds(c.min_replicas_max_lag)),
+            ("sync-replicas", ANY, c.sync_replicas.to_string()),
+            ("repl-backlog-size", ANY, c.backlog_size.to_string()),
             (
                 "sync-timeout",
+                ANY,
                 c.sync_timeout.map_or(0, |d| d.as_millis()).to_string(),
             ),
-            ("group-size", size(c.group_size).to_string()),
+            ("group-size", ANY, size(c.group_size).to_string()),
             (
                 "appendonly",
+                Kind::Bool,
                 if self.aof.is_some() { "yes" } else { "no" }.into(),
             ),
         ];
 
         if let Some(aof) = &self.aof {
             out.extend([
-                ("appendfsync", aof.policy().name().to_string()),
-                ("auto-aof-rewrite-min-size", aof.auto.min_size.to_string()),
+                ("appendfsync", Kind::Fsync, aof.policy().name().to_string()),
+                (
+                    "auto-aof-rewrite-min-size",
+                    ANY,
+                    aof.auto.min_size.to_string(),
+                ),
                 (
                     "auto-aof-rewrite-percentage",
+                    ANY,
                     aof.auto.percentage.to_string(),
                 ),
             ]);
@@ -206,12 +367,12 @@ impl Store {
                 Box::new(move |s| s.config.policy = policy)
             }
             "activedefrag" => {
-                let on = match value.to_ascii_lowercase().as_str() {
-                    "yes" => true,
-                    "no" => false,
-                    _ => return None,
-                };
+                let on = yes_or_no(value)?;
                 Box::new(move |s| s.config.defrag = on)
+            }
+            "import-mode" => {
+                let on = yes_or_no(value)?;
+                Box::new(move |s| s.config.import_mode = on)
             }
             "active-defrag-ignore-bytes" => {
                 let bytes = parse_bytes(value).filter(|&n| n > 0)?;
@@ -346,14 +507,26 @@ impl Store {
             (b"GET", patterns) if !patterns.is_empty() => Reply::Array(
                 self.parameters()
                     .into_iter()
-                    .filter(|(name, _)| {
-                        patterns
-                            .iter()
-                            .any(|p| matches(&p.to_ascii_lowercase(), name.as_bytes()))
-                    })
-                    .flat_map(|(name, value)| [bulk(name), bulk(value)])
+                    .filter(|(name, ..)| asked(patterns, name))
+                    .flat_map(|(name, _, value)| [bulk(name), bulk(value)])
                     .collect(),
             ),
+            (b"INFO", patterns) if !patterns.is_empty() => {
+                let mut found = self.parameters();
+                found.retain(|(name, ..)| asked(patterns, name));
+                found.sort_by_key(|&(name, ..)| name);
+                let fixed = |name: &str| match name {
+                    "appendonly" | "databases" | "save" => true,
+                    // Follows from the members.
+                    "group-size" => self.group.is_some(),
+                    _ => false,
+                };
+                let all = found.into_iter();
+                Reply::Array(
+                    all.map(|(name, kind, _)| describe(name, kind, fixed(name)))
+                        .collect(),
+                )
+            }
             (b"SET", pairs) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
                 let mut changes = Vec::new();
 
@@ -380,7 +553,7 @@ impl Store {
 
                 Reply::ok()
             }
-            _ => error("ERR CONFIG takes GET, SET or RESETSTAT"),
+            _ => error("ERR CONFIG takes GET, SET, INFO or RESETSTAT"),
         }
     }
 }

@@ -259,6 +259,8 @@ impl<'a> CopyArgs<'a> {
 
 /// Stores a copy of a value with the expiry of what it was copied from.
 pub(crate) fn put(db: &mut Db, key: &[u8], value: Value, expiry: Option<UnixMillis>, now: u64) {
+    // A key of its own: how often what was there was used goes with it.
+    db.remove(key);
     db.set_until(key, value, expiry, now);
 }
 
@@ -323,6 +325,7 @@ fn rename(ctx: &mut Context, args: &[Bytes], target: Target) -> Result {
         let at = ctx.db.expiry(from);
 
         if let Some(value) = ctx.db.remove(from) {
+            ctx.db.remove(to);
             ctx.db.set_until(to, value, at, ctx.now);
         }
 
