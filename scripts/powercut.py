@@ -253,7 +253,9 @@ def scenario(library, base, policy, grouped, seconds):
         while time.time() < end:
             rounds += 1
             traffic.start()
-            time.sleep(random.uniform(0.2, 2.5 if policy == "everysec" else 1.2))
+            # Every other one soon, so that there are many elections.
+            longest = 2.5 if policy == "everysec" else 1.2
+            time.sleep(random.uniform(0.01, 0.25) if rounds % 2 else random.uniform(0.2, longest))
             if not grouped and random.random() < 0.3:
                 nodes[0].run("BGREWRITEAOF")
                 time.sleep(random.choice([0, 0.002, 0.02, 0.2]))
@@ -269,7 +271,7 @@ def scenario(library, base, policy, grouped, seconds):
                 node.kill()
             if len(victims) < len(nodes) and random.random() < 0.5:
                 # The others go on for a while without them.
-                time.sleep(random.uniform(1.5, 3))
+                time.sleep(random.uniform(0.0, 2.5))
             traffic.stop()
             for node in victims:
                 cut(node.disk, node.directory)
@@ -293,7 +295,12 @@ def scenario(library, base, policy, grouped, seconds):
     except BaseException:
         print(f"failed: {policy}{' group' if grouped else ''}, cut {rounds}")
         for node in nodes:
-            print(node.port, "\n" + "\n".join(node.log.read_text().splitlines()[-8:]))
+            info = node.run("INFO replication") if node.process.poll() is None else None
+            print(node.port, (info or b"gone").decode().split())
+            for suffix in ["vote", "position"]:
+                file = node.directory / f"aof.{suffix}"
+                print(f"  {suffix}: {file.read_bytes() if file.exists() else None}")
+            print("\n".join(node.log.read_text().splitlines()[-30:]))
         raise
     finally:
         if traffic:
