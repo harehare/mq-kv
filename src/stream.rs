@@ -10,6 +10,7 @@ use node::Node;
 use crate::footprint::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::db::Bytes;
 
@@ -66,11 +67,14 @@ impl fmt::Display for StreamId {
     }
 }
 
+/// What a consumer is called: one copy, shared by all it has pending.
+pub type ConsumerName = Arc<[u8]>;
+
 /// An entry given to a consumer and not yet acknowledged.
 #[derive(Debug, Clone)]
 pub struct Pending {
     /// Who has it.
-    pub consumer: Bytes,
+    pub consumer: ConsumerName,
     /// When it was last given out, in ms.
     pub delivered_at: u64,
     /// How often it has been given out.
@@ -105,7 +109,7 @@ pub struct Group {
     pub entries_read: Option<u64>,
     /// Kept with each consumer's set, so changed only through methods.
     pending: BTreeMap<StreamId, Pending>,
-    consumers: BTreeMap<Bytes, Consumer>,
+    consumers: BTreeMap<ConsumerName, Consumer>,
 }
 
 impl Group {
@@ -124,7 +128,7 @@ impl Group {
     }
 
     /// The consumers, by name.
-    pub fn consumers(&self) -> &BTreeMap<Bytes, Consumer> {
+    pub fn consumers(&self) -> &BTreeMap<ConsumerName, Consumer> {
         &self.consumers
     }
 
@@ -139,17 +143,21 @@ impl Group {
             seen_at: now,
             ..Consumer::default()
         };
-        self.consumers.insert(name.to_vec(), consumer);
+        self.consumers.insert(name.into(), consumer);
         true
     }
 
     /// Makes `id` pending for a consumer, taking it from whoever had it.
     pub fn assign(&mut self, id: StreamId, consumer: &[u8], delivered_at: u64, deliveries: u64) {
         self.acknowledge(id);
-        let held = self.consumers.entry(consumer.to_vec()).or_default();
+        let name = match self.consumers.get_key_value(consumer) {
+            Some((name, _)) => name.clone(),
+            None => consumer.into(),
+        };
+        let held = self.consumers.entry(name.clone()).or_default();
         held.pending.insert(id);
         let pending = Pending {
-            consumer: consumer.to_vec(),
+            consumer: name,
             delivered_at,
             deliveries,
         };
@@ -169,7 +177,7 @@ impl Group {
             return false;
         };
 
-        if let Some(consumer) = self.consumers.get_mut(&pending.consumer) {
+        if let Some(consumer) = self.consumers.get_mut(&*pending.consumer) {
             consumer.pending.remove(&id);
         }
 
@@ -216,14 +224,15 @@ impl Stream {
         let slot = size_of::<(StreamId, Node)>() * 11 / 6;
         let nodes = self.log.nodes.values().map(|n| slot + n.heap_size());
         let groups = self.groups.iter().map(|(name, group)| {
-            // Each has the name of its consumer to itself.
-            let pending = group.pending.values().map(|p| {
-                size_of::<(StreamId, Pending)>() + size_of::<StreamId>() + p.consumer.capacity()
-            });
+            // The names are those of the consumers, counted with them.
+            let pending = group
+                .pending
+                .values()
+                .map(|_| size_of::<(StreamId, Pending)>() + size_of::<StreamId>());
             let consumers = group
                 .consumers
                 .keys()
-                .map(|c| size_of::<(Bytes, Consumer)>() + c.capacity());
+                .map(|c| size_of::<(ConsumerName, Consumer)>() + c.len());
             size_of::<(Bytes, Group)>()
                 + name.capacity()
                 + samples.total(group.pending.len(), pending)

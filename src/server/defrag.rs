@@ -357,9 +357,9 @@ mod tests {
                     added: log.added(),
                     max_deleted: log.max_deleted(),
                     pending: pending
-                        .map(|(id, p)| (*id, (p.consumer.clone(), p.deliveries)))
+                        .map(|(id, p)| (*id, (p.consumer.to_vec(), p.deliveries)))
                         .collect(),
-                    consumers: group.consumers().keys().cloned().collect(),
+                    consumers: group.consumers().keys().map(|c| c.to_vec()).collect(),
                 })
             }
             _ => unreachable!("no other type is put in"),
@@ -666,7 +666,7 @@ mod tests {
         // Though there is no entry at all.
         assert!(!stream(1, 5000, 10).is_worth_moving());
         assert!(!stream(5000, 0, 10).is_worth_moving());
-        // Each pending entry has a copy of the name.
-        assert!(!stream(1, 300, 40_000).is_worth_moving());
+        // The pending entries share the name, which is counted once.
+        assert!(stream(1, 300, 40_000).is_worth_moving());
     }
 }

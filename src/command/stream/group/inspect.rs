@@ -49,7 +49,7 @@ pub(in crate::command::stream) fn pending(
             .filter(|(_, c)| !c.pending().is_empty())
             .map(|(name, c)| {
                 let count = c.pending().len().to_string().into_bytes();
-                Reply::Array(vec![Reply::Bulk(name.clone()), Reply::Bulk(count)])
+                Reply::Array(vec![Reply::Bulk(name.to_vec()), Reply::Bulk(count)])
             })
             .collect();
         return Ok(Reply::Array(vec![
@@ -70,7 +70,7 @@ pub(in crate::command::stream) fn pending(
         (None, _) => Box::new(std::iter::empty()),
         (Some(range), None) => Box::new(group.pending().range(range).map(|(&id, _)| id)),
         (Some(range), Some(name)) => {
-            let held = group.consumers().get(name);
+            let held = group.consumers().get(name.as_slice());
             Box::new(
                 held.into_iter()
                     .flat_map(move |c| c.pending().range(range.clone()).copied()),
@@ -84,7 +84,7 @@ pub(in crate::command::stream) fn pending(
         .map(|(id, entry)| {
             Reply::Array(vec![
                 id_reply(id),
-                Reply::Bulk(entry.consumer.clone()),
+                Reply::Bulk(entry.consumer.to_vec()),
                 Reply::count(now.saturating_sub(entry.delivered_at)),
                 Reply::count(entry.deliveries),
             ])
@@ -108,7 +108,7 @@ fn group_reply(log: &EntryLog, name: &Bytes, group: &Group, count: usize) -> Rep
     let pending = group.pending().iter().take(count).map(|(id, pending)| {
         Reply::Array(vec![
             id_reply(*id),
-            Reply::Bulk(pending.consumer.clone()),
+            Reply::Bulk(pending.consumer.to_vec()),
             Reply::count(pending.delivered_at),
             Reply::count(pending.deliveries),
         ])
@@ -125,7 +125,7 @@ fn group_reply(log: &EntryLog, name: &Bytes, group: &Group, count: usize) -> Rep
         });
         let active = consumer.active_at.map_or(Reply::Int(-1), Reply::count);
         let fields = [
-            field("name", Reply::Bulk(name.clone())),
+            field("name", Reply::Bulk(name.to_vec())),
             field("seen-time", Reply::count(consumer.seen_at)),
             field("active-time", active),
             field("pel-count", Reply::count(consumer.pending().len() as u64)),
@@ -134,7 +134,7 @@ fn group_reply(log: &EntryLog, name: &Bytes, group: &Group, count: usize) -> Rep
         Reply::Map(fields.into_iter().flatten().collect())
     });
     let fields = [
-        field("name", Reply::Bulk(name.clone())),
+        field("name", Reply::Bulk(name.to_vec())),
         field("last-delivered-id", id_reply(group.last_delivered)),
         field("entries-read", known(group.entries_read)),
         field("lag", log.lag(group).map_or(Reply::Null, Reply::Int)),
@@ -237,7 +237,7 @@ pub(in crate::command::stream) fn info(
         Query::Groups => {
             let groups = stream.groups.iter().map(|(name, group)| {
                 let fields = [
-                    field("name", Reply::Bulk(name.clone())),
+                    field("name", Reply::Bulk(name.to_vec())),
                     field("consumers", Reply::count(group.consumers().len() as u64)),
                     field("pending", Reply::count(group.pending().len() as u64)),
                     field("last-delivered-id", id_reply(group.last_delivered)),
@@ -257,7 +257,7 @@ pub(in crate::command::stream) fn info(
                     .active_at
                     .map_or(-1, |at| now.saturating_sub(at) as i64);
                 let fields = [
-                    field("name", Reply::Bulk(name.clone())),
+                    field("name", Reply::Bulk(name.to_vec())),
                     field("pending", Reply::count(consumer.pending().len() as u64)),
                     field("idle", Reply::count(now.saturating_sub(consumer.seen_at))),
                     field("inactive", Reply::Int(inactive)),
