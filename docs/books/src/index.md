@@ -9,4 +9,5 @@ the Redis protocol (RESP2 and RESP3), so existing clients work.
 - [Markdown documents](guide/markdown.md), queryable with mq
 - [Agent memory](guide/memory.md), searched within a token budget
 
-The API may still change. Not supported: clustering, Lua scripts and a prompt type.
+The API may still change. A [cluster](guide/cluster.md) spreads keys over servers, without
+replicas or moving slots so far. Not supported: Lua scripts and a prompt type.

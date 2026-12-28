@@ -23,6 +23,8 @@ and **agent memory** that can be searched within a token budget.
 - Scripts in the mq language (experimental)
 - Append-only file and backups
 - Replication, with automatic failover in a group
+- A cluster over hash slots, made with `valkey-cli --cluster create` (no replicas or
+  resharding yet)
 - Moving over from Valkey or Redis: from a dump, or by following the server
 - Passwords, ACLs, TLS and `maxmemory` eviction
 
@@ -66,7 +68,7 @@ The book is in [`docs/books`](docs/books/src/index.md); build it with `mdbook bu
 
 - [Getting started](docs/books/src/start/index.md) and [options](docs/books/src/start/options.md)
 - [Commands](docs/books/src/reference/commands.md), [Markdown](docs/books/src/guide/markdown.md) and [memory](docs/books/src/guide/memory.md)
-- [Persistence](docs/books/src/guide/persistence.md), [replication](docs/books/src/guide/replication.md) and [security](docs/books/src/guide/security.md)
+- [Persistence](docs/books/src/guide/persistence.md), [replication](docs/books/src/guide/replication.md), [cluster](docs/books/src/guide/cluster.md) and [security](docs/books/src/guide/security.md)
 
 ## License
 

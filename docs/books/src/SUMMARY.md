@@ -9,6 +9,7 @@
   - [Transactions and Pub/Sub](guide/transactions.md)
   - [Persistence and Backups](guide/persistence.md)
   - [Replication](guide/replication.md)
+  - [Cluster](guide/cluster.md)
   - [Security](guide/security.md)
   - [Operations](guide/operations.md)
 - [Reference](reference/index.md)

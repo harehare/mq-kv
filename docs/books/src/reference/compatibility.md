@@ -23,5 +23,5 @@ times cannot take all the memory. This covers `MGET`, `HMGET`, the random picks,
 1 KiB past the limit are replaced by the error. A transaction holds at most 1 GiB
 of commands.
 
-Keys are stored in one table per hash slot, numbered as in Valkey Cluster, but
-clustering itself is not implemented.
+A [cluster](../guide/cluster.md) redirects clients as Valkey does. It has no replicas,
+failover or moving of slots yet.
