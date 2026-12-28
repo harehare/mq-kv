@@ -1293,3 +1293,44 @@ fn path_hashes_travel_and_tell_of_their_changes() {
     assert_eq!(client.run("PHDEL k /a x"), ":1");
     assert!(heard.read().contains("phdel"));
 }
+
+/// An address of this machine that is not its loopback, if it has one.
+fn outward_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // An address kept for documents. Nothing is sent: this only picks a route.
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+#[test]
+fn without_a_password_only_this_machine_may_connect() {
+    let Some(ip) = outward_address() else {
+        eprintln!("skipped: no address but the loopback");
+        return;
+    };
+    let listener = mio::net::TcpListener::bind((ip, 0).into()).unwrap();
+    let outward = listener.local_addr().unwrap();
+    std::thread::spawn(move || mq_kv::server::run(listener, Store::new(Config::default())));
+
+    let mut refused = Client::new(outward);
+    let said = refused.read();
+    assert!(said.starts_with("-DENIED"), "{said}");
+    assert!(refused.closed());
+
+    // With the mode off, from the loopback or with a password, one is let in.
+    let open: fn(&mut Config) = |c| c.protected_mode = false;
+    let locked: fn(&mut Config) = |c| c.password = Some("p".into());
+
+    for (change, hello) in [(open, "PING"), (locked, "AUTH p")] {
+        let listener = mio::net::TcpListener::bind((ip, 0).into()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = Config::default();
+        change(&mut config);
+        std::thread::spawn(move || mq_kv::server::run(listener, Store::new(config)));
+        let reply = Client::new(addr).run(hello);
+        assert!(reply == "+PONG" || reply == "+OK", "{reply}");
+    }
+
+    assert_eq!(Client::new(start(Config::default)).run("PING"), "+PONG");
+}

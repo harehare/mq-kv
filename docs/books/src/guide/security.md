@@ -1,7 +1,13 @@
 # Security
 
-Set a password with `--requirepass` or `MQKV_PASSWORD`. The server warns when it listens
-beyond loopback without one.
+Set a password with `--requirepass` or `MQKV_PASSWORD`.
+
+## Protected mode
+
+Without a password, only this machine may connect: a connection from another address is
+told `-DENIED` and closed, as Valkey does. That includes replicas and group members on other
+machines, and everything that reaches a container through a published port. Set a password,
+or, where the network itself keeps others out, start with `--protected-mode no`.
 
 ## ACL
 

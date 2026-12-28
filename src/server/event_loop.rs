@@ -3,6 +3,7 @@
 use crate::position::Offset;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use mio::event::Event;
@@ -401,6 +402,19 @@ impl Server {
                 continue;
             }
 
+            if store.config.protected_mode
+                && store.acl.anonymous().is_some()
+                && is_remote(addr.ip())
+            {
+                store.stats.rejected += 1;
+
+                if store.config.tls.is_none() {
+                    let _ = socket.write(PROTECTED);
+                }
+
+                continue;
+            }
+
             self.next_token += 1;
             let token = Token(self.next_token);
             let id = ClientId::from(token);
@@ -624,6 +638,18 @@ impl Server {
             self.close(id);
         }
     }
+}
+
+/// What a connection refused by protected mode is told.
+const PROTECTED: &[u8] = b"-DENIED mq-kv is in protected mode: no password is set, so only this \
+machine may connect. Set one with --requirepass or MQKV_PASSWORD, or start with \
+--protected-mode no.\r\n";
+
+/// Whether an address is of another machine, or of another interface than the
+/// loopback.
+fn is_remote(ip: IpAddr) -> bool {
+    // An IPv4 loopback address may come wrapped in an IPv6 one.
+    !ip.to_canonical().is_loopback()
 }
 
 /// Serves clients on `listener` until a fatal error.

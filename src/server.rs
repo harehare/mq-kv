@@ -87,6 +87,8 @@ pub struct Config {
     /// While data is brought in from another server: expired keys are left for it
     /// to delete.
     pub import_mode: bool,
+    /// Without a password, only this machine may connect.
+    pub protected_mode: bool,
     /// How much has to lie free for that.
     pub defrag_from: Threshold,
     /// Keys looked at for each that is evicted: more choose better, and take longer.
@@ -162,6 +164,7 @@ impl Default for Config {
             policy: Policy::default(),
             defrag: false,
             import_mode: false,
+            protected_mode: true,
             defrag_from: Threshold::default(),
             samples: eviction::SAMPLES,
             tls: None,

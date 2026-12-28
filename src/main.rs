@@ -29,7 +29,7 @@ limits       --maxmemory BYTES[kb|mb|gb]  --maxmemory-policy NAME
              --maxclients N  --timeout SECONDS
              --slowlog-log-slower-than MICROS  --slowlog-max-len N
 events       --notify-keyspace-events FLAGS
-access       --requirepass PASSWORD  --aclfile PATH
+access       --requirepass PASSWORD  --aclfile PATH  --protected-mode yes|no
              --tls-cert FILE  --tls-key FILE  --tls-ca-cert FILE
 replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
              --repl-tls-ca FILE
@@ -379,7 +379,14 @@ fn run() -> io::Result<()> {
     let listener = mio::net::TcpListener::bind(addr.parse().map_err(io::Error::other)?)?;
 
     if store.acl.anonymous().is_some() && !listener.local_addr()?.ip().is_loopback() {
-        eprintln!("mq-kv: warning: listening beyond loopback without a password");
+        eprintln!(
+            "mq-kv: warning: listening beyond loopback without a password; {}",
+            if store.config.protected_mode {
+                "protected mode refuses other machines"
+            } else {
+                "anyone who can connect can read and delete everything"
+            }
+        );
     }
 
     eprintln!("mq-kv listening on {addr}");

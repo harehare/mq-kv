@@ -379,6 +379,11 @@ impl Store {
                 if c.import_mode { "yes" } else { "no" }.into(),
             ),
             (
+                "protected-mode",
+                Kind::Bool,
+                if c.protected_mode { "yes" } else { "no" }.into(),
+            ),
+            (
                 "databases",
                 Kind::Number(DATABASES, DATABASES),
                 DbIndex::COUNT.to_string(),
@@ -492,6 +497,10 @@ impl Store {
             "import-mode" => {
                 let on = yes_or_no(value)?;
                 Box::new(move |s| s.config.import_mode = on)
+            }
+            "protected-mode" => {
+                let on = yes_or_no(value)?;
+                Box::new(move |s| s.config.protected_mode = on)
             }
             "active-defrag-ignore-bytes" => {
                 let bytes = parse_bytes(value).filter(|&n| n > 0)?;

@@ -3153,6 +3153,9 @@ CONFIG GET notify-keyspace-events
 CONFIG SET notify-keyspace-events ""
 # Without a configuration file.
 CONFIG REWRITE
+# Protected mode is on until turned off.
+CONFIG INFO protected-mode
+CONFIG SET protected-mode maybe
 """.strip().splitlines()
 
 

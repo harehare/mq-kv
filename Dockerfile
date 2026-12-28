@@ -16,5 +16,6 @@ WORKDIR /data
 EXPOSE 6380
 # As PID 1 it stops on SIGTERM, which `docker stop` sends.
 ENTRYPOINT ["mq-kv"]
-# Listens on every interface of the container: set MQKV_PASSWORD.
+# Listens on every interface of the container. Without MQKV_PASSWORD, protected mode
+# refuses what comes from outside it.
 CMD ["--aof", "/data/data.aof", "0.0.0.0:6380"]

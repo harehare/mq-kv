@@ -34,8 +34,9 @@ docker run -d --name mq-kv -p 127.0.0.1:6380:6380 -e MQKV_PASSWORD="a long passw
   -v mq-kv:/data mq-kv
 ```
 
-Inside the container it listens on every interface, so set a password, and publish the port
-to more than `127.0.0.1` only with TLS. `docker stop` syncs the log and stops it.
+Inside the container it listens on every interface. Set a password: without one,
+[protected mode](../guide/security.md#protected-mode) refuses what comes from outside. Publish
+the port to more than `127.0.0.1` only with TLS. `docker stop` syncs the log and stops it.
 
 ## Service with systemd
 
