@@ -35,3 +35,27 @@
 | `--repl-tls-ca FILE` | Verify the primary over TLS | |
 
 `MQKV_PASSWORD` and `MQKV_PRIMARY_PASSWORD` set the passwords without showing them in `ps`.
+
+## Configuration file
+
+`mq-kv mq-kv.conf` reads settings from a file written as `valkey.conf` is: a name and its
+value on each line, `#` for comments, and quotes around a value with spaces.
+
+```
+bind 127.0.0.1
+port 6380
+aof "data.aof"
+appendfsync everysec
+maxmemory 1gb
+maxmemory-policy allkeys-lru
+requirepass "a long password"
+```
+
+The names are the options above without their dashes, and those of `CONFIG SET`. Options
+on the command line win over the file, and the file over `MQKV_PASSWORD`. A line that
+cannot be applied stops the start.
+
+`CONFIG REWRITE` writes the settings that changed since the start, `REPLICAOF` included.
+Other lines and comments stay as they are, so a password given in the environment is not
+copied into the file. ACL users are kept by `ACL SAVE`, not here.
+

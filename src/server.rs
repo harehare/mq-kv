@@ -230,6 +230,8 @@ pub struct Store {
     stopping: bool,
     /// Set from outside, such as by a signal, to ask the server to stop.
     stop_asked: Option<Arc<AtomicBool>>,
+    /// What `CONFIG REWRITE` writes to.
+    config_file: Option<admin::config::ConfigFile>,
     sessions: HashMap<ClientId, Session, Trusted>,
     /// Killed or timed out: closed at the end of this turn of the loop.
     doomed: Vec<ClientId>,
@@ -312,6 +314,7 @@ impl Store {
             stats: Stats::new(),
             stopping: false,
             stop_asked: None,
+            config_file: None,
             sessions: HashMap::default(),
             doomed: Vec::new(),
             behind: VecDeque::new(),

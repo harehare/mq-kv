@@ -1,8 +1,12 @@
 //! `CONFIG`. Changes last until restart, and paths cannot be changed from the
 //! network.
 
+use crate::config_file::{self, Change};
 use crate::db::DbIndex;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{Store, bulk, error, subcommand, text};
@@ -14,7 +18,7 @@ use crate::server::hotkeys::Settings;
 use crate::server::notify;
 use crate::stats::LogKind;
 
-type Change = Box<dyn FnOnce(&mut Store)>;
+type Apply = Box<dyn FnOnce(&mut Store)>;
 
 /// What a setting takes, for `CONFIG INFO`.
 #[derive(Clone, Copy)]
@@ -42,6 +46,47 @@ const ALIASES: [(&str, &str); 2] = [
     ),
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
+
+/// Each pair names one setting in the file, the one `CONFIG REWRITE` writes
+/// first.
+const SAME_IN_FILE: [(&str, &str); 5] = [
+    ALIASES[0],
+    ALIASES[1],
+    ("auto-aof-rewrite-min-size", "aof-rewrite-min-size"),
+    ("auto-aof-rewrite-percentage", "aof-rewrite-percentage"),
+    ("replicaof", "slaveof"),
+];
+
+/// A setting and its values, none for one that is not written.
+type Setting = (&'static str, Vec<String>);
+
+/// The configuration file the server was started with.
+pub(in crate::server) struct ConfigFile {
+    path: PathBuf,
+    /// The settings as last written, or as they were at the start.
+    written: Vec<Setting>,
+}
+
+/// Puts `text` in place of the file, keeping who may read it.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = PathBuf::from(temp);
+    let permissions = fs::metadata(path)?.permissions();
+    let written = File::create(&temp).and_then(|mut file| {
+        // Before anything is in it, as it may hold passwords.
+        file.set_permissions(permissions)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    });
+    let replaced = written.and_then(|()| fs::rename(&temp, path));
+
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+
+    replaced
+}
 
 /// What `CONFIG INFO` says of the setting `name`.
 fn describe(name: &str, kind: Kind, fixed: bool) -> Reply {
@@ -148,6 +193,80 @@ fn asked(patterns: &[Bytes], name: &str) -> bool {
 }
 
 impl Store {
+    /// Applies a setting as `CONFIG SET` does. False if there is no such
+    /// setting, or it cannot take the value.
+    pub fn configure(&mut self, name: &str, value: &str) -> bool {
+        let change = self.change(&name.to_ascii_lowercase(), value);
+        change.map(|change| change(self)).is_some()
+    }
+
+    /// Lets `CONFIG REWRITE` write to `path`. To be called once all the settings
+    /// of the start are in place.
+    pub fn use_config_file(&mut self, path: PathBuf) {
+        let written = self.settings();
+        self.config_file = Some(ConfigFile { path, written });
+    }
+
+    /// What `CONFIG REWRITE` keeps track of.
+    fn settings(&self) -> Vec<Setting> {
+        let mut out: Vec<Setting> = self
+            .parameters()
+            .into_iter()
+            // The same settings under their other names.
+            .filter(|(name, ..)| ALIASES.iter().all(|(_, other)| other != name))
+            .map(|(name, _, value)| (name, vec![value]))
+            .collect();
+        let password = self.config.password.clone().unwrap_or_default();
+        out.push(("requirepass", vec![password]));
+
+        // A group chooses its primary itself.
+        if self.group.is_none() {
+            let primary = self.primary.iter();
+            let primary = primary.flat_map(|(host, port)| [host.clone(), port.to_string()]);
+            out.push(("replicaof", primary.collect()));
+        }
+
+        out
+    }
+
+    /// Writes what has changed since the start, or the last time, to the file.
+    fn rewrite_config(&mut self) -> Reply {
+        let now = self.settings();
+        let Some(file) = &mut self.config_file else {
+            return error("ERR The server is running without a config file");
+        };
+        let changes: Vec<Change> = now
+            .iter()
+            .filter(|setting| !file.written.contains(setting))
+            .map(|(name, values)| {
+                let other = SAME_IN_FILE.iter().find(|(first, _)| first == name);
+                let names = [Some(*name), other.map(|(_, other)| *other)];
+                let line = (!values.is_empty()).then(|| {
+                    let words = values.iter().map(|v| config_file::quote(v));
+                    format!("{name} {}", words.collect::<Vec<_>>().join(" "))
+                });
+
+                Change {
+                    names: names.into_iter().flatten().collect(),
+                    line,
+                }
+            })
+            .collect();
+
+        if !changes.is_empty() {
+            let written = fs::read_to_string(&file.path)
+                .and_then(|text| replace(&file.path, &config_file::rewrite(&text, &changes)));
+
+            if let Err(e) = written {
+                return error(format!("ERR Rewriting config file: {e}"));
+            }
+
+            file.written = now;
+        }
+
+        Reply::ok()
+    }
+
     fn parameters(&self) -> Vec<(&'static str, Kind, String)> {
         let c = &self.config;
         let mut out = vec![
@@ -301,7 +420,7 @@ impl Store {
     }
 
     /// Checks one setting, returning what applies it.
-    fn change(&self, name: &str, value: &str) -> Option<Change> {
+    fn change(&self, name: &str, value: &str) -> Option<Apply> {
         let number = || value.parse::<u64>().ok();
         let has_aof = self.aof.is_some();
         Some(match name {
@@ -543,6 +662,7 @@ impl Store {
                 changes.into_iter().for_each(|change| change(self));
                 Reply::ok()
             }
+            (b"REWRITE", []) => self.rewrite_config(),
             (b"RESETSTAT", []) => {
                 self.stats.reset();
 
@@ -553,7 +673,7 @@ impl Store {
 
                 Reply::ok()
             }
-            _ => error("ERR CONFIG takes GET, SET, INFO or RESETSTAT"),
+            _ => error("ERR CONFIG takes GET, SET, INFO, REWRITE or RESETSTAT"),
         }
     }
 }

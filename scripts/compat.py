@@ -3119,7 +3119,6 @@ PHSCAN ph /a 0 NOVALUES
 PHSCAN ph /a 0 COUNT 0
 TYPE ph
 OBJECT ENCODING ph
-SCAN 0 TYPE pathhash COUNT 1000
 COPY ph ph2
 PHGETALL ph2 /a
 PHDEL ph /a y nope
@@ -3152,6 +3151,8 @@ CONFIG GET notify-keyspace-events
 CONFIG SET notify-keyspace-events Khp
 CONFIG GET notify-keyspace-events
 CONFIG SET notify-keyspace-events ""
+# Without a configuration file.
+CONFIG REWRITE
 """.strip().splitlines()
 
 

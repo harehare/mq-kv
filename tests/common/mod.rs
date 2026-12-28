@@ -4,6 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -145,7 +146,12 @@ impl Client {
 
     /// Sends a command without waiting for its reply.
     pub fn send(&mut self, command: &str) {
-        let args: Vec<Vec<u8>> = command.split(' ').map(|a| a.as_bytes().to_vec()).collect();
+        self.send_args(&command.split(' ').collect::<Vec<_>>());
+    }
+
+    /// Sends a command whose arguments may have spaces.
+    pub fn send_args(&mut self, args: &[&str]) {
+        let args: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
         let mut out = Vec::new();
         mq_kv::resp::encode_command(&args, &mut out);
         self.0.get_mut().write_all(&out).unwrap();
@@ -177,4 +183,23 @@ impl Client {
         let mut rest = Vec::new();
         self.0.read_to_end(&mut rest).is_ok()
     }
+}
+
+/// Starts the program on a free port, after `args`, and waits until it serves.
+pub fn program(args: &[&str]) -> (Child, Client) {
+    let addr = free_addr();
+    let mut child = {
+        let _alone = starting();
+        Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+            .args(args)
+            .arg(addr.to_string())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains("listening on")));
+    // The rest is still read, so that writing it cannot fail.
+    std::thread::spawn(move || lines.for_each(drop));
+    (child, Client::new(addr))
 }

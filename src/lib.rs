@@ -9,6 +9,7 @@ pub mod aof;
 pub mod backup;
 pub mod collections;
 pub mod command;
+pub mod config_file;
 pub mod db;
 pub mod dict;
 #[allow(unsafe_code)]

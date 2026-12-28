@@ -1,0 +1,111 @@
+//! Starting from a configuration file, and writing back to it.
+
+mod common;
+
+use std::process::{Command, Output};
+
+use common::{program, temp};
+
+#[test]
+fn the_file_sets_up_the_server_and_takes_what_changed() {
+    let dir = temp("config-file");
+    let file = dir.join("mq-kv.conf");
+    let log = dir.join("with space.aof");
+    let text = format!(
+        "# ours\naof \"{}\"\nMaxMemory 100mb\ntimeout 30\nhotkeys-top-k 7\nrequirepass 'a b'\n",
+        log.display()
+    );
+    std::fs::write(&file, &text).unwrap();
+    let file_arg = file.to_str().unwrap();
+
+    // What is given after the file wins.
+    let (mut child, mut client) = program(&[file_arg, "--timeout", "60"]);
+    assert!(client.run("PING").starts_with("-NOAUTH"));
+    client.send_args(&["AUTH", "a b"]);
+    assert_eq!(client.read(), "+OK");
+    assert_eq!(client.run("CONFIG GET maxmemory"), "[maxmemory 104857600]");
+    assert_eq!(client.run("CONFIG GET timeout"), "[timeout 60]");
+    assert_eq!(client.run("CONFIG GET hotkeys-top-k"), "[hotkeys-top-k 7]");
+    assert_eq!(client.run("SET k v"), "+OK");
+
+    // Nothing has changed, so nothing is written.
+    assert_eq!(client.run("CONFIG REWRITE"), "+OK");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+    for command in [
+        "CONFIG SET maxmemory 200mb",
+        "CONFIG SET requirepass new#pass",
+        "CONFIG SET slowlog-max-len 5",
+        "CONFIG SET notify-keyspace-events KEA",
+        "REPLICAOF 127.0.0.1 1",
+        "CONFIG REWRITE",
+    ] {
+        assert_eq!(client.run(command), "+OK", "{command}");
+    }
+
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.starts_with("# ours\naof "), "{written}");
+    assert!(
+        written.contains("\nmaxmemory 209715200\ntimeout 30\n"),
+        "{written}"
+    );
+    assert!(
+        written.contains("\nrequirepass \"new#pass\"\n"),
+        "{written}"
+    );
+    assert!(written.contains("\nreplicaof 127.0.0.1 1\n"), "{written}");
+
+    // Changed back, and the line goes.
+    assert_eq!(client.run("REPLICAOF NO ONE"), "+OK");
+    assert_eq!(client.run("CONFIG REWRITE"), "+OK");
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("replicaof")
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let (mut child, mut client) = program(&[file_arg]);
+    assert_eq!(client.run("AUTH new#pass"), "+OK");
+    assert_eq!(client.run("GET k"), "v");
+    assert_eq!(client.run("CONFIG GET maxmemory"), "[maxmemory 209715200]");
+    assert_eq!(
+        client.run("CONFIG GET slowlog-max-len"),
+        "[slowlog-max-len 5]"
+    );
+    assert_eq!(
+        client.run("CONFIG GET notify-keyspace-events"),
+        "[notify-keyspace-events AKE]"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_wrong_line_stops_the_start_and_is_pointed_at() {
+    let dir = temp("config-file-wrong");
+    let file = dir.join("bad.conf");
+
+    for (line, said) in [
+        ("nosuch 1", "cannot set 'nosuch'"),
+        ("maxmemory lots", "line 2"),
+        ("maxmemory 1 2", "line 2"),
+        ("requirepass \"open", "unbalanced quotes"),
+        ("check-aof x", "line 2"),
+        ("maxclients many", "line 2"),
+    ] {
+        std::fs::write(&file, format!("# first\n{line}\n")).unwrap();
+        let Output { status, stderr, .. } = Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+            .arg(&file)
+            .arg("127.0.0.1:0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert!(!status.success(), "{line}");
+        assert!(stderr.contains(said), "{line}: {stderr}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -75,6 +75,7 @@ CONFIG GET parameter... # Tells the settings that match the patterns.
 CONFIG HELP # Lists the subcommands.
 CONFIG INFO pattern... # Tells what the settings that match the patterns take.
 CONFIG RESETSTAT # Starts the statistics over.
+CONFIG REWRITE # Writes the settings that changed to the configuration file.
 CONFIG SET {parameter value}... # Changes settings, all of them or none.
 INFO [section]... # Tells about the server and its statistics.
 TIME # Tells the server's time.
