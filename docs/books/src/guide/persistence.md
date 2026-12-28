@@ -11,6 +11,10 @@ leave where the length of the file reached the disk and what was written did not
 damaged anywhere else is refused, with the byte where it goes wrong: a server never starts
 with part of the data and throws away the rest. See [below](#a-damaged-file) for what to do then.
 
+On a server with replicas, or in a group, `always` also writes into the file how far the data
+goes, so that the one wait for the disk makes both last. A version of mq-kv from before this
+cannot read such a file.
+
 Checksums are written between the commands, every 4 KB and a second after the last change, so
 that a value that was damaged is noticed on start too. What was written in the last second before
 a crash has none yet. Files without checksums are read as before, and get them with the first

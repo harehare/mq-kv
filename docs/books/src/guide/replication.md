@@ -56,8 +56,9 @@ keep running meanwhile and replies keep their order. These are `mq-kv`'s own opt
   - you compare enough replicas to include one that has them: with R replicas and
     `--sync-replicas N`, at least R - N + 1;
   - a replica restarted since the primary was lost is counted only if it has an AOF. It
-    keeps its offset beside it, in `<aof>.position`; without one it reports 0. A power cut
-    with `--appendfsync` other than `always` can leave that offset ahead of the data.
+    keeps its offset in the AOF under `--appendfsync always`, and beside it, in
+    `<aof>.position`; without either it reports 0. A power cut with `--appendfsync` other
+    than `always` can leave that offset ahead of the data.
 - Replicas apply a write before the primary knows, so reading from them can see it early.
 - Pub/Sub messages and keyspace notifications are not held, nor is the nil a blocked
   command gets on timing out.

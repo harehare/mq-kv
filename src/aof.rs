@@ -24,7 +24,7 @@ pub use rewrite::{snapshot, write_entry};
 
 use crate::command::table::{self, Command, TransactionCmd};
 use crate::command::{self, Log, Logged};
-use crate::db::Databases;
+use crate::db::{Bytes, Databases};
 use crate::resp::{self, Reply};
 use crate::writer::FileWriter;
 
@@ -85,6 +85,10 @@ impl Default for AutoRewrite {
 /// Wait after a failed rewrite before trying again unasked.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// Stands before how far the data went once what is before it was written, like
+/// the name of a command.
+const POSITION: &[u8] = b"POSITION";
+
 /// How far the data goes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Position {
@@ -96,6 +100,29 @@ pub struct Position {
     pub history: HistoryId,
     /// The size of the file that holds just this much.
     pub size: u64,
+}
+
+impl Position {
+    /// As it stands in the log itself, where its own place says how much holds it.
+    fn encode(&self, out: &mut Vec<u8>) {
+        let numbers = [self.term.get(), self.offset.get(), self.history.get()];
+        let mut args = vec![POSITION.to_vec()];
+        args.extend(numbers.map(|n| n.to_string().into_bytes()));
+        crate::resp::encode_command(&args, out);
+    }
+
+    fn parse(args: &[Bytes]) -> Option<Self> {
+        let [term, offset, history] = args else {
+            return None;
+        };
+        let text = |arg: &Bytes| std::str::from_utf8(arg).ok()?.parse().ok();
+        Some(Self {
+            term: Term::new(text(term)?),
+            offset: Offset::new(text(offset)?),
+            history: HistoryId::new(text(history)?),
+            size: 0,
+        })
+    }
 }
 
 struct Rewriting {
@@ -111,6 +138,10 @@ struct Rewriting {
 pub struct Aof {
     path: PathBuf,
     position_file: Option<File>,
+    /// The last position in the log.
+    marked: Option<Position>,
+    /// Of the position file when it was last synced.
+    filed: Option<(Term, HistoryId)>,
     /// Shared with the syncing thread, which must follow a rewrite.
     file: Arc<Mutex<Arc<File>>>,
     /// Held for as long as the AOF is open; the AOF itself gets replaced.
@@ -233,6 +264,8 @@ struct Commands<'a, R> {
     copy: Option<&'a mut dyn Write>,
     /// How many were read, without the checksums.
     read: u64,
+    /// The last position read, which is not counted either.
+    position: Option<Position>,
 }
 
 impl<'a, R: Read> Commands<'a, R> {
@@ -249,6 +282,7 @@ impl<'a, R: Read> Commands<'a, R> {
             lenient: false,
             copy: None,
             read: 0,
+            position: None,
         }
     }
 
@@ -288,6 +322,13 @@ impl<'a, R: Read> Commands<'a, R> {
                         && name == checksum::NAME
                     {
                         self.check(told)?;
+                        continue;
+                    }
+
+                    if logged.args[0] == POSITION {
+                        let position = Position::parse(&logged.args[1..])
+                            .ok_or_else(|| corrupt("bad position", self.last_offset()))?;
+                        self.position = Some(position);
                         continue;
                     }
 
@@ -381,7 +422,7 @@ impl<'a, R: Read> Commands<'a, R> {
                 return false;
             };
             let Some(spec) = table::lookup(&logged.args[0]) else {
-                return logged.args[0] == checksum::NAME;
+                return logged.args[0] == checksum::NAME || logged.args[0] == POSITION;
             };
             // Those in a payload of `RESTORE`, which may be what is cut short,
             // name an empty key.
@@ -413,13 +454,14 @@ impl<'a, R: Read> Commands<'a, R> {
     }
 }
 
-/// Applies `log` to `dbs`, returning the length of its whole commands, the checksum
-/// of that much, and
-/// transactions.
+/// Applies all of `log` to `dbs`, as `replay_from` does.
+#[cfg(test)]
 fn replay(dbs: &mut Databases, log: impl Read) -> io::Result<(u64, Checksum)> {
     replay_from(dbs, &mut Commands::new(log))
 }
 
+/// Applies what `commands` reads to `dbs`, returning the length of its whole
+/// commands and transactions, and the checksum of that much.
 fn replay_from<R: Read>(
     dbs: &mut Databases,
     commands: &mut Commands<R>,
@@ -516,10 +558,12 @@ impl Aof {
             _ => {}
         }
 
-        let (good, sum) = replay(dbs, &file).map_err(|e| {
+        let mut commands = Commands::new(&file);
+        let (good, sum) = replay_from(dbs, &mut commands).map_err(|e| {
             let help = "Look at it with --check-aof FILE, which can also mend it";
             io::Error::new(e.kind(), format!("{e}. {help}"))
         })?;
+        let marked = commands.position;
         let length = file.metadata()?.len();
 
         if good < length {
@@ -537,6 +581,8 @@ impl Aof {
         let mut aof = Self {
             path,
             position_file: None,
+            marked,
+            filed: None,
             file: Arc::new(Mutex::new(Arc::new(file))),
             _lock: lock,
             policy,
@@ -579,10 +625,33 @@ impl Aof {
         })
     }
 
-    /// Keeps how far the data goes. To be called
+    /// The position that the log itself ends with, as far as it has any.
+    pub fn logged_position(&self) -> Option<Position> {
+        self.marked
+    }
+
+    /// Puts `position` after the commands about to be written, so that under
+    /// `always` the one sync makes both last. Without replicas nothing is counted,
+    /// which is said once if something was before.
+    pub fn mark(&mut self, position: Position) {
+        let counted = |p: Position| p.offset != Offset::default();
+        let due = if counted(position) {
+            self.policy == Fsync::Always
+        } else {
+            self.marked.is_some_and(counted)
+        };
+
+        if due && !self.pending.is_empty() {
+            position.encode(&mut self.pending);
+            self.marked = Some(position);
+        }
+    }
+
+    /// Keeps how far the data goes beside the log too. To be called
     /// once the commands up to it are written, so that it never says more than
-    /// the file holds. Synced only under `always`: otherwise a power cut may
-    /// leave it ahead of the file.
+    /// the file holds. Under `always` the log says it for what has commands, so
+    /// this is synced only for a term or a history that began without any.
+    /// Otherwise a power cut may leave it ahead of the file.
     pub fn save_position(&mut self, position: Position) -> io::Result<()> {
         let file = match &mut self.position_file {
             Some(file) => file,
@@ -599,8 +668,12 @@ impl Aof {
         let line = format!("{term:020} {offset:020} {history:020} {size:020}\n");
         file.write_all(line.as_bytes())?;
 
-        if self.policy == Fsync::Always {
+        let began = Some((term, history));
+        let marked = self.marked.map(|m| (m.term, m.history));
+
+        if self.policy == Fsync::Always && marked != began && self.filed != began {
             file.sync_data()?;
+            self.filed = began;
         }
 
         Ok(())
@@ -879,6 +952,12 @@ impl Aof {
             return Ok(());
         };
         let mut since = since.unwrap_or_default();
+
+        // What was rewritten holds only data.
+        if let Some(position) = self.marked {
+            position.encode(&mut since);
+        }
+
         sum.add(&since);
         sum.seal(&mut since);
         let temp = sibling(&self.path, ".rewrite");

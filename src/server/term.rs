@@ -59,18 +59,19 @@ impl Store {
         }
     }
 
-    /// Writes down how far the data goes, once the AOF holds that much. Until
-    /// then a restart claims less than there is, never more.
-    pub(super) fn save_position(&mut self) -> io::Result<()> {
-        let position = match (self.data_position(), &self.backlog, &self.aof) {
-            ((term, offset), Some(backlog), Some(aof)) => Position {
+    /// How far the data goes now, without the size of the file that holds it.
+    pub(super) fn reached(&self) -> Position {
+        let (term, offset) = self.data_position();
+
+        match &self.backlog {
+            Some(backlog) => Position {
                 term,
                 offset,
                 history: backlog.id(),
-                size: aof.size(),
+                size: 0,
             },
             // Counts nothing without replicas, so it could mislead later.
-            ((term, offset), ..) => Position {
+            None => Position {
                 term,
                 offset: if self.group.is_none() && !self.is_replica() {
                     Offset::default()
@@ -79,7 +80,19 @@ impl Store {
                 },
                 ..Position::default()
             },
-        };
+        }
+    }
+
+    /// Writes down how far the data goes, once the AOF holds that much. Until
+    /// then a restart claims less than there is, never more.
+    pub(super) fn save_position(&mut self) -> io::Result<()> {
+        let mut position = self.reached();
+
+        if self.backlog.is_some()
+            && let Some(aof) = &self.aof
+        {
+            position.size = aof.size();
+        }
 
         if position != self.saved
             && let Some(aof) = &mut self.aof

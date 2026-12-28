@@ -343,8 +343,15 @@ impl Store {
 
     /// Logs to `aof` from now on, taking up what an earlier run kept beside it.
     pub fn set_aof(&mut self, aof: Aof) {
-        if let Some(position) = aof.saved_position() {
-            self.saved = position;
+        let filed = aof.saved_position();
+        self.saved = filed.unwrap_or_default();
+        // Either may be behind the other, and the file is the fresher one if not.
+        let newest = [aof.logged_position(), filed]
+            .into_iter()
+            .flatten()
+            .max_by_key(|p| (p.term, p.offset));
+
+        if let Some(position) = newest {
             self.held = position.offset;
             self.terms.data = position.term;
             self.terms.heard = position.term;
@@ -503,7 +510,15 @@ impl Store {
     }
 
     fn commit(&mut self) -> io::Result<()> {
-        self.aof.as_mut().map_or(Ok(()), Aof::commit)?;
+        if self.aof.is_some() {
+            let position = self.reached();
+
+            if let Some(aof) = &mut self.aof {
+                aof.mark(position);
+                aof.commit()?;
+            }
+        }
+
         self.save_position()
     }
 

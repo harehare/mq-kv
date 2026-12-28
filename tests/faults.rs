@@ -234,6 +234,66 @@ fn a_replica_restarted_without_its_primary_still_reports_how_far_it_got() {
 }
 
 #[test]
+fn the_log_itself_says_how_far_it_goes() {
+    // Under `always` the position beside it is not synced, so a power cut may
+    // leave an older one, or none.
+    let dir = temp("position-in-log");
+    let (mut p, mut r) = (Node::new(&dir, "p"), Node::new(&dir, "r"));
+
+    for node in [&mut p, &mut r] {
+        node.options
+            .extend(["--appendfsync", "always"].map(String::from));
+    }
+
+    p.start(None);
+    r.start(Some(p.addr));
+    r.up();
+    write(&p, "k", 20);
+    let had = r.offset();
+    write(&p, "last", 1);
+    wait_until(|| r.offset() > had);
+    let had = r.offset();
+    p.kill();
+    r.kill();
+
+    let mut position = r.aof.clone().into_os_string();
+    position.push(".position");
+
+    let report = mq_kv::aof::check(&r.aof).unwrap();
+    assert!(report.damage.is_none(), "{report}");
+
+    // A rewrite, which holds only data, is given it again.
+    r.start(Some(p.addr));
+    assert_eq!(
+        r.client().run("BGREWRITEAOF"),
+        "+Background append only file rewriting started"
+    );
+    wait_until(|| {
+        let info = r.client().run("INFO persistence");
+        info.contains("aof_rewrite_in_progress:0")
+    });
+    r.kill();
+
+    // Lost, and then as it was some writes ago.
+    for stale in [
+        None,
+        Some(format!("{:020} {:020} {:020} {:020}\n", 0, 1, 0, 1)),
+    ] {
+        match stale {
+            Some(line) => std::fs::write(&position, line).unwrap(),
+            None => std::fs::remove_file(&position).unwrap(),
+        }
+
+        r.start(Some(p.addr));
+        // All but what changes no data at the end, such as a `PING`.
+        assert!(r.offset() + 200 >= had, "{} after {had}", r.offset());
+        r.kill();
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_replaced_primary_takes_no_more_writes() {
     let dir = temp("replaced");
     let (mut p, mut a, mut b) = (
