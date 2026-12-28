@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
 
+use super::note::Note;
 use super::{Answer, Cluster, error};
-use crate::address::Address;
-use crate::cluster::View;
+use crate::cluster::{Member, NodeId, View};
+use crate::position::{Epoch, Offset};
 use crate::replication;
 use crate::resp::Reply;
 use crate::server::Store;
@@ -17,17 +18,17 @@ use crate::slot::SLOTS;
 #[derive(Default)]
 pub(super) struct Health {
     /// When each member last answered or asked, by id.
-    pub heard: HashMap<String, Instant>,
+    pub heard: HashMap<NodeId, Instant>,
     /// Since when each is waited for: its last word, or when it was learned of.
-    since: HashMap<String, Instant>,
+    since: HashMap<NodeId, Instant>,
     /// Who else says a member is out of reach, and when it last said so.
-    reports: HashMap<String, HashMap<String, Instant>>,
+    reports: HashMap<NodeId, HashMap<NodeId, Instant>>,
     /// Those that a majority of the voters cannot reach.
-    pub failed: HashSet<String>,
+    pub failed: HashSet<NodeId>,
     /// How far the data of each member goes, as it last said.
-    pub offsets: HashMap<String, u64>,
+    pub offsets: HashMap<NodeId, Offset>,
     /// When a replica of each primary last had this server's vote.
-    voted_for: HashMap<String, Instant>,
+    voted_for: HashMap<NodeId, Instant>,
     election: Option<Election>,
     /// Keys are refused: not every slot is served by a member that is there, or
     /// this server is cut off from most of those that serve.
@@ -51,8 +52,8 @@ struct Election {
     /// When to ask for votes.
     at: Instant,
     /// The epoch asked for, once asked.
-    epoch: Option<u64>,
-    votes: HashSet<String>,
+    epoch: Option<Epoch>,
+    votes: HashSet<NodeId>,
 }
 
 fn majority(voters: usize) -> usize {
@@ -82,36 +83,38 @@ impl Health {
     }
 
     /// Takes in a member's word, which also says it is there.
-    pub fn hear_from(&mut self, id: &str) {
+    pub fn hear_from(&mut self, id: NodeId) {
         let now = Instant::now();
-        self.heard.insert(id.to_string(), now);
-        self.since.insert(id.to_string(), now);
+        self.heard.insert(id, now);
+        self.since.insert(id, now);
     }
 
-    /// Takes in what `sender` adds to the records: how far its data goes, and
-    /// which members it cannot reach.
-    pub fn take_note(&mut self, sender: &str, note: &str) {
-        if let Some(offset) = note.strip_prefix("offset ") {
-            if let Ok(offset) = offset.parse() {
-                self.offsets.insert(sender.to_string(), offset);
+    /// Takes in what `sender` adds to the records.
+    pub fn take_note(&mut self, sender: NodeId, note: Note) {
+        match note {
+            Note::Offset(offset) => {
+                self.offsets.insert(sender, offset);
             }
-        } else if let Some(ids) = note.strip_prefix("failing") {
-            // What it no longer lists, it reaches again.
-            self.reports.values_mut().for_each(|by| {
-                by.remove(sender);
-            });
+            Note::Failing(ids) => {
+                // What it no longer lists, it reaches again.
+                self.reports.values_mut().for_each(|by| {
+                    by.remove(&sender);
+                });
 
-            for id in ids.split_whitespace() {
-                let by = self.reports.entry(id.to_string()).or_default();
-                by.insert(sender.to_string(), Instant::now());
+                for id in ids {
+                    let by = self.reports.entry(id).or_default();
+                    by.insert(sender, Instant::now());
+                }
             }
+            // Only a replica of the sender has a use for these.
+            Note::Moving(_) => {}
         }
     }
 
     /// Whether this server itself has waited too long for `id`.
-    pub fn suspects(&self, id: &str, timeout: Duration) -> bool {
+    pub fn suspects(&self, id: NodeId, timeout: Duration) -> bool {
         self.since
-            .get(id)
+            .get(&id)
             .is_some_and(|since| since.elapsed() > timeout)
     }
 
@@ -120,26 +123,26 @@ impl Health {
         let now = Instant::now();
 
         for id in view.others.keys() {
-            self.since.entry(id.clone()).or_insert(now);
+            self.since.entry(*id).or_insert(now);
         }
 
         self.since.retain(|id, _| view.others.contains_key(id));
-        self.reports.retain(|id, _| view.member(id).is_some());
-        let voters: HashSet<&str> = view.voters().collect();
+        self.reports.retain(|&id, _| view.member(id).is_some());
+        let voters: HashSet<NodeId> = view.voters().collect();
         let needed = majority(voters.len());
-        let failed: HashSet<String> = view
+        let failed: HashSet<NodeId> = view
             .others
             .keys()
-            .filter(|id| self.suspects(id, timeout))
+            .filter(|&&id| self.suspects(id, timeout))
             .filter(|id| {
-                let others = self.reports.get(*id).into_iter().flatten();
+                let others = self.reports.get(id).into_iter().flatten();
                 let agreeing = others
-                    .filter(|(by, at)| voters.contains(by.as_str()) && at.elapsed() <= timeout * 2)
+                    .filter(|(by, at)| voters.contains(by) && at.elapsed() <= timeout * 2)
                     .count();
-                let mine = usize::from(voters.contains(view.me.id.as_str()));
+                let mine = usize::from(voters.contains(&view.me.id));
                 agreeing + mine >= needed
             })
-            .cloned()
+            .copied()
             .collect();
 
         for id in failed.difference(&self.failed) {
@@ -148,17 +151,21 @@ impl Health {
 
         self.failed = failed;
         let reached = voters.iter().filter(|&&id| {
-            id == view.me.id || self.heard.get(id).is_some_and(|at| at.elapsed() <= timeout)
+            id == view.me.id
+                || self
+                    .heard
+                    .get(&id)
+                    .is_some_and(|at| at.elapsed() <= timeout)
         });
         let cut_off = reached.count() < needed;
 
         // Only one that would take writes has to wait.
-        if cut_off && voters.contains(view.me.id.as_str()) {
+        if cut_off && voters.contains(&view.me.id) {
             self.rejoined_at = Some(now + timeout.min(REJOIN));
         }
 
         self.down = view.assigned() < SLOTS
-            || voters.iter().any(|&id| self.failed.contains(id))
+            || voters.iter().any(|id| self.failed.contains(id))
             || cut_off
             || self.rejoined_at.is_some_and(|at| now < at);
     }
@@ -167,7 +174,7 @@ impl Health {
 impl Store {
     /// Stands for the primary of this replica if it has failed.
     pub(super) fn elect(&mut self) {
-        let offset = self.data_position().1.get();
+        let offset = self.data_position().1;
         // Only one that holds the data may take over.
         let holds_data = self.backlog.is_some();
         let Some(cluster) = &mut self.cluster else {
@@ -175,10 +182,10 @@ impl Store {
         };
         let pause = cluster.round();
         let view = &mut cluster.view;
-        let lost = view.me.primary.clone().filter(|primary| {
+        let lost = view.me.primary.filter(|&primary| {
             holds_data
-                && view.copied.as_ref() == Some(&view.me.shard)
-                && cluster.health.failed.contains(primary)
+                && view.copied == Some(view.me.shard)
+                && cluster.health.failed.contains(&primary)
                 && !view.served(primary).is_empty()
         });
         let Some(primary) = lost else {
@@ -190,8 +197,9 @@ impl Store {
         let now = Instant::now();
         let election = cluster.health.election.get_or_insert_with(|| {
             // Those with more of the data go first.
-            let ahead = view.replicas(&primary).filter(|m| {
-                let theirs = cluster.health.offsets.get(&m.id).copied().unwrap_or(0);
+            let ahead = view.replicas(primary).filter(|m| {
+                let theirs = cluster.health.offsets.get(&m.id).copied();
+                let theirs = theirs.unwrap_or_default();
                 m.id != view.me.id && (theirs, &view.me.id) > (offset, &m.id)
             });
             let rank = u32::try_from(ahead.count()).unwrap_or(u32::MAX);
@@ -216,7 +224,7 @@ impl Store {
             return;
         }
 
-        view.current_epoch = view.current_epoch.saturating_add(1);
+        view.current_epoch = view.current_epoch.next();
         view.voted = view.current_epoch;
         election.epoch = Some(view.current_epoch);
         cluster.dirty = true;
@@ -224,14 +232,17 @@ impl Store {
             "CLUSTER",
             "VOTE-REQUEST",
             &view.current_epoch.to_string(),
-            &view.me.id,
-            &primary,
+            &view.me.id.to_string(),
+            &primary.to_string(),
         ]
         .map(|word| word.as_bytes().to_vec())
         .to_vec();
 
-        for voter in view.voters().filter_map(|id| view.others.get(id)) {
-            let (id, address) = (voter.id.clone(), Address::new(&voter.ip, voter.port));
+        for voter in view.voters().filter_map(|id| view.others.get(&id)) {
+            let Some(address) = voter.address() else {
+                continue;
+            };
+            let id = voter.id;
             let (question, answer_to) = (question.clone(), cluster.answer_to.clone());
             let credentials = self.config.primary.clone();
 
@@ -254,7 +265,7 @@ impl Store {
     }
 
     /// Counts a vote for this replica, which takes over once it has most.
-    pub(super) fn count_vote(&mut self, from: String, granted: bool, epoch: u64) {
+    pub(super) fn count_vote(&mut self, from: NodeId, granted: bool, epoch: Epoch) {
         let Some(cluster) = &mut self.cluster else {
             return;
         };
@@ -294,12 +305,12 @@ impl Store {
     }
 
     /// Answers a replica of a failed primary that asks to take over.
-    pub(super) fn cluster_vote(&mut self, epoch: &[u8], candidate: &[u8], primary: &[u8]) -> Reply {
-        let Some(epoch) = super::number::<u64>(epoch) else {
-            return error("ERR invalid epoch");
-        };
-        let candidate = String::from_utf8_lossy(candidate).into_owned();
-        let primary = String::from_utf8_lossy(primary).into_owned();
+    pub(super) fn cluster_vote(
+        &mut self,
+        epoch: Epoch,
+        candidate: NodeId,
+        primary: NodeId,
+    ) -> Reply {
         let Some(cluster) = &mut self.cluster else {
             return error("ERR This instance has cluster support disabled");
         };
@@ -309,8 +320,8 @@ impl Store {
             .voted_for
             .get(&primary)
             .is_some_and(|at| at.elapsed() < cluster.timeout * 2);
-        let grant = view.me.primary.is_none()
-            && !view.served(&view.me.id).is_empty()
+        let grant = !view.me.is_replica()
+            && !view.served(view.me.id).is_empty()
             && epoch >= view.current_epoch
             && epoch > view.voted
             && !recently
@@ -318,7 +329,7 @@ impl Store {
             && view
                 .others
                 .get(&candidate)
-                .is_some_and(|m| m.primary.as_ref() == Some(&primary));
+                .is_some_and(|m| m.primary == Some(primary));
         let mut word = "no";
 
         if grant {
@@ -358,19 +369,18 @@ impl Store {
             cluster.dirty = true;
         }
 
-        let Some(primary) = &view.me.primary else {
+        let Some(primary) = view.me.primary else {
             if self.primary.is_some() {
                 self.promote();
             }
 
             return;
         };
-        let address = view.others.get(primary).filter(|m| !m.ip.is_empty());
-        let address = address.map(|m| Address::new(&m.ip, m.port));
+        let address = view.others.get(&primary).and_then(Member::address);
 
         if address.is_some() && address == copying {
-            if view.copied.as_ref() != Some(&view.me.shard) {
-                view.copied = Some(view.me.shard.clone());
+            if view.copied != Some(view.me.shard) {
+                view.copied = Some(view.me.shard);
                 cluster.dirty = true;
             }
 
@@ -389,30 +399,15 @@ impl Store {
         }
     }
 
-    /// How far the data goes and who is out of reach, to be told with the records.
+    /// What only this server can say, to be told with the records.
     pub(super) fn notes(&self, cluster: &Cluster) -> [Vec<u8>; 3] {
-        let health = &cluster.health;
-        let mut failing = String::from("failing");
-
-        for id in cluster.view.others.keys() {
-            if health.suspects(id, cluster.timeout) {
-                failing.push(' ');
-                failing.push_str(id);
-            }
-        }
-
-        let offset = format!("offset {}", self.data_position().1);
-        let mut moving = String::from("moving");
-
-        for (&slot, way) in &cluster.view.moving {
-            moving.push(' ');
-            moving.push_str(&way.text(slot));
-        }
-
-        [
-            offset.into_bytes(),
-            failing.into_bytes(),
-            moving.into_bytes(),
-        ]
+        let others = cluster.view.others.keys().copied();
+        let failing = others.filter(|&id| cluster.health.suspects(id, cluster.timeout));
+        let notes = [
+            Note::Offset(self.data_position().1),
+            Note::Failing(failing.collect()),
+            Note::Moving(cluster.view.moving.clone()),
+        ];
+        notes.map(|note| note.to_string().into_bytes())
     }
 }

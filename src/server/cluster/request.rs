@@ -2,6 +2,8 @@
 
 use super::migration::SlotState;
 use super::{error, named_slots, number, slot_of, unknown};
+use crate::cluster::{NodeId, NotAnId};
+use crate::position::Epoch;
 use crate::{db::Bytes, resp::Reply, slot::Slot};
 use std::net::IpAddr;
 
@@ -38,24 +40,33 @@ pub(super) enum Request<'a> {
     Nodes,
     Slots,
     Shards,
-    Replicas(&'a [u8]),
-    Replicate(String),
+    Replicas(NodeId),
+    Replicate(NodeId),
     SetSlot(Slot, SlotState),
     AskVote {
-        epoch: &'a [u8],
-        candidate: &'a [u8],
-        primary: &'a [u8],
+        epoch: Epoch,
+        candidate: NodeId,
+        primary: NodeId,
     },
     CountKeys(Slot),
     GetKeys(Slot, usize),
     Meet(IpAddr, u16),
-    Forget(String),
+    Forget(NodeId),
     Reset(Reset),
     ChangeSlots(SlotChange, Vec<Slot>),
     FlushSlots,
-    SetConfigEpoch(u64),
+    SetConfigEpoch(Epoch),
     BumpEpoch,
     SaveConfig,
+}
+
+fn node_id(raw: &[u8]) -> Result<NodeId, NotAnId> {
+    std::str::from_utf8(raw).map_err(|_| NotAnId)?.parse()
+}
+
+/// One that is not even an id is unknown, told of as `why` says.
+fn known_id(raw: &[u8], why: &str) -> Result<NodeId, Reply> {
+    node_id(raw).map_err(|_| error(format!("{why} {}", String::from_utf8_lossy(raw))))
 }
 
 impl<'a> Request<'a> {
@@ -76,25 +87,30 @@ impl<'a> Request<'a> {
             ("NODES", []) => Self::Nodes,
             ("SLOTS", []) => Self::Slots,
             ("SHARDS", []) => Self::Shards,
-            ("REPLICAS" | "SLAVES", [id]) => Self::Replicas(id),
+            ("REPLICAS" | "SLAVES", [id]) => {
+                Self::Replicas(node_id(id).map_err(|_| error("ERR Unknown node"))?)
+            }
             ("SETSLOT", [slot, state, id @ ..]) => {
                 let slot = slot_of(slot)?;
-                let named = |id: &Bytes| String::from_utf8_lossy(id).into_owned();
+                let named = |id| known_id(id, "ERR I don't know about node");
                 let state = match (state.to_ascii_uppercase().as_slice(), id) {
-                    (b"IMPORTING", [id]) => SlotState::Importing(named(id)),
-                    (b"MIGRATING", [id]) => SlotState::Migrating(named(id)),
-                    (b"NODE", [id]) => SlotState::Node(named(id)),
+                    (b"IMPORTING", [id]) => SlotState::Importing(named(id)?),
+                    (b"MIGRATING", [id]) => SlotState::Migrating(named(id)?),
+                    (b"NODE", [id]) => SlotState::Node(named(id)?),
                     (b"STABLE", []) => SlotState::Stable,
                     _ => return Err(unknown(sub)),
                 };
                 Self::SetSlot(slot, state)
             }
-            ("REPLICATE", [id]) => Self::Replicate(String::from_utf8_lossy(id).into_owned()),
-            ("VOTE-REQUEST", [epoch, candidate, primary]) => Self::AskVote {
-                epoch,
-                candidate,
-                primary,
-            },
+            ("REPLICATE", [id]) => Self::Replicate(known_id(id, "ERR Unknown node")?),
+            ("VOTE-REQUEST", [epoch, candidate, primary]) => {
+                let id = |raw| node_id(raw).map_err(|_| error("ERR invalid node id"));
+                Self::AskVote {
+                    epoch: number(epoch).ok_or_else(|| error("ERR invalid epoch"))?,
+                    candidate: id(candidate)?,
+                    primary: id(primary)?,
+                }
+            }
             ("COUNTKEYSINSLOT", [slot]) => Self::CountKeys(slot_of(slot)?),
             ("GETKEYSINSLOT", [slot, count]) => {
                 let slot = slot_of(slot)?;
@@ -115,7 +131,7 @@ impl<'a> Request<'a> {
                 };
                 Self::Meet(ip, port)
             }
-            ("FORGET", [id]) => Self::Forget(String::from_utf8_lossy(id).into_owned()),
+            ("FORGET", [id]) => Self::Forget(known_id(id, "ERR Unknown node")?),
             ("RESET", []) => Self::Reset(Reset::Soft),
             ("RESET", [word]) if word.eq_ignore_ascii_case(b"SOFT") => Self::Reset(Reset::Soft),
             ("RESET", [word]) if word.eq_ignore_ascii_case(b"HARD") => Self::Reset(Reset::Hard),

@@ -42,6 +42,30 @@ macro_rules! number {
 }
 
 number! {
+    /// Which claim to a slot of a cluster wins: the one of the later epoch.
+    Epoch
+}
+
+number! {
+    /// How many changes a server of a cluster has made to what it says of itself.
+    Version
+}
+
+/// Others may tell of any number, up to the largest, so these stop there.
+macro_rules! stops {
+    ($($name:ident),*) => {
+        $(impl $name {
+            /// The one after this.
+            pub const fn next(self) -> Self {
+                Self(self.0.saturating_add(1))
+            }
+        })*
+    };
+}
+
+stops!(Epoch, Version);
+
+number! {
     /// A term, after Raft's: each new primary starts a later one.
     Term
 }

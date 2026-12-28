@@ -2,7 +2,7 @@
 //! their keys are asked for meanwhile, and those left waiting when a slot goes.
 
 use super::{Cluster, error};
-use crate::cluster::{Move, View};
+use crate::cluster::{Move, NodeId, View};
 use crate::db::DbIndex;
 use crate::resp::Reply;
 use crate::server::{ClientId, Store};
@@ -11,22 +11,22 @@ use crate::slot::Slot;
 /// What `CLUSTER SETSLOT` makes of a slot.
 pub(super) enum SlotState {
     /// Keys are about to come from the server named.
-    Importing(String),
+    Importing(NodeId),
     /// Keys are about to go to the server named.
-    Migrating(String),
+    Migrating(NodeId),
     /// Nothing is moving.
     Stable,
     /// The server named serves it from now on.
-    Node(String),
+    Node(NodeId),
 }
 
 impl Cluster {
     /// Where one whose key is not here is to ask: the server the slot goes to,
     /// or whoever has taken that one's place.
-    fn destination(&self, id: &str) -> Option<String> {
+    fn destination(&self, id: NodeId) -> Option<String> {
         let mut member = self.view.member(id)?;
 
-        if let Some(heir) = &member.primary {
+        if let Some(heir) = member.primary {
             member = self.view.member(heir)?;
         }
 
@@ -47,7 +47,7 @@ impl Store {
         &self,
         cluster: &Cluster,
         slot: Slot,
-        destination: &str,
+        destination: NodeId,
         keys: &[&[u8]],
     ) -> Result<(), Reply> {
         match keys.iter().filter(|key| !self.is_here(key)).count() {
@@ -80,7 +80,7 @@ impl Store {
         };
         let view = &mut cluster.view;
 
-        if view.me.primary.is_some() {
+        if view.me.is_replica() {
             return Err(error("ERR Please use SETSLOT only with masters."));
         }
 
@@ -91,29 +91,29 @@ impl Store {
                 view.moving.remove(&slot);
             }
             SlotState::Migrating(to) => {
-                if !view.served(&view.me.id).has(slot) {
+                if !view.served(view.me.id).has(slot) {
                     let why = format!("ERR I'm not the owner of hash slot {}", slot.get());
                     return Err(error(why));
                 }
 
-                other_primary(view, &to)?;
+                other_primary(view, to)?;
                 view.moving.insert(slot, Move::To(to));
             }
             SlotState::Importing(from) => {
-                if view.served(&view.me.id).has(slot) {
+                if view.served(view.me.id).has(slot) {
                     let why = format!("ERR I'm already the owner of hash slot {}", slot.get());
                     return Err(error(why));
                 }
 
-                other_primary(view, &from)?;
+                other_primary(view, from)?;
                 view.moving.insert(slot, Move::From(from));
             }
             SlotState::Node(id) => {
                 if id != view.me.id {
-                    other_primary(view, &id)?;
+                    other_primary(view, id)?;
 
                     // They would be left where nobody looks for them.
-                    if keys > 0 && view.served(&view.me.id).has(slot) {
+                    if keys > 0 && view.served(view.me.id).has(slot) {
                         return Err(error(format!(
                             "ERR Can't assign hashslot {} to a different node while I still \
                              hold keys for this hash slot.",
@@ -124,8 +124,8 @@ impl Store {
 
                 mine = id == view.me.id
                     || view.moving.contains_key(&slot)
-                    || view.served(&view.me.id).has(slot);
-                view.assign(slot, &id);
+                    || view.served(view.me.id).has(slot);
+                view.assign(slot, id);
                 // Told at once, so that the clients are sent to the new owner.
                 cluster.told_at = None;
             }
@@ -171,14 +171,14 @@ fn try_again() -> Reply {
 }
 
 /// Refuses a slot's way to or from `id` unless that is another primary.
-fn other_primary(view: &View, id: &str) -> Result<(), Reply> {
+fn other_primary(view: &View, id: NodeId) -> Result<(), Reply> {
     if id == view.me.id {
         return Err(error("ERR Can't move a hash slot to or from myself"));
     }
 
-    match view.others.get(id) {
+    match view.others.get(&id) {
         None => Err(error(format!("ERR I don't know about node {id}"))),
-        Some(member) if member.primary.is_some() => Err(error("ERR Target node is not a master")),
+        Some(member) if member.is_replica() => Err(error("ERR Target node is not a master")),
         Some(_) => Ok(()),
     }
 }
