@@ -6,7 +6,9 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use super::{Checksum, Commands, Damage, options, replay_from, sibling, sync_dir};
+use super::Checksum;
+use super::disk::{options, sibling, sync_dir};
+use super::replay::{Commands, Damage, replay_from};
 use crate::db::Databases;
 
 /// How to mend a damaged log. What it was is kept beside it either way.
