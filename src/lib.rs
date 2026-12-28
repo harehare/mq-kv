@@ -7,6 +7,7 @@
 pub mod acl;
 pub mod aof;
 pub mod backup;
+pub mod cluster;
 pub mod collections;
 pub mod command;
 pub mod config_file;

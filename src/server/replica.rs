@@ -150,6 +150,10 @@ impl Store {
             return Reply::Error("ERR the group chooses its primary".into());
         }
 
+        if self.cluster.is_some() {
+            return Reply::Error("ERR REPLICAOF not allowed in cluster mode.".into());
+        }
+
         if self.failover.is_some() {
             return Reply::Error("ERR REPLICAOF not allowed while failing over.".into());
         }

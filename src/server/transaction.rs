@@ -207,18 +207,22 @@ impl Store {
             }
             TransactionCmd::Discard if !open => error("ERR DISCARD without MULTI"),
             TransactionCmd::Discard => {
-                self.unwatch(id);
-
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    session.transaction = None;
-                }
-
+                self.discard(id);
                 Reply::ok()
             }
             TransactionCmd::Exec => return self.exec(id, &args[1..]).map(Some),
         };
 
         Ok(Some(reply))
+    }
+
+    /// Forgets what `id` has queued and watches.
+    pub(super) fn discard(&mut self, id: ClientId) {
+        self.unwatch(id);
+
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.transaction = None;
+        }
     }
 
     /// Refuses conditions on keys that the user may not read, as what `EXEC`

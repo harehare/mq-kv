@@ -38,6 +38,7 @@ replication  --replicaof HOST PORT  --primaryuser NAME  --primaryauth PASSWORD
              --sync-replicas N  --sync-timeout MILLIS  --repl-backlog-size BYTES
               --group-size N
              --group HOST:PORT,HOST:PORT,...  --group-me HOST:PORT
+cluster      --cluster-enabled yes|no  --cluster-config-file PATH  --cluster-announce-ip IP
 Passwords can also be set with MQKV_PASSWORD and MQKV_PRIMARY_PASSWORD, which
 other users cannot see in `ps`.";
 
@@ -122,6 +123,7 @@ fn run() -> io::Result<()> {
     let mut path = None;
     let (mut to_check, mut fix) = (None, None);
     let mut import = None;
+    let (mut clustered, mut cluster_file, mut announced) = (false, None, None);
     let mut policy = Fsync::default();
     let mut auto = AutoRewrite::default();
     let mut config = Config {
@@ -251,6 +253,20 @@ fn run() -> io::Result<()> {
                     group = Some(value.split(',').map(String::from).collect::<Vec<_>>());
                 }
                 "--group-me" => group_me = Some(args.next().ok_or_else(usage)?),
+                "--cluster-enabled" => {
+                    clustered = match args.next().as_deref() {
+                        Some("yes") => true,
+                        Some("no") => false,
+                        _ => return Err(usage()),
+                    };
+                }
+                "--cluster-config-file" => {
+                    cluster_file = Some(PathBuf::from(args.next().ok_or_else(usage)?));
+                }
+                "--cluster-announce-ip" => {
+                    let ip = args.next().ok_or_else(usage)?;
+                    announced = Some(ip.parse().map_err(|_| usage())?);
+                }
                 "--group-size" => {
                     config.group_size = NonZeroUsize::new(number(&args.next().ok_or_else(usage)?)?);
                 }
@@ -358,7 +374,7 @@ fn run() -> io::Result<()> {
         store.set_aof(aof);
     }
 
-    if let Some(file) = import {
+    if let Some(file) = &import {
         if primary.is_some() || group.is_some() {
             return Err(io::Error::other(
                 "--import-rdb does not go with --replicaof or --group",
@@ -366,12 +382,25 @@ fn run() -> io::Result<()> {
         }
 
         let loaded = store
-            .import_rdb(&file)
+            .import_rdb(file)
             .map_err(|e| io::Error::other(format!("cannot import {}: {e}", file.display())))?;
         eprintln!(
             "mq-kv: imported {} keys, leaving out {} that had expired",
             loaded.keys, loaded.expired
         );
+    }
+
+    if clustered {
+        if primary.is_some() || group.is_some() || import.is_some() {
+            return Err(io::Error::other(
+                "cluster mode does not go with --replicaof, --group or --import-rdb",
+            ));
+        }
+
+        let file = cluster_file.unwrap_or_else(|| "nodes.conf".into());
+        let bound = addr.to_socket_addrs()?.next();
+        let bound = bound.ok_or_else(|| io::Error::other("no such address"))?;
+        store.join_cluster(file, bound, announced)?;
     }
 
     if let Some(members) = group {

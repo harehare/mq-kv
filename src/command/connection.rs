@@ -5,7 +5,6 @@ use super::{Error, Result, docs};
 use crate::db::Bytes;
 use crate::glob;
 use crate::resp::Reply;
-use crate::slot::Slot;
 
 /// Runs one command of this group.
 pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
@@ -26,12 +25,8 @@ pub(super) fn execute(command: ConnectionCmd, args: &[Bytes]) -> Result {
             _ => Err(Error::Other("ERR DB index is out of range")),
         },
         ConnectionCmd::Command => introspect(args),
-        ConnectionCmd::Cluster => match args {
-            [_, sub, key] if sub.eq_ignore_ascii_case(b"KEYSLOT") => {
-                Ok(Reply::Int(Slot::of(key).get().into()))
-            }
-            _ => Err(Error::Other("ERR only CLUSTER KEYSLOT key is supported")),
-        },
+        // The server handles it: what it tells of is its.
+        ConnectionCmd::Cluster => Err(Error::Other("ERR command is not allowed here")),
         // Every replica may be read anyway. Clients made for clusters ask first.
         ConnectionCmd::Readonly | ConnectionCmd::Readwrite => Ok(Reply::ok()),
         ConnectionCmd::Asking => Err(Error::Other(

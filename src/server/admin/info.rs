@@ -304,7 +304,7 @@ impl Store {
             ("Persistence", Store::persistence_info),
             ("Stats", Store::stats_info),
             ("Replication", Store::replication_info),
-            ("Cluster", |_| "cluster_enabled:0\r\n".into()),
+            ("Cluster", Store::cluster_section),
             ("Errorstats", Store::error_info),
             ("Commandstats", Store::command_info),
             ("Latencystats", Store::latency_info),

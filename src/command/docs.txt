@@ -25,6 +25,23 @@ COMMAND LIST [FILTERBY <MODULE module-name | ACLCAT category | PATTERN pattern>]
 CLUSTER # Answers what clients made for clusters ask.
 CLUSTER HELP # Lists the subcommands.
 CLUSTER KEYSLOT key:string # Computes the hash slot of a key.
+CLUSTER ADDSLOTS slot:integer... # Takes slots to serve.
+CLUSTER ADDSLOTSRANGE (start-slot:integer end-slot:integer)... # Takes ranges of slots to serve.
+CLUSTER BUMPEPOCH # Raises this server's claim over its slots.
+CLUSTER COUNTKEYSINSLOT slot:integer # Counts the keys of a slot.
+CLUSTER DELSLOTS slot:integer... # Gives up slots.
+CLUSTER DELSLOTSRANGE (start-slot:integer end-slot:integer)... # Gives up ranges of slots.
+CLUSTER FLUSHSLOTS # Gives up every slot, of an empty server.
+CLUSTER GETKEYSINSLOT slot:integer count:integer # Lists keys of a slot.
+CLUSTER INFO # Tells how the cluster is doing.
+CLUSTER MYID # Replies with this server's id.
+CLUSTER MYSHARDID # Replies with the id of this server's shard.
+CLUSTER NODES # Lists the servers, a line each.
+CLUSTER REPLICAS node-id:string # Lists the replicas of a server.
+CLUSTER SAVECONFIG # Writes the cluster file.
+CLUSTER SET-CONFIG-EPOCH config-epoch:integer # Sets the epoch of a server not yet joined.
+CLUSTER SHARDS # Lists the shards with their slots and servers.
+CLUSTER SLOTS # Lists ranges of slots and who serves them.
 ASKING # Only of use in a cluster, which this is not.
 READONLY # Does nothing, as a replica may always be read.
 READWRITE # Does nothing, as a replica may always be read.

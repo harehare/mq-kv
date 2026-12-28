@@ -147,6 +147,17 @@ impl Store {
             self.authenticate(id, spec.command, args)
                 .and_then(|()| self.check_subscribed(id, spec))
                 .and_then(|()| self.check_access(id, spec, args))
+                .and_then(|()| {
+                    let routed = self.route(id, spec, args);
+
+                    // Refused for where its keys are, a transaction is over.
+                    if routed.is_err() && spec.command == Command::Transaction(TransactionCmd::Exec)
+                    {
+                        self.discard(id);
+                    }
+
+                    routed
+                })
                 .and_then(|()| self.check_memory(spec))
         } else {
             Err(command::wrong_arity(spec))
@@ -408,6 +419,9 @@ impl Store {
                 Reply::ok()
             }
             Command::Connection(ConnectionCmd::Reset) => self.reset(id),
+            Command::Connection(ConnectionCmd::Cluster) => self.cluster_command(args),
+            // Nothing is in the middle of being moved.
+            Command::Connection(ConnectionCmd::Asking) if self.cluster.is_some() => Reply::ok(),
             Command::Connection(ConnectionCmd::Select) => self.select(id, args),
             Command::Connection(ConnectionCmd::Ping)
                 if self.is_subscribed(id) && self.protocol(id) == Protocol::Resp2 =>

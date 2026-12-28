@@ -969,6 +969,24 @@ impl Spec {
                 spec.category = Category::Admin;
                 spec.dangerous = true;
             }
+            // What changes the cluster is for those who run it.
+            Command::Connection(ConnectionCmd::Cluster)
+                if [
+                    "ADDSLOTS",
+                    "ADDSLOTSRANGE",
+                    "BUMPEPOCH",
+                    "DELSLOTS",
+                    "DELSLOTSRANGE",
+                    "FLUSHSLOTS",
+                    "SAVECONFIG",
+                    "SET-CONFIG-EPOCH",
+                ]
+                .into_iter()
+                .any(is) =>
+            {
+                spec.category = Category::Admin;
+                spec.dangerous = true;
+            }
             Command::Server(ServerCmd::Acl) if is("WHOAMI") => {
                 spec.category = Category::Connection;
                 spec.dangerous = false;
@@ -1005,7 +1023,27 @@ impl Command {
                 "INFO",
                 "LIST",
             ],
-            Self::Connection(ConnectionCmd::Cluster) => &["HELP", "KEYSLOT"],
+            Self::Connection(ConnectionCmd::Cluster) => &[
+                "ADDSLOTS",
+                "ADDSLOTSRANGE",
+                "BUMPEPOCH",
+                "COUNTKEYSINSLOT",
+                "DELSLOTS",
+                "DELSLOTSRANGE",
+                "FLUSHSLOTS",
+                "GETKEYSINSLOT",
+                "HELP",
+                "INFO",
+                "KEYSLOT",
+                "MYID",
+                "MYSHARDID",
+                "NODES",
+                "REPLICAS",
+                "SAVECONFIG",
+                "SET-CONFIG-EPOCH",
+                "SHARDS",
+                "SLOTS",
+            ],
             Self::Server(ServerCmd::Client) => &[
                 "CACHING",
                 "CAPA",

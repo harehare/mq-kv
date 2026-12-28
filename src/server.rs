@@ -8,6 +8,7 @@ mod admin;
 mod backlog;
 mod blocking;
 mod clock;
+mod cluster;
 mod copy;
 pub mod defrag;
 mod denials;
@@ -221,6 +222,8 @@ pub struct Store {
     pub aof: Option<Aof>,
     /// Current settings.
     pub config: Config,
+    /// Set in cluster mode.
+    cluster: Option<Box<cluster::Cluster>>,
     /// `None` while they are not counted.
     hot_keys: Option<hotkeys::HotKeys>,
     /// What may have to go next.
@@ -310,6 +313,7 @@ impl Store {
         Self {
             dbs: Databases::default(),
             aof: None,
+            cluster: None,
             hot_keys: hotkeys::HotKeys::new(config.hot_keys, None),
             config,
             eviction: eviction::Pool::default(),
@@ -702,6 +706,7 @@ impl Store {
         }
 
         self.tend_group();
+        self.save_cluster();
 
         // An fsync may have finished on a replica since it last reported.
         self.ask_acks |= !self.blocking.acks.is_empty();
