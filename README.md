@@ -23,7 +23,7 @@ and **agent memory** that can be searched within a token budget.
 - Scripts in the mq language (experimental)
 - Append-only file and backups
 - Replication, with automatic failover in a group
-- A cluster over hash slots, made with `valkey-cli --cluster create` (no replicas or
+- A cluster over hash slots, made with `valkey-cli --cluster create` (replicas and failover; no
   resharding yet)
 - Moving over from Valkey or Redis: from a dump, or by following the server
 - Passwords, ACLs, TLS and `maxmemory` eviction

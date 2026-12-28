@@ -42,6 +42,7 @@ and `--version` tells the version.
 | `--cluster-enabled yes\|no` | [Be one server of a cluster](../guide/cluster.md) | `no` |
 | `--cluster-config-file PATH` | What the server keeps of the cluster | `nodes.conf` |
 | `--cluster-announce-ip IP` | Where clients and the others reach it | `ADDR` |
+| `--cluster-node-timeout MILLIS` | A server silent for this long has failed | `15000` |
 | `--import-rdb FILE` | [Fill an empty server from a dump](../guide/persistence.md#moving-from-valkey-or-redis) | |
 
 `MQKV_PASSWORD` and `MQKV_PRIMARY_PASSWORD` set the passwords without showing them in `ps`.
