@@ -1,6 +1,8 @@
 //! Cluster mode: which commands this server takes, and what it tells of the
 //! cluster. What the members are is in `crate::cluster`.
 
+mod request;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -8,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+use self::request::{Request, Reset, SlotChange};
 use super::{ClientId, Store};
 use crate::cluster::{Member, Slots, View};
 use crate::command::table::{self, Command, KeyCmd, PubSubCmd, Spec, TransactionCmd};
@@ -483,20 +486,13 @@ impl Store {
             return unknown(&sub);
         }
 
-        match (sub.as_str(), rest) {
-            ("GOSSIP", [word, you, records @ ..]) => self.gossip(id, word, you, records),
-            ("PUBLISH", [channel, message]) => {
-                let reached = self.pubsub.publish(channel, message);
-                int(reached)
-            }
-            _ => self
-                .in_cluster(&sub, rest)
-                .unwrap_or_else(|refused| refused),
-        }
+        Request::parse(&sub, rest)
+            .and_then(|request| self.in_cluster(id, request))
+            .unwrap_or_else(|refused| refused)
     }
 
     /// What another member tells, answered with what this one knows.
-    fn gossip(&mut self, id: ClientId, word: &[u8], you: &[u8], records: &[Bytes]) -> Reply {
+    fn gossip(&mut self, id: ClientId, meet: bool, you: &[u8], records: &[Bytes]) -> Reply {
         let seen = self.sessions.get(&id).map(|s| s.addr.as_str());
         let from = seen
             .and_then(|addr| addr.parse::<SocketAddr>().ok())
@@ -513,7 +509,7 @@ impl Store {
         };
 
         // Strangers are only heard when they were told to meet this one.
-        if word != b"MEET" && !cluster.view.others.contains_key(&sender) {
+        if !meet && !cluster.view.others.contains_key(&sender) {
             return error("ERR unknown node");
         }
 
@@ -534,7 +530,8 @@ impl Store {
         Reply::Array(cluster.records().map(Reply::Bulk).collect())
     }
 
-    fn in_cluster(&mut self, sub: &str, args: &[Bytes]) -> Result<Reply, Reply> {
+    /// Does what is asked of a server of a cluster.
+    fn in_cluster(&mut self, id: ClientId, request: Request) -> Result<Reply, Reply> {
         let keys = self.dbs[DbIndex::FIRST].dict.len();
         let offset = self.offset();
         let Some(cluster) = &mut self.cluster else {
@@ -542,29 +539,25 @@ impl Store {
         };
         let view = &mut cluster.view;
 
-        let reply = match (sub, args) {
-            ("MYID", []) => bulk(&view.me.id),
-            ("MYSHARDID", []) => bulk(&view.me.shard),
-            ("INFO", []) => bulk(cluster_info(view)),
-            ("NODES", []) => bulk(nodes(cluster)),
-            ("MEET", [ip, port] | [ip, port, _]) => {
-                let address = std::str::from_utf8(ip)
-                    .ok()
-                    .and_then(|ip| ip.parse::<IpAddr>().ok())
-                    .zip(number::<u16>(port).filter(|&p| p > 0));
-                let Some((ip, port)) = address else {
-                    let (ip, port) = (String::from_utf8_lossy(ip), String::from_utf8_lossy(port));
-                    let why = format!("ERR Invalid node address specified: {ip}:{port}");
-                    return Err(error(why));
-                };
+        let reply = match request {
+            // Answered at once: neither changes anything to save here.
+            Request::Gossip { meet, you, records } => {
+                return Ok(self.gossip(id, meet, you, records));
+            }
+            Request::Publish { channel, message } => {
+                return Ok(int(self.pubsub.publish(channel, message)));
+            }
+            Request::MyId => bulk(&view.me.id),
+            Request::MyShardId => bulk(&view.me.shard),
+            Request::Info => bulk(cluster_info(view)),
+            Request::Nodes => bulk(nodes(cluster)),
+            Request::Meet(ip, port) => {
                 cluster
                     .meeting
                     .insert((ip.to_string(), port), Instant::now());
                 Reply::ok()
             }
-            ("FORGET", [id]) => {
-                let id = String::from_utf8_lossy(id).into_owned();
-
+            Request::Forget(id) => {
                 if id == view.me.id {
                     return Err(error("ERR I tried hard but I can't forget myself..."));
                 }
@@ -578,14 +571,7 @@ impl Store {
                 cluster.dirty = true;
                 Reply::ok()
             }
-            ("RESET", [] | [_]) => {
-                let hard = match args {
-                    [] => false,
-                    [word] if word.eq_ignore_ascii_case(b"SOFT") => false,
-                    [word] if word.eq_ignore_ascii_case(b"HARD") => true,
-                    _ => return Err(error("ERR syntax error")),
-                };
-
+            Request::Reset(reset) => {
                 if keys > 0 {
                     return Err(error(
                         "ERR CLUSTER RESET can't be called with master nodes containing keys",
@@ -595,7 +581,7 @@ impl Store {
                 view.others.clear();
                 view.me.slots = Slots::default();
 
-                if hard {
+                if reset == Reset::Hard {
                     view.me.id = crate::cluster::new_id();
                     view.me.shard = crate::cluster::new_id();
                     (view.me.epoch, view.current_epoch) = (0, 0);
@@ -607,27 +593,20 @@ impl Store {
                 cluster.dirty = true;
                 Reply::ok()
             }
-            ("SLOTS", []) => slots(view),
-            ("SHARDS", []) => shards(view, offset.get()),
-            ("REPLICAS" | "SLAVES", [id]) => {
+            Request::Slots => slots(view),
+            Request::Shards => shards(view, offset.get()),
+            Request::Replicas(id) => {
                 let known = std::str::from_utf8(id).ok().and_then(|id| view.member(id));
                 known.ok_or_else(|| error("ERR Unknown node"))?;
                 Reply::Array(Vec::new())
             }
-            ("COUNTKEYSINSLOT", [slot]) => {
-                let slot = slot_of(slot)?;
-                int(self.dbs[DbIndex::FIRST].dict.slot_len(slot))
-            }
-            ("GETKEYSINSLOT", [slot, count]) => {
-                let slot = slot_of(slot)?;
-                let count: usize =
-                    number(count).ok_or_else(|| error("ERR Invalid slot or number of keys"))?;
+            Request::CountKeys(slot) => int(self.dbs[DbIndex::FIRST].dict.slot_len(slot)),
+            Request::GetKeys(slot, count) => {
                 let found = self.dbs[DbIndex::FIRST].dict.slot(slot).take(count);
                 Reply::Array(found.map(|(key, _)| Reply::Bulk(key.to_vec())).collect())
             }
-            ("ADDSLOTS" | "ADDSLOTSRANGE" | "DELSLOTS" | "DELSLOTSRANGE", [_, ..]) => {
-                let slots = named_slots(args, sub.ends_with("RANGE"))?;
-                let adding = sub.starts_with("ADD");
+            Request::ChangeSlots(change, slots) => {
+                let adding = change == SlotChange::Add;
 
                 for &slot in &slots {
                     let taken = view.owner(slot).is_some();
@@ -652,7 +631,7 @@ impl Store {
                 cluster.dirty = true;
                 Reply::ok()
             }
-            ("FLUSHSLOTS", []) => {
+            Request::FlushSlots => {
                 if keys > 0 {
                     return Err(error("ERR DB must be empty to perform CLUSTER FLUSHSLOTS."));
                 }
@@ -662,10 +641,7 @@ impl Store {
                 cluster.dirty = true;
                 Reply::ok()
             }
-            ("SET-CONFIG-EPOCH", [epoch]) => {
-                let epoch: u64 =
-                    number(epoch).ok_or_else(|| error("ERR Invalid config epoch specified"))?;
-
+            Request::SetConfigEpoch(epoch) => {
                 if !view.others.is_empty() {
                     return Err(error(
                         "ERR The user can assign a config epoch only when the node does not \
@@ -683,7 +659,7 @@ impl Store {
                 cluster.dirty = true;
                 Reply::ok()
             }
-            ("BUMPEPOCH", []) => {
+            Request::BumpEpoch => {
                 // Nothing to do if no other has as high an epoch.
                 let epoch = view.me.epoch;
 
@@ -697,11 +673,10 @@ impl Store {
                     Reply::Simple("BUMPED")
                 }
             }
-            ("SAVECONFIG", []) => {
+            Request::SaveConfig => {
                 cluster.dirty = true;
                 Reply::ok()
             }
-            _ => return Err(unknown(sub)),
         };
         self.save_cluster();
         Ok(reply)
