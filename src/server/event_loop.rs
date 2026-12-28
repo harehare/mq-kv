@@ -717,6 +717,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
 
         server.deliver();
         server.close_requested();
+        server.store.stop_if_asked();
 
         if server.store.stopping {
             return Ok(());

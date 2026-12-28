@@ -1,5 +1,8 @@
 //! `SAVE`, `BGSAVE` and `BGREWRITEAOF`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{Store, error};
 use crate::db::Bytes;
 use crate::db::now_ms;
@@ -64,6 +67,28 @@ impl Store {
 
         self.stopping = true;
         None
+    }
+
+    /// Stops as `SHUTDOWN` would once `asked` is set. If that fails, the server
+    /// goes on and `asked` is cleared, so that it can be asked again.
+    pub fn stop_when(&mut self, asked: Arc<AtomicBool>) {
+        self.stop_asked = Some(asked);
+    }
+
+    pub(in crate::server) fn stop_if_asked(&mut self) {
+        let Some(asked) = &self.stop_asked else {
+            return;
+        };
+
+        if !asked.swap(false, Ordering::Relaxed) {
+            return;
+        }
+
+        match self.shutdown(&[b"SHUTDOWN".to_vec()]) {
+            None => eprintln!("mq-kv: stopping, as asked"),
+            Some(Reply::Error(e)) => eprintln!("mq-kv: could not stop: {e}"),
+            Some(_) => {}
+        }
     }
 
     /// `BGSAVE [SCHEDULE | CANCEL]`

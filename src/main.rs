@@ -2,6 +2,8 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use mq_kv::acl::Acl;
@@ -9,6 +11,8 @@ use mq_kv::aof::{self, Aof, AutoRewrite, Fix, Fsync};
 use mq_kv::eviction::{self, Policy};
 use mq_kv::server::{self, Config, Store, parse_bytes};
 use mq_kv::transport::{tls_client_config, tls_config};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::flag;
 
 const USAGE: &str = "usage: mq-kv [options] [ADDR]
 persistence  --aof PATH  --appendfsync always|everysec|no
@@ -274,7 +278,24 @@ fn run() -> io::Result<()> {
         store.follow(host, port);
     }
 
+    store.stop_when(stop_signals()?);
     server::run(listener, store)
+}
+
+/// A flag that `SIGTERM` and `SIGINT` set. A second signal ends the process at
+/// once, for when stopping takes too long.
+// Only once the data is loaded: until then there is nothing to make durable, and
+// no loop to look at the flag.
+fn stop_signals() -> io::Result<Arc<AtomicBool>> {
+    let asked = Arc::new(AtomicBool::new(false));
+
+    for signal in [SIGTERM, SIGINT] {
+        // In this order, so that the first signal only sets the flag.
+        flag::register_conditional_shutdown(signal, 1, Arc::clone(&asked))?;
+        flag::register(signal, Arc::clone(&asked))?;
+    }
+
+    Ok(asked)
 }
 
 fn main() -> ExitCode {

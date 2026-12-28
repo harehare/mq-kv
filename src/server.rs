@@ -35,6 +35,7 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use mio::Waker;
@@ -227,6 +228,8 @@ pub struct Store {
     stats: Stats,
     /// `SHUTDOWN` was run.
     stopping: bool,
+    /// Set from outside, such as by a signal, to ask the server to stop.
+    stop_asked: Option<Arc<AtomicBool>>,
     sessions: HashMap<ClientId, Session, Trusted>,
     /// Killed or timed out: closed at the end of this turn of the loop.
     doomed: Vec<ClientId>,
@@ -308,6 +311,7 @@ impl Store {
             backups: Backups::default(),
             stats: Stats::new(),
             stopping: false,
+            stop_asked: None,
             sessions: HashMap::default(),
             doomed: Vec::new(),
             behind: VecDeque::new(),
