@@ -3,7 +3,7 @@
 
 mod events;
 
-use self::events::{Event, events};
+use self::events::{Told, events};
 use super::Store;
 use crate::command::table::{Command, KeyCmd};
 use crate::command::{CopyArgs, Logged, Removal};
@@ -160,20 +160,24 @@ impl Store {
             }
             _ => {
                 let told = events(command, args, reply, &changes);
-                self.publish_all(db, told.events, told.emptied);
+                self.publish_all(db, told);
             }
         }
     }
 
-    fn publish_all(&mut self, db: DbIndex, events: Vec<Event>, emptied: Option<&[u8]>) {
-        for e in events {
+    fn publish_all(&mut self, db: DbIndex, told: Told) {
+        for e in told.events {
             self.publish_event(db, e.class, e.name, &e.key);
         }
 
-        if let Some(key) = emptied
+        if let Some(key) = told.emptied
             && self.dbs[db].value(key).is_none()
         {
             self.publish_event(db, GENERIC, "del", key);
+        }
+
+        if let Some(e) = told.then {
+            self.publish_event(db, e.class, e.name, &e.key);
         }
     }
 }

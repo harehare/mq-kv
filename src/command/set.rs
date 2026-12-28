@@ -96,9 +96,14 @@ fn move_member(ctx: &mut Context, from: &Bytes, to: &Bytes, args: &[Bytes]) -> R
             set.remove(member);
         }
 
-        typed_or_insert!(ctx, to, Set).insert(member);
+        let added = typed_or_insert!(ctx, to, Set).insert(member);
         ctx.remove_if_empty(from);
-        ctx.record(args);
+
+        match added {
+            true => ctx.record(args),
+            // The destination had it, so only the source has changed.
+            false => ctx.record(&[b"SREM".to_vec(), from.clone(), member.clone()]),
+        }
     }
 
     Ok(Reply::Int(1))

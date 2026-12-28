@@ -1335,3 +1335,42 @@ fn without_a_password_only_this_machine_may_connect() {
 
     assert_eq!(Client::new(start(Config::default)).run("PING"), "+PONG");
 }
+
+#[test]
+fn events_tell_only_what_changed_in_the_order_it_did() {
+    let addr = start(Config::default);
+    let (mut client, mut heard) = (Client::new(addr), Client::new(addr));
+    assert_eq!(client.run("CONFIG SET notify-keyspace-events AE"), "+OK");
+    heard.send("PSUBSCRIBE __keyevent@0__:*");
+    heard.read();
+
+    let mut told = |client: &mut Client, command: &str| {
+        client.run(command);
+        client.run("PUBLISH __keyevent@0__:end .");
+        std::iter::from_fn(|| Some(heard.read()))
+            .take_while(|message| !message.contains("__:end"))
+            .map(|message| {
+                let event = message.rsplit("__:").next().unwrap_or_default();
+                event.trim_end_matches(']').to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    client.run("SADD s a b");
+    client.run("SADD t a");
+    // What the setup did.
+    told(&mut client, "PING");
+    assert_eq!(told(&mut client, "SMOVE s t a"), ["srem s"]);
+    assert_eq!(
+        told(&mut client, "SMOVE s t b"),
+        ["srem s", "del s", "sadd t"]
+    );
+
+    client.run("ZADD z 1 a");
+    told(&mut client, "PING");
+    assert_eq!(client.run("WATCH z"), "+OK");
+    assert_eq!(told(&mut client, "ZINCRBY z 0 a"), Vec::<String>::new());
+    client.run("MULTI");
+    assert_eq!(client.run("EXEC"), "[]");
+    assert_eq!(told(&mut client, "ZINCRBY z 0 b"), ["zincr z"]);
+}

@@ -482,8 +482,12 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
                 return Err(Error::Other("ERR resulting score is not a number (NaN)"));
             }
 
-            typed_or_insert!(ctx, key, ZSet).insert(member, next);
-            ctx.record(args);
+            // As with `ZADD`, a score that stays is no change.
+            if current != Some(next) {
+                typed_or_insert!(ctx, key, ZSet).insert(member, next);
+                ctx.record(args);
+            }
+
             Ok(score_reply(next))
         }
         (C::Zmscore, [_, key, members @ ..]) => {

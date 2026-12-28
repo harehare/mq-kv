@@ -32,6 +32,8 @@ pub(super) struct Told<'a> {
     pub events: Vec<Event>,
     /// A key it may have left empty, and so removed.
     pub emptied: Option<&'a [u8]>,
+    /// What is told after that removal.
+    pub then: Option<Event>,
 }
 
 impl<'a> Told<'a> {
@@ -43,13 +45,14 @@ impl<'a> Told<'a> {
         Self {
             events,
             emptied: None,
+            then: None,
         }
     }
 
     fn emptying(events: Vec<Event>, key: &'a [u8]) -> Self {
         Self {
-            events,
             emptied: Some(key),
+            ..Self::of(events)
         }
     }
 }
@@ -415,15 +418,21 @@ fn geo<'a>(c: G, done: Done<'a>) -> Told<'a> {
 fn set<'a>(c: S, done: Done<'a>) -> Told<'a> {
     let key = done.key;
     let second = done.second();
+    let changes = done.changes;
 
     match c {
         S::Sadd => done.keep(SET, "sadd"),
         S::Srem => done.shrink(SET, "srem"),
         S::Spop => done.shrink(SET, "spop"),
-        S::Smove => Told::emptying(
-            vec![event(SET, "srem", key), event(SET, "sadd", second)],
-            key,
-        ),
+        S::Smove => {
+            let taken = Told::emptying(done.one(SET, "srem"), key);
+            // Logged as a mere removal if the destination had the member.
+            let added = !logged(changes, "SREM");
+            Told {
+                then: added.then(|| event(SET, "sadd", second)),
+                ..taken
+            }
+        }
         S::Sinterstore => done.stored(SET, "sinterstore"),
         S::Sunionstore => done.stored(SET, "sunionstore"),
         S::Sdiffstore => done.stored(SET, "sdiffstore"),
