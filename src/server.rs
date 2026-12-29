@@ -46,7 +46,7 @@ pub use admin::config::parse_bytes;
 pub use event_loop::{run, run_all};
 
 use crate::acl::Acl;
-use crate::aof::{Aof, Position};
+use crate::aof::{Aof, AutoRewrite, Fsync, Position};
 use crate::backup::Backups;
 use crate::command::table::{self, Command, PubSubCmd};
 use crate::command::{Context, Log, Logged};
@@ -75,6 +75,27 @@ const REPLICA_PING_MS: u64 = 1000;
 /// A duration as the clocks here count.
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The log as it is to be if `CONFIG SET appendonly yes` starts one.
+#[derive(Clone)]
+pub struct LogSettings {
+    /// Where to write it.
+    pub path: PathBuf,
+    /// When writes reach the disk.
+    pub policy: Fsync,
+    /// When to rewrite it without being asked.
+    pub auto: AutoRewrite,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            path: "appendonly.aof".into(),
+            policy: Fsync::default(),
+            auto: AutoRewrite::default(),
+        }
+    }
 }
 
 /// Settings of a server.
@@ -147,6 +168,8 @@ pub struct Config {
     /// Which keyspace events to publish, as bits; 0 for none. Set with
     /// [`Config::set_notify`].
     pub notify: u16,
+    /// How to log, should it be turned on while running.
+    pub log: LogSettings,
 }
 
 impl Config {
@@ -162,6 +185,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            log: LogSettings::default(),
             password: None,
             max_memory: None,
             policy: Policy::default(),
@@ -399,6 +423,36 @@ impl Store {
         }
 
         self.aof = Some(aof);
+    }
+
+    /// `CONFIG SET appendonly yes`: logs from now on, to a file that starts with
+    /// the data as it is. Nothing is served while it is written.
+    fn enable_aof(&mut self) -> Result<(), String> {
+        if self.aof.is_some() {
+            return Ok(());
+        }
+
+        // Its writes so far would be in the file, and logged again after them.
+        if self.in_exec {
+            return Err("not in a transaction".into());
+        }
+
+        // The vote and the position of a group are kept beside the log.
+        if self.group.is_some() || self.is_replica() {
+            return Err("start a replica or a group member with it instead".into());
+        }
+
+        let log = &self.config.log;
+        let mut aof =
+            Aof::create(&log.path, log.policy, &self.dbs, now_ms()).map_err(|e| e.to_string())?;
+        aof.auto = log.auto;
+
+        if let Some(waker) = &self.waker {
+            aof.set_waker(waker.clone());
+        }
+
+        self.aof = Some(aof);
+        Ok(())
     }
 
     /// Fills an empty server from an RDB file of Valkey or Redis, and writes it

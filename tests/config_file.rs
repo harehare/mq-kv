@@ -276,6 +276,44 @@ fn a_file_of_valkey_is_taken_but_for_what_would_not_be_done() {
 }
 
 #[test]
+fn the_log_is_turned_on_while_running() {
+    let dir = common::temp("log-on");
+    std::fs::write(dir.join("appendonly.aof"), "not of this data").unwrap();
+    let (mut child, said, addr) = start_with(&dir, "port 0\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    client.run("SET before 1");
+    client.run("MULTI");
+    client.run("CONFIG SET appendonly yes");
+    let refused = client.run("EXEC");
+    assert!(refused.contains("not in a transaction"), "{refused}");
+
+    let set = client.run("CONFIG SET appendfsync always appendonly yes");
+    assert_eq!(set, "+OK");
+    assert_eq!(client.run("CONFIG GET appendonly"), "[appendonly yes]");
+    let policy = client.run("CONFIG GET appendfsync");
+    assert_eq!(policy, "[appendfsync always]");
+    client.run("INCR after");
+    assert!(client.run("CONFIG SET appendonly no").starts_with("-ERR"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let (mut child, said, addr) = start_with(&dir, "port 0\nappendonly yes\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    assert_eq!(client.run("MGET before after"), "[1 1]");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // What was there is kept, not written over.
+    let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+        let name = entry.file_name().into_string().unwrap_or_default();
+        name.starts_with("appendonly.aof.before-")
+            && std::fs::read_to_string(entry.path()).unwrap() == "not of this data"
+    });
+    assert!(kept);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn port_zero_takes_a_free_port_and_tells_which() {
     let mut child = {
         let _alone = common::starting();

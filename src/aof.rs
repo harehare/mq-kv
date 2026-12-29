@@ -134,6 +134,42 @@ impl Aof {
         Ok(aof)
     }
 
+    /// Starts a log at `path` that holds `dbs` as they are, all at once. A log
+    /// already there is kept beside it: it is not of this data.
+    pub fn create(path: &Path, policy: Fsync, dbs: &Databases, now: u64) -> io::Result<Self> {
+        let lock = options().open(sibling(path, ".lock"))?;
+        lock.try_lock()
+            .map_err(|e| io::Error::other(format!("cannot lock AOF: {e}")))?;
+        let before = sibling(path, &format!(".before-{now}"));
+        let had = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+
+        if had {
+            std::fs::rename(path, &before)?;
+        }
+
+        // What was kept beside an earlier log says nothing about this one.
+        for beside in [".position", ".vote"] {
+            match std::fs::remove_file(sibling(path, beside)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+
+        drop(lock);
+        let written = Self::open(path, policy, &mut Databases::default())
+            .and_then(|mut aof| aof.rewrite_now(dbs, now).map(|()| aof));
+
+        if written.is_err() {
+            let _ = std::fs::remove_file(path);
+
+            if had {
+                let _ = std::fs::rename(&before, path);
+            }
+        }
+
+        written
+    }
+
     /// The fsync policy in use.
     pub fn policy(&self) -> Fsync {
         self.policy

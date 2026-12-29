@@ -79,6 +79,20 @@ fn run() -> io::Result<()> {
         _ => None,
     };
 
+    let log = &mut config.log;
+    let named = options.log_path().to_path_buf();
+    log.path = named;
+    log.policy = options.appendfsync.unwrap_or_default();
+
+    if let Some(size) = options.aof_rewrite_min_size {
+        log.auto.min_size = size as u64;
+    }
+
+    if let Some(percentage) = options.aof_rewrite_percentage {
+        log.auto.percentage = percentage;
+    }
+
+    let auto = log.auto;
     let mut store = Store::new(config);
 
     if let Some(acl) = acl {
@@ -100,14 +114,7 @@ fn run() -> io::Result<()> {
             &mut store.dbs,
         )?;
 
-        if let Some(size) = options.aof_rewrite_min_size {
-            aof.auto.min_size = size as u64;
-        }
-
-        if let Some(percentage) = options.aof_rewrite_percentage {
-            aof.auto.percentage = percentage;
-        }
-
+        aof.auto = auto;
         store.set_aof(aof);
     }
 

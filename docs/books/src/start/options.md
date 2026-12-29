@@ -97,6 +97,11 @@ The log is one file, not Valkey's `appendonlydir`. Where that directory holds a 
 `appendonly yes` does not start an empty one beside it: follow the Valkey server with
 `--replicaof`, or load its dump with `--import-rdb`.
 
+`CONFIG SET appendonly yes` turns the log on while running: the data as it is is written to
+the file first, and nothing is served meanwhile. A file already there is kept as
+`NAME.before-TIME`. It is refused in a transaction, on a replica and in a group, and the log
+cannot be turned off again without a restart.
+
 `mq-kv` saves no snapshots, which `valkey-server` does unless told `save ""`. A file that
 neither turns on the log or backups nor says `save ""` starts with a warning that a restart
 loses all data.

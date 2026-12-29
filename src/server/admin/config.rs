@@ -412,21 +412,20 @@ impl Store {
             ),
         ];
 
-        if let Some(aof) = &self.aof {
-            out.extend([
-                ("appendfsync", Kind::Fsync, aof.policy().name().to_string()),
-                (
-                    "auto-aof-rewrite-min-size",
-                    ANY,
-                    aof.auto.min_size.to_string(),
-                ),
-                (
-                    "auto-aof-rewrite-percentage",
-                    ANY,
-                    aof.auto.percentage.to_string(),
-                ),
-            ]);
-        }
+        // Those of the log there is, or of the one that may be turned on.
+        let (policy, auto) = match &self.aof {
+            Some(aof) => (aof.policy(), aof.auto),
+            None => (c.log.policy, c.log.auto),
+        };
+        out.extend([
+            ("appendfsync", Kind::Fsync, policy.name().to_string()),
+            ("auto-aof-rewrite-min-size", ANY, auto.min_size.to_string()),
+            (
+                "auto-aof-rewrite-percentage",
+                ANY,
+                auto.percentage.to_string(),
+            ),
+        ]);
 
         out
     }
@@ -434,7 +433,6 @@ impl Store {
     /// Checks one setting, returning what applies it.
     fn change(&self, name: &str, value: &str) -> Option<Apply> {
         let number = || value.parse::<u64>().ok();
-        let has_aof = self.aof.is_some();
         Some(match name {
             "notify-keyspace-events" => {
                 let flags = notify::parse(value)?;
@@ -606,25 +604,31 @@ impl Store {
                     s.config.password = Some(password).filter(|p| !p.is_empty());
                 })
             }
-            "appendfsync" if has_aof => {
+            "appendfsync" => {
                 let fsync = value.parse().ok()?;
                 Box::new(move |s| {
+                    s.config.log.policy = fsync;
+
                     if let Some(aof) = &mut s.aof {
                         aof.set_policy(fsync);
                     }
                 })
             }
-            "auto-aof-rewrite-min-size" if has_aof => {
+            "auto-aof-rewrite-min-size" => {
                 let n = parse_bytes(value)? as u64;
                 Box::new(move |s| {
+                    s.config.log.auto.min_size = n;
+
                     if let Some(aof) = &mut s.aof {
                         aof.auto.min_size = n;
                     }
                 })
             }
-            "auto-aof-rewrite-percentage" if has_aof => {
+            "auto-aof-rewrite-percentage" => {
                 let n = number()?;
                 Box::new(move |s| {
+                    s.config.log.auto.percentage = n;
+
                     if let Some(aof) = &mut s.aof {
                         aof.auto.percentage = n;
                     }
@@ -651,7 +655,7 @@ impl Store {
                 found.retain(|(name, ..)| asked(patterns, name));
                 found.sort_by_key(|&(name, ..)| name);
                 let fixed = |name: &str| match name {
-                    "appendonly" | "cluster-databases" | "databases" | "dir" | "save" => true,
+                    "cluster-databases" | "databases" | "dir" | "save" => true,
                     // Follows from the members.
                     "group-size" => self.group.is_some(),
                     _ => false,
@@ -664,15 +668,31 @@ impl Store {
             }
             (b"SET", pairs) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
                 let mut changes = Vec::new();
+                let mut log_on = false;
 
                 // All or nothing.
                 for pair in pairs.chunks(2) {
                     let name = text(&pair[0]).to_ascii_lowercase();
 
+                    // Apart from the rest, as it can fail.
+                    if name == "appendonly" {
+                        match text(&pair[1]).to_ascii_lowercase().as_str() {
+                            "yes" => log_on = true,
+                            "no" if self.aof.is_none() => {}
+                            _ => return error("ERR CONFIG SET failed for 'appendonly'"),
+                        }
+
+                        continue;
+                    }
+
                     match self.change(&name, &text(&pair[1])) {
                         Some(change) => changes.push(change),
                         None => return error(format!("ERR CONFIG SET failed for '{name}'")),
                     }
+                }
+
+                if log_on && let Err(why) = self.enable_aof() {
+                    return error(format!("ERR CONFIG SET failed for 'appendonly': {why}"));
                 }
 
                 changes.into_iter().for_each(|change| change(self));

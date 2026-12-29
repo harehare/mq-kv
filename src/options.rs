@@ -505,17 +505,18 @@ impl Options {
         allowed.then_some(self.cluster_migration_barrier)
     }
 
+    /// The log there is, or would be if one were turned on.
+    pub fn log_path(&self) -> &Path {
+        let name = self.appendfilename.as_deref();
+        let name = name.unwrap_or(Path::new(DEFAULT_AOF));
+        self.aof.as_deref().unwrap_or(name)
+    }
+
     /// Where changes are to be logged, if they are.
     pub fn aof(&self) -> Option<&Path> {
         match self.appendonly {
             Some(YesNo::No) => None,
-            Some(YesNo::Yes) => {
-                let name = self
-                    .appendfilename
-                    .as_deref()
-                    .unwrap_or(Path::new(DEFAULT_AOF));
-                Some(self.aof.as_deref().unwrap_or(name))
-            }
+            Some(YesNo::Yes) => Some(self.log_path()),
             None => self.aof.as_deref(),
         }
     }
