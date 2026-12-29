@@ -363,15 +363,22 @@ impl ExpireIf {
                 b"XX" => wanted.present = true,
                 b"GT" => wanted.later = true,
                 b"LT" => wanted.earlier = true,
-                _ => return Err(Error::Other("ERR Unsupported option")),
+                _ => {
+                    let option = String::from_utf8_lossy(option);
+                    return Err(Error::Named(format!("ERR Unsupported option {option}")));
+                }
             }
         }
 
-        let with_missing = wanted.present || wanted.later || wanted.earlier;
-
-        if (wanted.missing && with_missing) || (wanted.later && wanted.earlier) {
+        if wanted.missing && (wanted.present || wanted.later || wanted.earlier) {
             return Err(Error::Other(
                 "ERR NX and XX, GT or LT options at the same time are not compatible",
+            ));
+        }
+
+        if wanted.later && wanted.earlier {
+            return Err(Error::Other(
+                "ERR GT and LT options at the same time are not compatible",
             ));
         }
 
@@ -393,6 +400,7 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
         return Err(Error::Arity);
     };
 
+    let condition = ExpireIf::parse(options)?;
     let amount = parse_int(time)?;
     // Refused when it leaves the range either way: taken for long past, a slip
     // would delete the key.
@@ -409,7 +417,6 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
             (TimeUnit::Seconds, TimeBase::Epoch) => "ERR invalid expire time in 'expireat' command",
             (TimeUnit::Millis, TimeBase::Epoch) => "ERR invalid expire time in 'pexpireat' command",
         }))?;
-    let condition = ExpireIf::parse(options)?;
 
     if ctx.value(key).is_none() {
         return Ok(Reply::Int(0));

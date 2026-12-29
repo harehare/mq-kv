@@ -382,7 +382,7 @@ XACKDEL key group [KEEPREF | DELREF | ACKED] {IDS numids:integer id...} # Marks 
 XTRIM key {<MAXLEN | MINID> [= | ~] threshold [LIMIT count:integer]} # Deletes the oldest entries. # RW delete
 XCFGSET key [IDMP-DURATION idmp-duration:integer] [IDMP-MAXSIZE idmp-maxsize:integer] # Sets how long idempotent IDs are remembered. # RW update
 XSETID key last-id [ENTRIESADDED entries-added:integer] [MAXDELETEDID max-deleted-id] # Sets the last ID of the stream. # RW update
-XREAD [COUNT count:integer] [BLOCK milliseconds:integer] {STREAMS key... id...} # Tells the entries after the given ones, and may wait for some. # RO access
+XREAD [COUNT count:integer] [BLOCK milliseconds:integer] {STREAMS key... id...} # Tells the entries after the given ones, or with + the last one, and may wait. # RO access
 XGROUP # Manages the groups that share the entries of a stream.
 XGROUP CREATE key group <id | $> [MKSTREAM] [ENTRIESREAD entries-read:integer] # Creates a group. # RW insert
 XGROUP CREATECONSUMER key group consumer # Creates a consumer in a group. # RW insert

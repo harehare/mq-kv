@@ -679,3 +679,46 @@ fn a_missing_key_is_told_from_an_empty_result() {
     assert!(is_error(s.run("ZRANGESTORE d z 0 1 XX"), "ERR"));
     assert!(is_error(s.run("ZREVRANGE z 0 1 REV"), "ERR"));
 }
+
+#[test]
+fn a_reversed_range_means_nothing_to_bitcount_alone() {
+    let mut s = Session::new();
+    s.run("SET k abc");
+    assert_eq!(s.run("BITCOUNT k -100 -200"), Reply::Int(0));
+    assert_eq!(s.run("BITPOS k 0 -100 -200"), Reply::Int(0));
+    assert_eq!(s.run("BITPOS k 1 -100 -200"), Reply::Int(1));
+    assert_eq!(s.run("BITPOS k 1 -2 -3"), Reply::Int(-1));
+}
+
+#[test]
+fn what_is_wrong_with_expire_is_told_as_valkey_tells_it() {
+    let mut s = Session::new();
+    for (command, error) in [
+        ("EXPIRE k abc BAD", "ERR Unsupported option BAD"),
+        (
+            "EXPIRE k abc NX XX",
+            "ERR NX and XX, GT or LT options at the same time are not compatible",
+        ),
+        (
+            "EXPIRE k 1 GT LT",
+            "ERR GT and LT options at the same time are not compatible",
+        ),
+        (
+            "PING a b",
+            "ERR wrong number of arguments for 'ping' command",
+        ),
+    ] {
+        assert_eq!(s.run(command), Reply::Error(error.into()), "{command}");
+    }
+}
+
+#[test]
+fn xread_plus_reads_the_last_entry() {
+    let mut s = Session::new();
+    assert_eq!(s.run("XREAD STREAMS s +"), Reply::NullArray);
+    s.run("XADD s 1-1 a 1");
+    s.run("XADD s 2-5 b 2");
+    let last = s.run("XRANGE s 2-5 2-5");
+    let read = Reply::Array(vec![Reply::Array(vec![bulk("s"), last])]);
+    assert_eq!(s.run("XREAD COUNT 5 STREAMS s +"), read);
+}

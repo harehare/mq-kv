@@ -105,13 +105,14 @@ impl Span {
         })
     }
 
+    /// Whether both ends count from the back, and the wrong way round. Only
+    /// `BITCOUNT` takes that to mean nothing: `BITPOS` moves them to the start.
+    fn is_reversed(&self) -> bool {
+        self.start < 0 && self.end < 0 && self.start > self.end
+    }
+
     /// The first bit and the one after the last, of a string of `len` bytes.
     fn bits(&self, len: usize) -> (u64, u64) {
-        // Two ends counted from the back, and the wrong way round.
-        if self.start < 0 && self.end < 0 && self.start > self.end {
-            return (0, 0);
-        }
-
         let units = if self.in_bits { len * 8 } else { len };
         let width = if self.in_bits { 1 } else { 8 };
         // Valkey takes an end before the start of the string as its first unit.
@@ -166,7 +167,11 @@ fn count(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
     let Some(value) = typed!(ctx, key, Str) else {
         return Ok(Reply::Int(0));
     };
-    let (from, to) = span.map_or((0, value.len() as u64 * 8), |s| s.bits(value.len()));
+    let (from, to) = match span {
+        None => (0, value.len() as u64 * 8),
+        Some(span) if span.is_reversed() => (0, 0),
+        Some(span) => span.bits(value.len()),
+    };
     Ok(Reply::count(ones(value, from, to)))
 }
 

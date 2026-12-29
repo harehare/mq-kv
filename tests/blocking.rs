@@ -150,6 +150,14 @@ fn an_added_entry_wakes_every_reader_of_a_stream() {
     assert!(started.elapsed() >= Duration::from_millis(50));
     // Without BLOCK it does not wait.
     assert_eq!(first.run("XREAD STREAMS s $"), "*-1");
+
+    // `+` has the last entry at once, and without one waits as `$` does.
+    let last = "[[s [[2-1 [new 2]]]]]";
+    assert_eq!(first.run("XREAD BLOCK 0 STREAMS s +"), last);
+    first.send("XREAD BLOCK 0 STREAMS none +");
+    ran(&mut writer, "xread", 6);
+    writer.run("XADD none 1-1 f v");
+    assert_eq!(first.read(), "[[none [[1-1 [f v]]]]]");
 }
 
 #[test]

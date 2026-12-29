@@ -706,5 +706,9 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         }
     };
 
-    result.unwrap_or_else(|e| Reply::Error(e.message().into()))
+    result.unwrap_or_else(|e| match e {
+        // Named, as when the count is refused before the command is run.
+        Error::Arity => table::lookup(&args[0]).map_or_else(|| unknown(&args[0]), wrong_arity),
+        e => Reply::Error(e.message().into()),
+    })
 }

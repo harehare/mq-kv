@@ -463,18 +463,30 @@ pub(super) fn settle(db: &Db, args: &mut [Bytes]) {
     let Ok(read) = Read::parse(args) else {
         return;
     };
-    let count = read.keys.len();
+    let (count, grouped) = (read.keys.len(), read.group.is_some());
     let first_id = args.len() - count;
 
     for i in first_id..args.len() {
-        if args[i] == b"$" {
-            let last = match db.value(&args[i - count]) {
-                Some(Value::Stream(stream)) => stream.log.last_id(),
-                _ => StreamId::MIN,
-            };
+        let stream = match db.value(&args[i - count]) {
+            Some(Value::Stream(stream)) => Some(stream),
+            _ => None,
+        };
+        // `+` of a stream without entries waits for what is added, as `$` does.
+        let waits = args[i] == b"$"
+            || args[i] == b"+" && !grouped && stream.is_none_or(|s| s.log.is_empty());
+
+        if waits {
+            let last = stream.map_or(StreamId::MIN, |stream| stream.log.last_id());
             args[i] = last.to_string().into_bytes();
         }
     }
+}
+
+/// Where an `XREAD` of a stream begins.
+enum From {
+    New,
+    Last,
+    After(StreamId),
 }
 
 /// `XREAD [COUNT n] [BLOCK ms] STREAMS key... id...`
@@ -496,10 +508,27 @@ fn read(ctx: &mut Context, args: &[Bytes]) -> Result {
     let mut size = ReplySize::default();
 
     for (key, id) in wanted.keys.iter().zip(wanted.ids) {
-        // `$` is only what is added from now on: nothing, the first time.
-        let after = (id.as_slice() != b"$").then(|| parse_id(id)).transpose()?;
-        let (Some(stream), Some(after)) = (typed!(ctx, key, Stream), after) else {
+        // `$` is only what is added from now on: nothing, the first time. `+` is
+        // the last entry there is.
+        let from = match id.as_slice() {
+            b"$" => From::New,
+            b"+" => From::Last,
+            id => From::After(parse_id(id)?),
+        };
+        let Some(stream) = typed!(ctx, key, Stream) else {
             continue;
+        };
+        let after = match from {
+            From::New => continue,
+            From::After(id) => id,
+            From::Last => {
+                let mut newest = stream.log.range_back(StreamId::MIN, StreamId::MAX);
+                // No entry is `0-0`, so there is an ID before each.
+                match newest.next().and_then(|(id, _)| id.previous()) {
+                    Some(before) => before,
+                    None => continue,
+                }
+            }
         };
         let mut entries = stream.log.after(after).take(wanted.count).peekable();
 
