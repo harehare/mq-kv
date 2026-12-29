@@ -147,6 +147,8 @@ fn run() -> io::Result<()> {
         store.join_group(members, me).map_err(io::Error::other)?;
     }
 
+    // Before the settings are moved out of the options.
+    let lossy = options.loses_data_of_file();
     let mut ignored = Vec::new();
 
     for (name, value) in &options.settings {
@@ -189,6 +191,13 @@ fn run() -> io::Result<()> {
             } else {
                 "anyone who can connect can read and delete everything"
             }
+        );
+    }
+
+    if lossy {
+        eprintln!(
+            "mq-kv: warning: nothing is written to disk, so a restart loses all data. Unlike \
+             Valkey, mq-kv saves no snapshots: set `appendonly yes`, or `save \"\"` if that is meant"
         );
     }
 

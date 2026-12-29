@@ -520,6 +520,18 @@ impl Options {
         }
     }
 
+    /// Whether a restart loses data that the file may be expected to keep:
+    /// Valkey saves snapshots unless told `save ""`, and mq-kv has none.
+    pub fn loses_data_of_file(&self) -> bool {
+        let no_save = |(name, value): &(String, String)| {
+            name.eq_ignore_ascii_case("save") && value.is_empty()
+        };
+        self.file.is_some()
+            && self.aof().is_none()
+            && self.backup_every == 0
+            && !self.settings.iter().any(no_save)
+    }
+
     /// Fails where a log of Valkey's lies that would be passed over, leaving the
     /// server empty. To be called from --dir.
     pub fn check_foreign_log(&self) -> io::Result<()> {

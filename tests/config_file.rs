@@ -235,6 +235,19 @@ fn a_file_of_valkey_is_taken_but_for_what_would_not_be_done() {
     let ignored = "hz, client-output-buffer-limit";
     assert!(said.iter().any(|l| l.ends_with(ignored)), "{said:?}");
 
+    // Valkey would have saved snapshots of this; here nothing is kept.
+    let lost = |conf: &str| {
+        let (mut child, said, addr) = start_with(&dir, conf);
+        child.kill().ok();
+        child.wait().unwrap();
+        assert!(addr.is_some(), "{said:?}");
+        said.iter().any(|l| l.contains("a restart loses all data"))
+    };
+    assert!(lost("port 0\n"));
+    assert!(lost("port 0\nappendonly no\n"));
+    assert!(!lost("port 0\nsave \"\"\n"));
+    assert!(!lost("port 0\nappendonly yes\n"));
+
     for (line, why) in [
         ("daemonize yes", "only works as with 'no'"),
         ("databases 4", "only works as with '16'"),

@@ -96,3 +96,7 @@ name:
 The log is one file, not Valkey's `appendonlydir`. Where that directory holds a log,
 `appendonly yes` does not start an empty one beside it: follow the Valkey server with
 `--replicaof`, or load its dump with `--import-rdb`.
+
+`mq-kv` saves no snapshots, which `valkey-server` does unless told `save ""`. A file that
+neither turns on the log or backups nor says `save ""` starts with a warning that a restart
+loses all data.
