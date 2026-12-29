@@ -168,6 +168,8 @@ pub struct Config {
     /// Which keyspace events to publish, as bits; 0 for none. Set with
     /// [`Config::set_notify`].
     pub notify: u16,
+    /// The hosts listened on, as `CONFIG GET bind` names them.
+    pub bind: String,
     /// How to log, should it be turned on while running.
     pub log: LogSettings,
 }
@@ -186,6 +188,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             log: LogSettings::default(),
+            bind: String::new(),
             password: None,
             max_memory: None,
             policy: Policy::default(),

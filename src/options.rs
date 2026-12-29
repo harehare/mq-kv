@@ -505,6 +505,16 @@ impl Options {
         allowed.then_some(self.cluster_migration_barrier)
     }
 
+    /// The hosts to listen on, as `bind` lists them.
+    pub fn hosts(&self) -> String {
+        if let Some(bind) = &self.bind {
+            return bind.clone();
+        }
+
+        let host = self.addr.rsplit_once(':').map_or("", |(host, _)| host);
+        host.trim_matches(['[', ']']).to_string()
+    }
+
     /// The log there is, or would be if one were turned on.
     pub fn log_path(&self) -> &Path {
         let name = self.appendfilename.as_deref();

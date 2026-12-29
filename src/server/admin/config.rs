@@ -47,6 +47,9 @@ const ALIASES: [(&str, &str); 2] = [
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
 
+/// Settings that cannot change, so that `CONFIG REWRITE` leaves their lines be.
+const OF_THE_START: [&str; 4] = ["appendfilename", "bind", "dir", "port"];
+
 /// Each pair names one setting in the file, the one `CONFIG REWRITE` writes
 /// first.
 const SAME_IN_FILE: [(&str, &str); 5] = [
@@ -212,6 +215,8 @@ impl Store {
         let mut out: Vec<Setting> = self
             .parameters()
             .into_iter()
+            // Those of the start only: what the file says of them stands.
+            .filter(|(name, ..)| !OF_THE_START.contains(name))
             // The same settings under their other names.
             .filter(|(name, ..)| ALIASES.iter().all(|(_, other)| other != name))
             .map(|(name, _, value)| (name, vec![value]))
@@ -400,6 +405,20 @@ impl Store {
                 c.sync_timeout.map_or(0, |d| d.as_millis()).to_string(),
             ),
             ("group-size", ANY, size(c.group_size).to_string()),
+            ("bind", Kind::Special, c.bind.clone()),
+            (
+                "port",
+                Kind::Special,
+                self.port.map_or(String::new(), |p| p.to_string()),
+            ),
+            (
+                "appendfilename",
+                Kind::Special,
+                c.log
+                    .path
+                    .file_name()
+                    .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+            ),
             (
                 "dir",
                 Kind::Special,
@@ -655,7 +674,8 @@ impl Store {
                 found.retain(|(name, ..)| asked(patterns, name));
                 found.sort_by_key(|&(name, ..)| name);
                 let fixed = |name: &str| match name {
-                    "cluster-databases" | "databases" | "dir" | "save" => true,
+                    "appendfilename" | "bind" | "cluster-databases" | "databases" | "dir"
+                    | "port" | "save" => true,
                     // Follows from the members.
                     "group-size" => self.group.is_some(),
                     _ => false,

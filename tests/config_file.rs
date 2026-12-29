@@ -221,6 +221,20 @@ fn a_file_of_valkey_is_taken_but_for_what_would_not_be_done() {
     let mut client = Client::new(addr);
     client.run("SET a 1");
     let there = client.run("CONFIG GET dir");
+    let told = client.run("CONFIG GET port bind appendfilename");
+    for part in [
+        format!("port {}", addr.port()),
+        "bind 127.0.0.1 -::1".into(),
+        "appendfilename kept.aof".into(),
+    ] {
+        assert!(told.contains(&part), "{part}: {told}");
+    }
+    // None of them becomes a line of the file.
+    assert_eq!(client.run("CONFIG REWRITE"), "+OK");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("server.conf")).unwrap(),
+        conf
+    );
     let other = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
 
     // Where there is no IPv6, `-` lets the address be passed over.

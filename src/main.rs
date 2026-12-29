@@ -93,6 +93,7 @@ fn run() -> io::Result<()> {
     }
 
     let auto = log.auto;
+    config.bind = options.hosts();
     let mut store = Store::new(config);
 
     if let Some(acl) = acl {
