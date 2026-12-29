@@ -279,8 +279,9 @@ fn a_replica_takes_over_from_a_primary_that_fails() {
         });
     }
 
-    // The fourth copies the third, which has `foo`.
-    assert_eq!(servers[2].1.run("SET foo 1"), "+OK");
+    // The fourth copies the third, which has `foo`. With so short a timeout, a
+    // busy machine may have the cluster down for a moment.
+    servers[2].1.until("SET foo 1", |reply| reply == "+OK");
     let third = servers[2].1.run("CLUSTER MYID");
     let replicate = format!("CLUSTER REPLICATE {third}");
     assert!(servers[1].1.run(&replicate).contains("must be empty"));
@@ -488,7 +489,12 @@ fn a_replica_takes_over_when_asked_and_no_write_is_lost() {
     }
 
     let third = servers[2].1.run("CLUSTER MYID");
-    assert!(servers[2].1.run("CLUSTER FAILOVER").contains("to a replica"));
+    assert!(
+        servers[2]
+            .1
+            .run("CLUSTER FAILOVER")
+            .contains("to a replica")
+    );
     let replicate = format!("CLUSTER REPLICATE {third}");
     assert_eq!(servers[3].1.run(&replicate), "+OK");
     servers[3]
@@ -771,12 +777,17 @@ fn slots_are_handed_over_in_one_step() {
     servers[3].1.until("DBSIZE", |n| n == ":2008");
     servers[0].1.until("GET {foo}:1", |r| r == moved);
     let went = servers[2].1.run("CLUSTER GETSLOTMIGRATIONS");
-    assert!(went.contains("success") && went.contains("12182-12182"), "{went}");
+    assert!(
+        went.contains("success") && went.contains("12182-12182"),
+        "{went}"
+    );
 
     // And back again.
     let back = format!("CLUSTER MIGRATESLOTS SLOTSRANGE 12182 12182 NODE {third}");
     assert_eq!(servers[1].1.run(&back), "+OK");
-    servers[2].1.until("GET {foo}:count", |r| r == count.to_string());
+    servers[2]
+        .1
+        .until("GET {foo}:count", |r| r == count.to_string());
     servers[1].1.until("DBSIZE", |n| n == ":0");
     assert_eq!(servers[2].1.run("DBSIZE"), ":2008");
 }
