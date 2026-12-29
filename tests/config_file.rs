@@ -364,6 +364,23 @@ fn the_log_is_turned_on_while_running() {
 }
 
 #[test]
+fn a_log_that_cannot_be_started_is_given_up() {
+    let dir = common::temp("log-failed");
+    // Where the new file is to be written.
+    std::fs::create_dir(dir.join("appendonly.aof.rewrite")).unwrap();
+    let (mut child, said, addr) = start_with(&dir, "port 0\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    assert_eq!(client.run("CONFIG SET appendonly yes"), "+OK");
+    client.until("CONFIG GET appendonly", |reply| reply == "[appendonly no]");
+    assert_eq!(client.run("SET k 1"), "+OK");
+    assert!(!dir.join("appendonly.aof").exists());
+    assert!(!dir.join("appendonly.aof.starting").exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn port_zero_takes_a_free_port_and_tells_which() {
     let mut child = {
         let _alone = common::starting();
