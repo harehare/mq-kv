@@ -2,7 +2,7 @@
 name = "mq-kv"
 version = "0.1.0"
 edition = "2024"
-description = "An in-memory key-value store for Markdown, prompts, and agent memory"
+description = "An in-memory key-value store for Markdown and agent memory"
 license = "MIT"
 
 [dependencies]

@@ -15,7 +15,7 @@ use mq_kv::config_file;
 use mq_kv::eviction::{self, Policy};
 use mq_kv::server::{Config, parse_bytes};
 
-const ABOUT: &str = "An in-memory key-value store for Markdown, prompts and agent memory";
+const ABOUT: &str = "An in-memory key-value store for Markdown and agent memory";
 
 const AFTER_HELP: &str = "\
 FILE is a configuration file with a setting on each line, such as `maxmemory 1gb`.

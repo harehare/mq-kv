@@ -3,7 +3,7 @@
 
   <h1>mq-kv</h1>
 
-  <p>An in-memory key-value store for Markdown, prompts and agent memory.</p>
+  <p>An in-memory key-value store for Markdown and agent memory.</p>
 </div>
 
 `mq-kv` speaks the Redis protocol (RESP2 and RESP3), so existing clients work. On top of the usual
