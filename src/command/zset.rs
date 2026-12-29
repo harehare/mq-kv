@@ -91,8 +91,9 @@ fn bound(arg: &[u8]) -> std::result::Result<Bound<f64>, Error> {
     })
 }
 
-fn member_reply(items: &mut Vec<Reply>, member: &[u8], score: f64, with_scores: bool) {
-    items.push(Reply::Bulk(member.to_vec()));
+/// Takes the member as owned where the caller has it so, to copy it once only.
+fn member_reply(items: &mut Vec<Reply>, member: impl Into<Bytes>, score: f64, with_scores: bool) {
+    items.push(Reply::Bulk(member.into()));
 
     if with_scores {
         items.push(score_reply(score));
@@ -310,7 +311,7 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes], end: End) -> Result {
     let mut items = Vec::new();
 
     for (member, score) in &popped {
-        member_reply(&mut items, member, *score, true);
+        member_reply(&mut items, member.as_slice(), *score, true);
     }
 
     if !popped.is_empty() {
@@ -332,7 +333,7 @@ fn pop_first(ctx: &mut Context, keys: &[Bytes], end: End) -> Result {
         };
 
         let mut items = vec![Reply::Bulk(key.clone())];
-        member_reply(&mut items, &member, score, true);
+        member_reply(&mut items, member.as_slice(), score, true);
         ctx.log.zrem(key, [member]);
         ctx.remove_if_empty(key);
         return Ok(Reply::Array(items));

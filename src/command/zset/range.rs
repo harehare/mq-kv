@@ -95,10 +95,10 @@ pub(super) fn ranged(
     options: &[Bytes],
 ) -> Result {
     let (found, with_scores) = select(ctx, key, start, stop, options)?;
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(found.len() * (1 + usize::from(with_scores)));
 
     for (member, score) in found {
-        member_reply(&mut items, &member, score, with_scores);
+        member_reply(&mut items, member, score, with_scores);
     }
 
     Ok(Reply::Array(items))
