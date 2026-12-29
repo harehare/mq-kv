@@ -38,6 +38,7 @@ use crate::db::{Bytes, Databases, Db, Due, Object, Value};
 use crate::resp::Reply;
 pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
 pub use databases::run_in;
+pub use docs::catalog;
 pub(crate) use keys::CopyArgs;
 pub use list::Side;
 pub use log::{Log, Logged, Removal};

@@ -396,6 +396,15 @@ fn whole(spec: &Spec) -> Vec<Reply> {
     vec![text(&spec.name.to_lowercase()), Reply::Map(out)]
 }
 
+/// The name, arguments and summary of every command and subcommand, without the
+/// types of the arguments, which are for programs.
+pub fn catalog() -> impl Iterator<Item = (&'static str, String, &'static str)> {
+    ENTRIES.iter().map(|entry| {
+        let syntax = entry.syntax.replace(":integer", "").replace(":string", "");
+        (entry.name, syntax, entry.summary)
+    })
+}
+
 /// What `HELP` of a command with subcommands tells.
 pub(crate) fn help(spec: &Spec) -> Reply {
     let title = format!(

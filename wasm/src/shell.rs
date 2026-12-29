@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use mq_kv::command::table::{self, Category, Command, ConnectionCmd};
-use mq_kv::command::{Log, run_in, unknown, wrong_arity};
+use mq_kv::command::table::{self, Category, Command, ConnectionCmd, Spec};
+use mq_kv::command::{Log, catalog, run_in, unknown, wrong_arity};
 use mq_kv::db::{Databases, DbIndex, now_ms};
 use mq_kv::resp::{Args, Reply};
 
@@ -97,12 +97,7 @@ impl Shell {
             };
         }
 
-        let runs_here = matches!(
-            spec.category,
-            Category::Read | Category::Write | Category::Connection
-        ) && !matches!(spec.command, Command::Server(_) | Command::PubSub(_));
-
-        if !runs_here {
+        if !runs_here(&spec) {
             return Outcome::error(format!(
                 "ERR {} needs a server, which the playground does not have",
                 spec.name
@@ -122,6 +117,34 @@ impl Shell {
         );
         Outcome::of(&reply)
     }
+}
+
+/// Whether a command works without a server.
+fn runs_here(spec: &Spec) -> bool {
+    matches!(
+        spec.category,
+        Category::Read | Category::Write | Category::Connection
+    ) && !matches!(
+        spec.command,
+        Command::Server(_)
+            | Command::PubSub(_)
+            | Command::Transaction(_)
+            | Command::Connection(
+                ConnectionCmd::Auth
+                    | ConnectionCmd::Quit
+                    | ConnectionCmd::Reset
+                    | ConnectionCmd::Cluster
+                    | ConnectionCmd::Asking
+            )
+    )
+}
+
+/// The name, arguments and summary of each command that works here.
+pub fn commands() -> impl Iterator<Item = (&'static str, String, &'static str)> {
+    catalog().filter(|(name, ..)| {
+        let words: Vec<Vec<u8>> = name.split(' ').map(|w| w.as_bytes().to_vec()).collect();
+        table::classify(&words).is_some_and(|spec| runs_here(&spec))
+    })
 }
 
 /// The commands in `text`: one a line, but that quotes may span lines. Blank
@@ -362,6 +385,31 @@ mod tests {
         let mut shell = Shell::default();
         let reply = run(&mut shell, "MQ.EVAL '\"a\" + \"b\"' 0");
         assert_eq!(reply, "\"ab\"");
+    }
+
+    #[test]
+    fn no_command_offered_needs_a_server() {
+        let mut shell = Shell::default();
+        let mut names = Vec::new();
+
+        for (name, ..) in commands() {
+            let reply = run(&mut shell, name);
+            assert!(!reply.contains("needs a server"), "{name}: {reply}");
+            assert!(!reply.contains("not allowed here"), "{name}: {reply}");
+            assert!(
+                !reply.starts_with("(error) ERR unknown command '"),
+                "{name}: {reply}"
+            );
+            names.push(name);
+        }
+
+        for name in ["SET", "SELECT", "XGROUP CREATE", "MD.QUERY", "MQ.EVAL"] {
+            assert!(names.contains(&name), "{name}");
+        }
+
+        for name in ["SHUTDOWN", "SUBSCRIBE", "MULTI"] {
+            assert!(!names.contains(&name), "{name}");
+        }
     }
 
     #[test]

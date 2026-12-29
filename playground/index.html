@@ -4,10 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mq-kv playground</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
+  <img src="logo.svg" width="32" height="32" alt="">
   <h1>mq-kv <span>playground</span></h1>
   <p>Runs in this page. Nothing is sent anywhere, and reloading empties it.</p>
   <label>Example <select id="examples"></select></label>
@@ -17,15 +19,20 @@
 </header>
 <main>
   <section id="script-pane">
-    <h2>Commands <small>one a line; quotes may span lines</small></h2>
-    <textarea id="script" spellcheck="false" autocomplete="off" aria-label="Commands to run"></textarea>
+    <h2>Commands <small>one a line; quotes may span lines. Tab completes</small></h2>
+    <div class="editor">
+      <textarea id="script" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Commands to run"></textarea>
+    </div>
+    <p id="hint"></p>
   </section>
   <section id="output-pane">
     <h2>Replies</h2>
     <div id="output" aria-live="polite"></div>
     <form id="prompt">
       <label for="line" id="where">db0&gt;</label>
-      <input id="line" autocomplete="off" spellcheck="false" placeholder="type a command" disabled>
+      <div class="editor">
+        <input id="line" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="type a command" disabled>
+      </div>
     </form>
   </section>
   <aside>

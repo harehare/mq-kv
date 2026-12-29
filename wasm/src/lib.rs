@@ -5,7 +5,7 @@
 
 mod shell;
 
-pub use shell::{Outcome, Shell, split_commands};
+pub use shell::{Outcome, Shell, commands, split_commands};
 
 #[cfg(target_arch = "wasm32")]
 mod bindings {
@@ -43,9 +43,18 @@ mod bindings {
         }
     }
 
-    /// The commands in `text`: one a line, but that quotes may span lines.
+    /// Each command that works here as name, arguments and summary in turn.
     #[wasm_bindgen]
-    pub fn commands(text: &str) -> Vec<String> {
+    pub fn catalog() -> Vec<String> {
+        let commands = super::commands();
+        commands
+            .flat_map(|(name, syntax, summary)| [name.to_string(), syntax, summary.to_string()])
+            .collect()
+    }
+
+    /// The commands in `text`: one a line, but that quotes may span lines.
+    #[wasm_bindgen(js_name = commands)]
+    pub fn split(text: &str) -> Vec<String> {
         super::split_commands(text)
     }
 }

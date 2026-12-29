@@ -1,5 +1,7 @@
-import init, { Playground, commands } from "./pkg/mq_kv_wasm.js";
+import init, { Playground, catalog, commands } from "./pkg/mq_kv_wasm.js";
+import { complete, quote } from "./complete.js";
 import { examples } from "./examples.js";
+import { highlight, load, paint } from "./highlight.js";
 
 const MAX_KEYS = 500;
 const MAX_ENTRIES = 500;
@@ -22,15 +24,17 @@ let playground;
 const history = [];
 let at = 0;
 
-const quote = (name) =>
-  /^[^\s"'\\]+$/.test(name) ? name : `"${name.replace(/["\\]/g, "\\$&")}"`;
-
 function run(command) {
   const entry = document.createElement("div");
   entry.className = "entry";
   const typed = document.createElement("pre");
   typed.className = "command";
-  typed.textContent = `db${playground.database()}> ${command}`;
+  const where = document.createElement("span");
+  where.className = "where";
+  where.textContent = `db${playground.database()}> `;
+  const code = document.createElement("span");
+  paint(code, command);
+  typed.append(where, code);
   const reply = document.createElement("pre");
   reply.className = "reply";
   try {
@@ -48,11 +52,14 @@ function run(command) {
   output.scrollTop = output.scrollHeight;
 }
 
+function keys() {
+  const flat = playground?.keys(MAX_KEYS) ?? [];
+  return Array.from({ length: flat.length / 2 }, (_, i) => ({ type: flat[2 * i], name: flat[2 * i + 1] }));
+}
+
 function refresh() {
-  const flat = playground.keys(MAX_KEYS);
   const items = [];
-  for (let i = 0; i < flat.length; i += 2) {
-    const [kind, name] = [flat[i], flat[i + 1]];
+  for (const { type: kind, name } of keys()) {
     const button = document.createElement("button");
     button.type = "button";
     button.title = name;
@@ -119,8 +126,14 @@ $("examples").append(...examples.map((e, i) => new Option(e.name, i)));
 // A shared script is shown, not run: whoever opens it can read it first.
 $("script").value = shared() ?? examples[0].script;
 
+const repaint = highlight($("script"));
+const repaintLine = highlight($("line"));
+complete($("script"), { keys, hint: $("hint") });
+complete($("line"), { keys, hint: $("hint") });
+
 $("examples").addEventListener("change", (event) => {
   $("script").value = examples[event.target.value].script;
+  repaint();
   empty();
   runScript();
 });
@@ -150,6 +163,8 @@ $("prompt").addEventListener("submit", (event) => {
   history.push(command);
   at = history.length;
   $("line").value = "";
+  repaintLine();
+  $("hint").replaceChildren();
   run(command);
   refresh();
 });
@@ -159,6 +174,7 @@ $("line").addEventListener("keydown", (event) => {
   event.preventDefault();
   at = Math.min(Math.max(at + step, 0), history.length);
   $("line").value = history[at] ?? "";
+  repaintLine();
 });
 
 const controls = [$("run"), $("reset"), $("examples"), $("line")];
@@ -166,6 +182,8 @@ for (const control of controls) control.disabled = true;
 $("output").textContent = "Loading…";
 try {
   await init();
+  load(catalog());
+  repaint();
   empty();
   for (const control of controls) control.disabled = false;
 } catch (error) {

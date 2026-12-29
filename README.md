@@ -73,7 +73,8 @@ just playground   # builds with wasm-pack, then serves http://127.0.0.1:8765
 
 `playground/` is plain HTML and JavaScript, so it can be hosted as static files once
 `just build-wasm` has made `playground/pkg`. What needs a server, such as pub/sub,
-transactions, persistence, replication and access control, is not there.
+transactions, persistence, replication and access control, is not there. It colours what is typed, and completes
+command names, options and keys (Tab or Enter, Ctrl+Space to ask).
 
 ## Documentation
 
