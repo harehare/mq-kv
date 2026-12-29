@@ -42,7 +42,7 @@ pub use docs::catalog;
 pub(crate) use keys::CopyArgs;
 pub use list::Side;
 pub use log::{Log, Logged, Removal};
-pub(crate) use log::{claim_command, encode_in, entries_read};
+pub(crate) use log::{claim_command, encode_in, entries_read, start_in};
 pub(crate) use stream::{config_command, record_command};
 use table::{Blocks, Command, ScriptCmd, Spec};
 

@@ -318,11 +318,20 @@ fn line_reply(out: &mut Vec<u8>, kind: u8, text: &[u8]) {
 
 /// Encodes a command the way a client sends it.
 pub fn encode_command(args: &[Vec<u8>], out: &mut Vec<u8>) {
-    number_reply(out, b'*', args.len());
+    encode_command_start(args.len(), out);
 
     for arg in args {
-        bulk_reply(out, arg);
+        encode_argument(arg, out);
     }
+}
+
+/// Starts a command of `len` arguments, each to be added by `encode_argument`.
+pub(crate) fn encode_command_start(len: usize, out: &mut Vec<u8>) {
+    number_reply(out, b'*', len);
+}
+
+pub(crate) fn encode_argument(arg: &[u8], out: &mut Vec<u8>) {
+    bulk_reply(out, arg);
 }
 
 #[cfg(test)]

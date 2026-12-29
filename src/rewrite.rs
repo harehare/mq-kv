@@ -1,10 +1,16 @@
 //! The shortest command list that recreates a dataset.
 
+use std::borrow::Cow;
+use std::ops::Deref;
+
+use crate::resp;
 use crate::time::UnixMillis;
 use std::collections::BTreeSet;
 
 use crate::command::table::GroupVerb;
-use crate::command::{claim_command, config_command, encode_in, entries_read, record_command};
+use crate::command::{
+    claim_command, config_command, encode_in, entries_read, record_command, start_in,
+};
 use crate::db::{Bytes, Databases, Db, DbIndex, Object, Value};
 use crate::stream::{Stream, StreamId};
 
@@ -25,6 +31,21 @@ impl<'a> Sink<'a> {
     fn push(&mut self, args: &[Bytes]) {
         encode_in(self.db, args, self.out);
     }
+
+    /// Adds `name key` followed by the parts of each item, straight from where
+    /// they are.
+    fn push_items<T, const N: usize>(&mut self, name: &str, key: &[u8], items: &[[T; N]])
+    where
+        T: Deref<Target = [u8]>,
+    {
+        start_in(self.db, 2 + items.len() * N, self.out);
+        resp::encode_argument(name.as_bytes(), self.out);
+        resp::encode_argument(key, self.out);
+
+        for part in items.as_flattened() {
+            resp::encode_argument(part, self.out);
+        }
+    }
 }
 
 fn command(out: &mut Sink, name: &str, key: &[u8], rest: Vec<Bytes>) {
@@ -33,18 +54,27 @@ fn command(out: &mut Sink, name: &str, key: &[u8], rest: Vec<Bytes>) {
     out.push(&args);
 }
 
-fn batched<I>(out: &mut Sink, name: &str, key: &[u8], mut items: I)
-where
-    I: Iterator<Item = [Option<Bytes>; 2]>,
+/// Adds `items` to `key` with as many commands as it takes, `N` arguments for
+/// each item.
+fn batched<T, const N: usize>(
+    out: &mut Sink,
+    name: &str,
+    key: &[u8],
+    mut items: impl Iterator<Item = [T; N]>,
+) where
+    T: Deref<Target = [u8]>,
 {
+    let mut batch = Vec::with_capacity(BATCH);
+
     loop {
-        let batch: Vec<Bytes> = items.by_ref().take(BATCH).flatten().flatten().collect();
+        batch.extend(items.by_ref().take(BATCH));
 
         if batch.is_empty() {
             return;
         }
 
-        command(out, name, key, batch);
+        out.push_items(name, key, &batch);
+        batch.clear();
     }
 }
 
@@ -76,8 +106,6 @@ pub(crate) fn write_value(
     expiry: Option<UnixMillis>,
     now: u64,
 ) {
-    let one = |item: &[u8]| [Some(item.to_vec()), None];
-
     match value {
         Value::Str(v) => {
             let mut rest = vec![v.to_vec()];
@@ -102,9 +130,7 @@ pub(crate) fn write_value(
                 out,
                 "HSET",
                 key,
-                h.iter()
-                    .filter(|(f, _)| live(f))
-                    .map(|(f, v)| [Some(f.to_vec()), Some(v.to_vec())]),
+                h.iter().filter(|(f, _)| live(f)).map(|(f, v)| [f, v]),
             );
 
             for (field, _) in h.iter().filter(|(f, _)| live(f)) {
@@ -140,14 +166,16 @@ pub(crate) fn write_value(
                 }
             }
         }
-        Value::List(l) => batched(out, "RPUSH", key, l.iter().map(one)),
-        Value::Set(s) => batched(out, "SADD", key, s.iter().map(|m| one(&m))),
+        Value::List(l) => batched(out, "RPUSH", key, l.iter().map(|item| [item])),
+        Value::Set(s) => batched(out, "SADD", key, s.iter().map(|m| [m])),
         Value::ZSet(z) => batched(
             out,
             "ZADD",
             key,
-            z.iter()
-                .map(|(m, s)| [Some(s.to_string().into_bytes()), Some(m.to_vec())]),
+            z.iter().map(|(member, score)| {
+                let score = Cow::Owned(score.to_string().into_bytes());
+                [score, Cow::Borrowed(member)]
+            }),
         ),
     }
 

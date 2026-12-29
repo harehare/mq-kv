@@ -6,6 +6,7 @@ use super::keys::CopyArgs;
 use super::table::{BitCmd, Command, GeoCmd, GroupVerb, HllCmd, KeyCmd, SetCmd, Spec, ZSetCmd};
 use crate::db::{Bytes, DbIndex};
 use crate::recall::NoteId;
+use crate::resp;
 use crate::resp::Args;
 use crate::stream::StreamId;
 use crate::time::UnixMillis;
@@ -116,17 +117,25 @@ impl Logged {
     }
 }
 
-/// Encodes a command of the database `db`.
-pub(crate) fn encode_in(db: DbIndex, args: &[Bytes], out: &mut Vec<u8>) {
+/// Starts a command of the database `db` with `len` arguments, each to be added
+/// by `resp::encode_argument`.
+pub(crate) fn start_in(db: DbIndex, len: usize, out: &mut Vec<u8>) {
     if db == DbIndex::FIRST {
-        return crate::resp::encode_command(args, out);
+        return resp::encode_command_start(len, out);
     }
 
-    let mut marked = Vec::with_capacity(args.len() + 2);
-    marked.push(IN_DB.to_vec());
-    marked.push(db.to_string().into_bytes());
-    marked.extend_from_slice(args);
-    crate::resp::encode_command(&marked, out);
+    resp::encode_command_start(len + 2, out);
+    resp::encode_argument(IN_DB, out);
+    resp::encode_argument(db.to_string().as_bytes(), out);
+}
+
+/// Encodes a command of the database `db`.
+pub(crate) fn encode_in(db: DbIndex, args: &[Bytes], out: &mut Vec<u8>) {
+    start_in(db, args.len(), out);
+
+    for arg in args {
+        resp::encode_argument(arg, out);
+    }
 }
 
 /// Changes waiting to be written out.
