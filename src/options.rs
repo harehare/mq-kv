@@ -9,6 +9,7 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum};
 
+use crate::valkey_conf;
 use mq_kv::address::Address;
 use mq_kv::aof::{Fix, Fsync};
 use mq_kv::config_file;
@@ -85,19 +86,29 @@ pub struct Options {
     /// Where to listen [default: 127.0.0.1:6380]
     #[arg(value_name = "ADDR")]
     address: Option<String>,
-    /// The host of ADDR alone
-    #[arg(long, value_name = "HOST")]
+    /// The hosts of ADDR, one or several with spaces between. One after `-` may
+    /// be missing
+    #[arg(long, value_name = "HOSTS", allow_hyphen_values = true)]
     bind: Option<String>,
     /// The port of ADDR alone; with 0, a free one, told when listening
     #[arg(long)]
     port: Option<u16>,
 
+    /// Where to work: other paths are from here
+    #[arg(long, value_name = "DIR", help_heading = "Persistence")]
+    pub dir: Option<PathBuf>,
     /// Log every change, and load it at the next start
     #[arg(long, value_name = "PATH", help_heading = "Persistence")]
     aof: Option<PathBuf>,
-    /// Log to --aof, or else to appendonly.aof; no logs nowhere
+    /// Log to --aof, or else to --appendfilename; no logs nowhere
     #[arg(long, value_name = "yes|no", help_heading = "Persistence")]
     appendonly: Option<YesNo>,
+    /// The log of --appendonly yes [default: appendonly.aof]
+    #[arg(long, value_name = "NAME", help_heading = "Persistence")]
+    appendfilename: Option<PathBuf>,
+    /// Where Valkey would keep its log, which is not to be started over
+    #[arg(long, value_name = "NAME", help_heading = "Persistence")]
+    appenddirname: Option<PathBuf>,
     /// always, everysec or no
     #[arg(long, value_name = "WHEN", value_parser = str::parse::<Fsync>, help_heading = "Persistence")]
     pub appendfsync: Option<Fsync>,
@@ -283,6 +294,9 @@ pub struct Options {
     pub settings: Settings,
     #[arg(skip)]
     pub addr: String,
+    /// Further addresses to listen on, and whether each may be missing.
+    #[arg(skip)]
+    pub also: Vec<(String, bool)>,
 }
 
 /// The settings a configuration file stands for, each with its line and the
@@ -301,6 +315,12 @@ fn read_config(path: &Path) -> io::Result<Vec<(usize, Vec<String>)>> {
             continue;
         };
         let name = name.to_ascii_lowercase();
+        let mut words: Vec<String> = words.collect();
+
+        if valkey_conf::SEVERAL_WORDS.contains(&name.as_str()) && words.len() > 1 {
+            words = vec![words.join(" ")];
+        }
+
         let values = if matches!(name.as_str(), "replicaof" | "slaveof") {
             2
         } else {
@@ -318,6 +338,21 @@ fn read_config(path: &Path) -> io::Result<Vec<(usize, Vec<String>)>> {
     }
 
     Ok(settings)
+}
+
+/// `host:port`, as Valkey writes hosts.
+fn address(host: &str, port: &str) -> String {
+    let host = match host {
+        "*" => "0.0.0.0",
+        "::*" => "::",
+        host => host,
+    };
+
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn at_line(path: &Path, number: usize, what: &str) -> io::Error {
@@ -422,36 +457,45 @@ impl Options {
             }
         };
         let mut options = Self::from_arg_matches(&matches).map_err(io::Error::other)?;
-        options.addr = options.listen_on(&matches);
+        let mut addrs = options.listen_on(&matches).into_iter();
+        // The first is the one others are told of.
+        options.addr = addrs.next().map(|(addr, _)| addr).unwrap_or_default();
+        options.also = addrs.collect();
         options.file = file;
         options.settings = settings;
         Ok(Some(options))
     }
 
-    /// ADDR, with the host and port that were given after it.
-    fn listen_on(&self, matches: &ArgMatches) -> String {
+    /// ADDR, with the hosts and port that were given after it: each address to
+    /// listen on, and whether it may be missing.
+    fn listen_on(&self, matches: &ArgMatches) -> Vec<(String, bool)> {
         let addr = self.address.as_deref().unwrap_or(DEFAULT_ADDR);
-        let (mut host, mut port) = match addr.rsplit_once(':') {
+        let (host, mut port) = match addr.rsplit_once(':') {
             Some((host, port)) => (host.to_string(), port.to_string()),
             None => (addr.to_string(), String::new()),
         };
         // Those of a file give way to an ADDR of the command line.
         let after =
             |name| self.address.is_none() || matches.index_of(name) > matches.index_of("address");
-        let mut changed = false;
+        let bind = self.bind.as_ref().filter(|_| after("bind"));
+        let given = self.port.filter(|_| after("port"));
 
-        if let Some(bind) = self.bind.as_ref().filter(|_| after("bind")) {
-            (host, changed) = (bind.clone(), true);
+        if bind.is_none() && given.is_none() {
+            return vec![(addr.to_string(), false)];
         }
 
-        if let Some(given) = self.port.filter(|_| after("port")) {
-            (port, changed) = (given.to_string(), true);
+        if let Some(given) = given {
+            port = given.to_string();
         }
 
-        match changed {
-            true => format!("{host}:{port}"),
-            false => addr.to_string(),
-        }
+        let hosts = bind.map_or(host.as_str(), String::as_str);
+        hosts
+            .split_whitespace()
+            .map(|host| match host.strip_prefix('-') {
+                Some(host) => (address(host, &port), true),
+                None => (address(host, &port), false),
+            })
+            .collect()
     }
 
     /// How many replicas a primary of a cluster keeps when one may move from it
@@ -465,9 +509,37 @@ impl Options {
     pub fn aof(&self) -> Option<&Path> {
         match self.appendonly {
             Some(YesNo::No) => None,
-            Some(YesNo::Yes) => Some(self.aof.as_deref().unwrap_or(Path::new(DEFAULT_AOF))),
+            Some(YesNo::Yes) => {
+                let name = self
+                    .appendfilename
+                    .as_deref()
+                    .unwrap_or(Path::new(DEFAULT_AOF));
+                Some(self.aof.as_deref().unwrap_or(name))
+            }
             None => self.aof.as_deref(),
         }
+    }
+
+    /// Fails where a log of Valkey's lies that would be passed over, leaving the
+    /// server empty. To be called from --dir.
+    pub fn check_foreign_log(&self) -> io::Result<()> {
+        let Some(log) = self.aof().filter(|_| self.aof.is_none()) else {
+            return Ok(());
+        };
+        let dir = self.appenddirname.as_deref();
+        let dir = dir.unwrap_or(Path::new("appendonlydir"));
+        let mut manifest = dir.join(log).into_os_string();
+        manifest.push(".manifest");
+
+        if !Path::new(&manifest).exists() {
+            return Ok(());
+        }
+
+        Err(io::Error::other(format!(
+            "{} holds a log of Valkey, which mq-kv cannot read; follow that server with \
+             --replicaof, or load its dump with --import-rdb",
+            dir.display()
+        )))
     }
 
     pub fn clustered(&self) -> bool {

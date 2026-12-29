@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use mio::Waker;
 
 pub use admin::config::parse_bytes;
-pub use event_loop::run;
+pub use event_loop::{run, run_all};
 
 use crate::acl::Acl;
 use crate::aof::{Aof, Position};

@@ -167,6 +167,101 @@ fn appendonly_logs_to_a_file_of_its_own_choosing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A server started in `dir` with `conf`: what it said until it listened, and
+/// the address, or all it said if it never did.
+fn start_with(
+    dir: &std::path::Path,
+    conf: &str,
+) -> (
+    std::process::Child,
+    Vec<String>,
+    Option<std::net::SocketAddr>,
+) {
+    let file = dir.join("server.conf");
+    std::fs::write(&file, conf).unwrap();
+    let mut child = {
+        let _alone = common::starting();
+        Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+            .current_dir(dir)
+            .arg("server.conf")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut said = Vec::new();
+    let mut addr = None;
+
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        addr = line
+            .strip_prefix("mq-kv listening on ")
+            .map(|a| a.parse().unwrap());
+        said.push(line);
+
+        if addr.is_some() {
+            break;
+        }
+    }
+
+    std::thread::spawn(move || lines.for_each(drop));
+    (child, said, addr)
+}
+
+#[test]
+fn a_file_of_valkey_is_taken_but_for_what_would_not_be_done() {
+    let dir = common::temp("valkey-conf");
+    std::fs::create_dir(dir.join("data")).unwrap();
+
+    let conf = "port 0\nbind 127.0.0.1 -::1\ndir data\nappendonly yes\n\
+                appendfilename \"kept.aof\"\ndatabases 16\ndaemonize no\nlogfile \"\"\n\
+                hz 10\nclient-output-buffer-limit pubsub 32mb 8mb 60\n";
+    let (mut child, said, addr) = start_with(&dir, conf);
+    let addr = addr.unwrap_or_else(|| panic!("{said:?}"));
+    let mut client = Client::new(addr);
+    client.run("SET a 1");
+    let there = client.run("CONFIG GET dir");
+    let other = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+
+    // Where there is no IPv6, `-` lets the address be passed over.
+    if said.iter().any(|line| line.contains("also listening on")) {
+        assert_eq!(Client::new(other).run("GET a"), "1");
+    }
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(there.ends_with("data]"), "{there}");
+    assert!(dir.join("data/kept.aof").exists());
+    let ignored = "hz, client-output-buffer-limit";
+    assert!(said.iter().any(|l| l.ends_with(ignored)), "{said:?}");
+
+    for (line, why) in [
+        ("daemonize yes", "only works as with 'no'"),
+        ("databases 4", "only works as with '16'"),
+        ("save 3600 1", "only works as with ''"),
+        ("replica-priority 0", "only works as with '100'"),
+        ("hzz 10", "cannot set 'hzz'"),
+    ] {
+        let (mut child, said, addr) = start_with(&dir, &format!("port 0\n{line}\n"));
+        child.kill().ok();
+        child.wait().unwrap();
+        assert!(addr.is_none(), "{line}");
+        assert!(said.iter().any(|l| l.contains(why)), "{line}: {said:?}");
+    }
+
+    // A log of Valkey's is not passed over for an empty one.
+    let theirs = dir.join("data/appendonlydir");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("appendonly.aof.manifest"), "").unwrap();
+    let (mut child, said, addr) = start_with(&dir, "port 0\ndir data\nappendonly yes\n");
+    child.kill().ok();
+    child.wait().unwrap();
+    assert!(addr.is_none());
+    assert!(said.iter().any(|l| l.contains("log of Valkey")), "{said:?}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn port_zero_takes_a_free_port_and_tells_which() {
     let mut child = {

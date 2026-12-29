@@ -1,7 +1,8 @@
 mod options;
+mod valkey_conf;
 
 use std::io;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
 use options::Options;
+use valkey_conf::Verdict;
 
 /// Looks over the log or backup at `path`, and mends it if asked to. Fails if it
 /// is left damaged.
@@ -40,11 +42,20 @@ fn run() -> io::Result<()> {
         return Ok(());
     };
 
+    // As Valkey does: what follows is found from there.
+    let file = options.file.as_ref().map(std::path::absolute).transpose()?;
+
+    if let Some(dir) = &options.dir {
+        std::env::set_current_dir(dir)
+            .map_err(|e| io::Error::other(format!("--dir {}: {e}", dir.display())))?;
+    }
+
     if let Some(path) = &options.check_aof {
         return check_aof(path, options.fix);
     }
 
     options.check_combination()?;
+    options.check_foreign_log()?;
     let primary = options.primary()?;
     let mut config = options.config();
     let identity = (options.tls_cert.as_deref(), options.tls_key.as_deref());
@@ -136,12 +147,34 @@ fn run() -> io::Result<()> {
         store.join_group(members, me).map_err(io::Error::other)?;
     }
 
-    for (name, value) in options.settings {
-        if !store.configure(&name, &value) {
-            return Err(io::Error::other(format!(
-                "cannot set '{name}' to '{value}'"
-            )));
+    let mut ignored = Vec::new();
+
+    for (name, value) in &options.settings {
+        if store.configure(name, value) {
+            continue;
         }
+
+        let refused = format!("cannot set '{name}' to '{value}'");
+
+        match valkey_conf::judge(name, value) {
+            Verdict::Accepted => {}
+            Verdict::Ignored => ignored.push(name.as_str()),
+            Verdict::Only(values) => {
+                let values = values.join("' or '");
+                return Err(io::Error::other(format!(
+                    "{refused}: mq-kv only works as with '{values}'"
+                )));
+            }
+            Verdict::Unknown => return Err(io::Error::other(refused)),
+        }
+    }
+
+    if !ignored.is_empty() {
+        ignored.dedup();
+        eprintln!(
+            "mq-kv: warning: ignoring settings for what mq-kv has not got: {}",
+            ignored.join(", ")
+        );
     }
 
     if !store.dbs.is_empty() {
@@ -165,12 +198,34 @@ fn run() -> io::Result<()> {
         store.follow(primary);
     }
 
-    if let Some(file) = options.file {
+    if let Some(file) = file {
         store.use_config_file(file);
     }
 
     store.stop_when(stop_signals()?);
-    server::run(listener, store)
+    let mut listeners = vec![listener];
+    let port = listeners[0].local_addr()?.port();
+
+    for (addr, optional) in &options.also {
+        let bound = addr
+            .parse()
+            .map_err(io::Error::other)
+            .and_then(|mut addr: SocketAddr| {
+                addr.set_port(port);
+                mio::net::TcpListener::bind(addr)
+            });
+
+        match bound {
+            Ok(listener) => {
+                eprintln!("mq-kv also listening on {}", listener.local_addr()?);
+                listeners.push(listener);
+            }
+            Err(e) if *optional => eprintln!("mq-kv: warning: not listening on {addr}: {e}"),
+            Err(e) => return Err(io::Error::other(format!("cannot listen on {addr}: {e}"))),
+        }
+    }
+
+    server::run_all(listeners, store)
 }
 
 /// A flag that `SIGTERM` and `SIGINT` set. A second signal ends the process at

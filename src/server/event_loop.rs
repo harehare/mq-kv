@@ -368,6 +368,12 @@ struct Server {
 }
 
 impl Server {
+    fn accept_all(&mut self, listeners: &[TcpListener]) -> io::Result<()> {
+        listeners
+            .iter()
+            .try_for_each(|listener| self.accept(listener))
+    }
+
     fn accept(&mut self, listener: &TcpListener) -> io::Result<()> {
         loop {
             let (mut socket, addr) = match listener.accept() {
@@ -653,12 +659,24 @@ fn is_remote(ip: IpAddr) -> bool {
 }
 
 /// Serves clients on `listener` until a fatal error.
-pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
+pub fn run(listener: TcpListener, store: Store) -> io::Result<()> {
+    run_all(vec![listener], store)
+}
+
+/// Like `run`, on several addresses. The port of the first is the one told of.
+pub fn run_all(mut listeners: Vec<TcpListener>, mut store: Store) -> io::Result<()> {
     let poll = Poll::new()?;
     let mut events = Events::with_capacity(1024);
-    poll.registry()
-        .register(&mut listener, LISTENER, Interest::READABLE)?;
-    store.port = listener.local_addr().ok().map(|addr| addr.port());
+    // Under one token: whichever has someone waiting, all are asked.
+    for listener in &mut listeners {
+        poll.registry()
+            .register(listener, LISTENER, Interest::READABLE)?;
+    }
+
+    store.port = listeners
+        .first()
+        .and_then(|listener| listener.local_addr().ok())
+        .map(|addr| addr.port());
     store.set_waker(Waker::new(poll.registry(), WAKER)?);
     let mut server = Server {
         poll,
@@ -697,7 +715,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
 
         for event in &events {
             match event.token() {
-                LISTENER => server.accept(&listener)?,
+                LISTENER => server.accept_all(&listeners)?,
                 WAKER => {
                     server.store.apply_upstream();
                     server.store.commit()?;
@@ -718,7 +736,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
             server.store.cron()?;
 
             if server.refused {
-                server.accept(&listener)?;
+                server.accept_all(&listeners)?;
             }
 
             last_cron = Instant::now();

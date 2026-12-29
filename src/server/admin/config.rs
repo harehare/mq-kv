@@ -401,6 +401,11 @@ impl Store {
             ),
             ("group-size", ANY, size(c.group_size).to_string()),
             (
+                "dir",
+                Kind::Special,
+                std::env::current_dir().map_or(String::new(), |d| d.display().to_string()),
+            ),
+            (
                 "appendonly",
                 Kind::Bool,
                 if self.aof.is_some() { "yes" } else { "no" }.into(),
@@ -646,7 +651,7 @@ impl Store {
                 found.retain(|(name, ..)| asked(patterns, name));
                 found.sort_by_key(|&(name, ..)| name);
                 let fixed = |name: &str| match name {
-                    "appendonly" | "cluster-databases" | "databases" | "save" => true,
+                    "appendonly" | "cluster-databases" | "databases" | "dir" | "save" => true,
                     // Follows from the members.
                     "group-size" => self.group.is_some(),
                     _ => false,

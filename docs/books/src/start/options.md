@@ -10,8 +10,11 @@ to mean no TCP at all.)
 
 | Option | Meaning | Default |
 | --- | --- | --- |
+| `--bind HOSTS` | One or several hosts, with spaces between; one after `-` may be missing | |
+| `--dir DIR` | Where to work, as other paths are from here | where started |
 | `--aof PATH` | Append-only file | off |
-| `--appendonly yes\|no` | As in `valkey.conf`: `yes` logs to `--aof`, or else to `appendonly.aof`; `no` logs nowhere | |
+| `--appendonly yes\|no` | As in `valkey.conf`: `yes` logs to `--aof`, or else to `--appendfilename`; `no` logs nowhere | |
+| `--appendfilename NAME` | The log of `--appendonly yes` | `appendonly.aof` |
 | `--appendfsync always\|everysec\|no` | When writes reach the disk | `everysec` |
 | `--aof-rewrite-min-size BYTES[kb\|mb\|gb]` | No automatic rewrite below this | 64 MiB |
 | `--aof-rewrite-percentage N` | Growth that triggers a rewrite; 0 disables | 100 |
@@ -77,3 +80,19 @@ cannot be applied stops the start.
 Other lines and comments stay as they are, so a password given in the environment is not
 copied into the file. ACL users are kept by `ACL SAVE`, not here.
 
+### A file of Valkey's
+
+A `valkey.conf` may be given as it is. Settings `mq-kv` has no setting for are treated by
+name:
+
+- What tunes something `mq-kv` has not got, such as `hz` or `hash-max-listpack-entries`, is
+  ignored, and named in a warning at the start.
+- What would change what the server does is taken only with the value that means what
+  `mq-kv` does: `daemonize no`, `databases 16`, `logfile ""`, `save ""`,
+  `replica-read-only yes`, `replica-serve-stale-data yes`, `replica-priority 100` and
+  `aof-load-truncated yes`, among others. With another value the server does not start.
+- Any other name is refused, so that a misspelled one is not passed over.
+
+The log is one file, not Valkey's `appendonlydir`. Where that directory holds a log,
+`appendonly yes` does not start an empty one beside it: follow the Valkey server with
+`--replicaof`, or load its dump with `--import-rdb`.
