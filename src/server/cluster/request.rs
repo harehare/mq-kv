@@ -54,6 +54,13 @@ pub(super) enum Request<'a> {
     },
     Failover(Mode),
     HoldFor(NodeId),
+    MigrateSlots(Vec<(NodeId, Slots)>),
+    CancelMigrations,
+    GetMigrations,
+    /// `SYNCSLOTS BEGIN`
+    ImportSlots(NodeId, Slots),
+    /// `SYNCSLOTS TAKE`
+    TakeSlots,
     CountKeys(Slot),
     GetKeys(Slot, usize),
     Meet(IpAddr, u16),
@@ -117,6 +124,16 @@ impl<'a> Request<'a> {
                 Self::Failover(Mode::Takeover)
             }
             ("FAILOVER", [_]) => return Err(error("ERR syntax error")),
+            ("MIGRATESLOTS", [_, ..]) => Self::MigrateSlots(migrations(args)?),
+            ("CANCELSLOTMIGRATIONS", []) => Self::CancelMigrations,
+            ("GETSLOTMIGRATIONS", []) => Self::GetMigrations,
+            ("SYNCSLOTS", [word, source, ranges @ ..])
+                if word.eq_ignore_ascii_case(b"BEGIN") && !ranges.is_empty() =>
+            {
+                let source = known_id(source, "ERR Unknown node")?;
+                Self::ImportSlots(source, slot_set(&named_slots(ranges, true)?))
+            }
+            ("SYNCSLOTS", [word]) if word.eq_ignore_ascii_case(b"TAKE") => Self::TakeSlots,
             ("MFSTART", [id]) => Self::HoldFor(known_id(id, "ERR Unknown node")?),
             ("VOTE-REQUEST", [epoch, candidate, primary, word @ ..]) if word.len() <= 1 => {
                 let forced = word.first().is_some_and(|w| w == b"FORCE");
@@ -166,6 +183,38 @@ impl<'a> Request<'a> {
             _ => return Err(unknown(sub)),
         })
     }
+}
+
+fn slot_set(slots: &[Slot]) -> Slots {
+    let mut set = Slots::default();
+    slots.iter().for_each(|&slot| set.set(slot, true));
+    set
+}
+
+/// `SLOTSRANGE start end [start end ...] NODE id`, once or more.
+fn migrations(mut args: &[Bytes]) -> Result<Vec<(NodeId, Slots)>, Reply> {
+    let syntax = || error("ERR syntax error");
+    let mut groups = Vec::new();
+
+    while let [word, rest @ ..] = args {
+        let end = rest.iter().position(|a| a.eq_ignore_ascii_case(b"NODE"));
+        let (Some(end), true) = (end, word.eq_ignore_ascii_case(b"SLOTSRANGE")) else {
+            return Err(syntax());
+        };
+        let [_, id, after @ ..] = &rest[end..] else {
+            return Err(syntax());
+        };
+
+        if end == 0 {
+            return Err(syntax());
+        }
+
+        let slots = slot_set(&named_slots(&rest[..end], true)?);
+        groups.push((known_id(id, "ERR Unknown node")?, slots));
+        args = after;
+    }
+
+    Ok(groups)
 }
 
 fn slot_of(arg: &[u8]) -> Result<Slot, Reply> {

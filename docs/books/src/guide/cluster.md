@@ -89,8 +89,30 @@ host:port`, which cluster clients follow, and a command on several keys that are
 sides is answered `TRYAGAIN`. A server waits while a key is sent, so a very large one holds
 up the others on it.
 
-If a move is cut short, by a server failing for instance, `valkey-cli --cluster check` shows
-the open slot and `--cluster fix` closes it, once every server that serves slots is back.
+### In one step
+
+`CLUSTER MIGRATESLOTS`, as in Valkey 9, sent to the primary that serves the slots, hands
+them to another without `ASK` or `TRYAGAIN` for clients:
+
+```sh
+valkey-cli -h 10.0.0.1 -p 6380 cluster migrateslots slotsrange 0 1000 node NODE-ID
+valkey-cli -h 10.0.0.1 -p 6380 cluster getslotmigrations
+```
+
+The keys are copied a little at a time while commands go on. Writes are then held back for
+a moment, the rest is sent, and the other takes the slots; clients are answered `MOVED`
+from then on. `OK` only says that it has started.
+
+- If it fails, or `CLUSTER CANCELSLOTMIGRATIONS` is sent first, the slots stay where they
+  were and the other drops what it had received.
+- Expiry and eviction wait on the receiving server meanwhile. It should have room: if it
+  must evict what is arriving, the move fails.
+- `KEYS`, `SCAN` and `DBSIZE` there count keys that are still arriving.
+- The last writes may be held back for up to 10 seconds, when the other does not answer.
+
+If a move made with `valkey-cli` is cut short, by a server failing for instance,
+`valkey-cli --cluster check` shows the open slot and `--cluster fix` closes it, once every
+server that serves slots is back.
 
 ## Running it
 
@@ -107,5 +129,4 @@ the open slot and `--cluster fix` closes it, once every server that serves slots
 
 ## Not yet
 
-- **Atomic slot migration** (`CLUSTER MIGRATESLOTS`), which moves a slot in one step.
 - `mq-kv` and Valkey servers cannot be in one cluster.

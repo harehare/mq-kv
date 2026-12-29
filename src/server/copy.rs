@@ -13,6 +13,7 @@ use super::backlog::mark;
 use super::{ClientId, Store};
 use crate::aof::{Aof, write_entry};
 use crate::command::table::{self, Category, Command, KeyCmd};
+use crate::cluster::Slots;
 use crate::command::{Logged, encode_in};
 use crate::db::{Bytes, Databases, DbIndex};
 use crate::replication::SNAPSHOT_END;
@@ -51,6 +52,8 @@ struct FilesDue {
 
 /// How far a copy has got.
 pub(super) struct Copying {
+    /// Only these slots are copied, if said.
+    only: Option<Slots>,
     /// All databases and slots before this have been sent, `None` once all
     /// have.
     next: Option<(DbIndex, Slot)>,
@@ -61,6 +64,7 @@ pub(super) struct Copying {
 impl Default for Copying {
     fn default() -> Self {
         Self {
+            only: None,
             next: Some((DbIndex::FIRST, Slot::FIRST)),
             early: HashSet::new(),
         }
@@ -68,9 +72,22 @@ impl Default for Copying {
 }
 
 impl Copying {
+    /// A copy of the keys of `slots` alone.
+    pub(super) fn of(slots: Slots) -> Self {
+        Self {
+            only: Some(slots),
+            ..Self::default()
+        }
+    }
+
+    fn wants(&self, slot: Slot) -> bool {
+        self.only.as_ref().is_none_or(|only| only.has(slot))
+    }
+
     /// Whether the slot of `key` has been sent.
     fn has_passed(&self, db: DbIndex, key: &[u8]) -> bool {
-        self.next.is_none_or(|next| (db, Slot::of(key)) < next)
+        let slot = Slot::of(key);
+        self.wants(slot) && self.next.is_none_or(|next| (db, slot) < next)
     }
 
     fn was_early(&self, db: DbIndex, key: &[u8]) -> bool {
@@ -82,7 +99,7 @@ impl Copying {
     }
 
     /// Passes on what `commands`, just run, changed.
-    fn follow(&mut self, dbs: &Databases, commands: &[Logged], out: &mut Vec<u8>) {
+    pub(super) fn follow(&mut self, dbs: &Databases, commands: &[Logged], out: &mut Vec<u8>) {
         let mut whole = Vec::new();
         let mut mixed = false;
 
@@ -159,7 +176,7 @@ impl Copying {
     }
 
     /// Adds the next keys to `out`. `false` once there are no more.
-    fn advance(&mut self, dbs: &Databases, out: &mut Vec<u8>) -> bool {
+    pub(super) fn advance(&mut self, dbs: &Databases, out: &mut Vec<u8>) -> bool {
         let target = out.len() + CHUNK;
 
         while out.len() < target {
@@ -173,7 +190,9 @@ impl Copying {
                 continue;
             };
 
-            for (key, object) in db.dict.slot(slot) {
+            let wanted = self.wants(slot);
+
+            for (key, object) in db.dict.slot(slot).filter(|_| wanted) {
                 if !self.was_early(index, key) {
                     write_entry(out, index, db, key, object, KEEP_EXPIRED);
                 }
@@ -204,6 +223,7 @@ impl Store {
     /// Passes what `commands`, just run, changed to all copies being made.
     pub(super) fn follow_copies(&mut self, commands: &[Logged]) {
         self.follow_file_copies(commands);
+        self.follow_export(commands);
 
         for replica in self.replicas.values_mut() {
             if let Some(copying) = &mut replica.copying {

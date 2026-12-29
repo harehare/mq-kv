@@ -160,6 +160,12 @@ impl Store {
     /// When this primary stops holding writes back for a replica, if it does.
     pub(in crate::server) fn handover_end(&self) -> Option<Instant> {
         let cluster = self.cluster.as_ref()?;
+
+        // Or slots are about to be given up.
+        if let Some(until) = cluster.transfers.held_until() {
+            return Some(until);
+        }
+
         let until = cluster.health.held_until?;
         let view = &cluster.view;
         // Not once the replica has taken the slots.

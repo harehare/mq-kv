@@ -6,6 +6,7 @@ mod gossip;
 mod health;
 mod manual;
 mod orphan;
+mod transfer;
 mod migration;
 mod note;
 mod publish;
@@ -50,6 +51,8 @@ pub(super) struct Cluster {
     /// A replica may move to a primary left with none if its own keeps this
     /// many; `None` never moves it.
     spare_beyond: Option<usize>,
+    /// Slots on their way in one step.
+    pub(super) transfers: transfer::Transfers,
     /// The primary seen without a replica, and since when.
     orphaned: Option<(NodeId, Instant)>,
     /// Those this one tells, by where they are.
@@ -142,6 +145,7 @@ impl Store {
             timeout,
             banned: HashMap::new(),
             spare_beyond,
+            transfers: Default::default(),
             orphaned: None,
             peers: HashMap::new(),
             told_at: None,

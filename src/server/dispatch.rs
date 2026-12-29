@@ -584,8 +584,15 @@ impl Store {
             !self.unseen.is_empty() && self.running.is_some_and(|id| self.unseen.contains(&id));
         self.dbs[db].unseen = unseen;
 
-        if self.config.import_mode {
-            let source = self.running.is_some_and(|id| self.importing.contains(&id));
+        // What sends slots here says what of them is to go, as a source does.
+        let transfers = self.cluster.as_ref().map(|c| &c.transfers);
+        let sends_slots = self
+            .running
+            .is_some_and(|id| transfers.is_some_and(|t| t.is_sender(id)));
+        let importing = self.config.import_mode || sends_slots;
+
+        if importing {
+            let source = sends_slots || self.running.is_some_and(|id| self.importing.contains(&id));
             let due = match spec.category {
                 _ if source => Due::Keep,
                 Category::Write => Due::Remove,
@@ -599,7 +606,11 @@ impl Store {
         // What a replica is told to run does not count.
         self.dbs[db].lookups.counting = false;
 
-        if self.config.import_mode {
+        if !sends_slots {
+            self.spoil_imports_on_flush(spec);
+        }
+
+        if importing {
             for db in DbIndex::all() {
                 self.dbs[db].unpark();
                 self.dbs[db].due = Due::Remove;

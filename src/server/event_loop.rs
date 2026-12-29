@@ -733,6 +733,7 @@ pub fn run(mut listener: TcpListener, mut store: Store) -> io::Result<()> {
         server.release();
         // After it, so that the replies to what the replica has are sent.
         server.store.tend_failover();
+        server.store.tend_transfers();
         server.store.request_acks();
 
         for id in server.copies_due() {

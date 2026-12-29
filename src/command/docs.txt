@@ -52,6 +52,10 @@ CLUSTER SLOTS # Lists ranges of slots and who serves them.
 CLUSTER VOTE-REQUEST epoch:integer candidate:string primary:string [FORCE] # A replica asks to take over.
 CLUSTER FAILOVER [FORCE | TAKEOVER] # Has a replica take over from its primary.
 CLUSTER MFSTART replica-id:string # A replica asks its primary to stop writing before it takes over.
+CLUSTER MIGRATESLOTS SLOTSRANGE start:integer end:integer [start end ...] NODE node-id:string [SLOTSRANGE ...] # Hands slots to other primaries in one step each.
+CLUSTER CANCELSLOTMIGRATIONS # Gives up handing over slots.
+CLUSTER GETSLOTMIGRATIONS # Tells how handing over slots goes and went.
+CLUSTER SYNCSLOTS BEGIN|TAKE [source-id] [start end ...] # What a primary that hands over slots sends.
 ASKING # Only of use in a cluster, which this is not.
 READONLY # Does nothing, as a replica may always be read.
 READWRITE # Does nothing, as a replica may always be read.

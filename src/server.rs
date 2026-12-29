@@ -461,6 +461,11 @@ impl Store {
                 return false;
             };
 
+            if let Some(cluster) = &mut self.cluster {
+                let why = "A key was evicted as it came";
+                cluster.transfers.spoil(Some(&key), why);
+            }
+
             self.dbs[db].remove(&key);
             self.stats.evicted += 1;
             self.record_deletion(db, &key);
@@ -494,6 +499,7 @@ impl Store {
             // What is not counted now would be missed by those that come back.
             || self.backlog.is_some()
             || !self.file_copies.is_empty()
+            || self.cluster.as_ref().is_some_and(|c| c.transfers.is_exporting())
             || !self.watchers.is_empty()
             || !self.tracking.is_idle()
             || !self.blocking.is_idle()
@@ -584,6 +590,7 @@ impl Store {
         self.unsubscribe_all(id);
         self.pubsub.set_protocol(id, resp::Protocol::Resp2);
         self.unblock(id);
+        self.abandon_import(id);
         self.sessions.remove(&id);
         self.replicas.remove(&id);
         self.drop_postponed(id);
@@ -596,7 +603,9 @@ impl Store {
     /// Removes some of what has expired in `db`, and notes whether much is left.
     fn expire_some(&mut self, db: DbIndex, now: u64) {
         // The source it imports from says what is to go.
-        if self.config.import_mode {
+        let taking = self.cluster.as_ref();
+
+        if self.config.import_mode || taking.is_some_and(|c| c.transfers.is_importing()) {
             return;
         }
 

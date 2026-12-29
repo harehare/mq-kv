@@ -22,7 +22,7 @@ const BAN: Duration = Duration::from_secs(60);
 /// holds.
 impl Cluster {
     /// Notes a change to what this server says of itself, to be saved and told.
-    fn changed(&mut self) {
+    pub(super) fn changed(&mut self) {
         self.view.changed();
         self.dirty = true;
     }
@@ -241,6 +241,11 @@ impl Store {
             } => return Ok(self.cluster_vote(epoch, candidate, primary, forced)),
             Request::Failover(mode) => return self.manual_failover(mode),
             Request::HoldFor(replica) => return self.hold_for_replica(replica),
+            Request::MigrateSlots(groups) => return cluster.migrate_slots(groups),
+            Request::CancelMigrations => return cluster.cancel_migrations(),
+            Request::GetMigrations => return Ok(cluster.migrations()),
+            Request::ImportSlots(source, slots) => return self.begin_import(id, source, slots),
+            Request::TakeSlots => return self.take_slots(id),
             Request::MyId => bulk(view.me.id.to_string()),
             Request::MyShardId => bulk(view.me.shard.to_string()),
             Request::Info => bulk(cluster_info(cluster)),

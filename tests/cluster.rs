@@ -640,3 +640,139 @@ fn a_spare_replica_moves_to_a_primary_left_with_none() {
     let mine = stayed.lines().find(|l| l.contains("myself")).unwrap();
     assert!(mine.contains(&format!("slave {third}")), "{mine}");
 }
+
+#[test]
+fn slots_are_handed_over_in_one_step() {
+    let dir = temp("cluster-migrate-slots");
+    let at: Vec<String> = (0..4).map(|_| common::free_addr().to_string()).collect();
+    let mut servers: Vec<_> = (0..4).map(|n| member(&dir, n, Some(&at[n]))).collect();
+    let ranges = ["0 5460", "5461 10922", "10923 16383"];
+
+    for (n, (_, client)) in servers.iter_mut().take(3).enumerate() {
+        let added = client.run(&format!("CLUSTER ADDSLOTSRANGE {}", ranges[n]));
+        assert_eq!(added, "+OK");
+        let epoch = format!("CLUSTER SET-CONFIG-EPOCH {}", n + 1);
+        assert_eq!(client.run(&epoch), "+OK");
+    }
+
+    for other in &at[1..] {
+        let (ip, port) = other.rsplit_once(':').unwrap();
+        let met = servers[0].1.run(&format!("CLUSTER MEET {ip} {port}"));
+        assert_eq!(met, "+OK");
+    }
+
+    for (_, client) in &mut servers {
+        client.until("CLUSTER INFO", |info| {
+            info.contains("cluster_state:ok") && info.contains("cluster_known_nodes:4")
+        });
+    }
+
+    // The fourth copies the second, which takes the slots.
+    let second = servers[1].1.run("CLUSTER MYID");
+    let replicate = format!("CLUSTER REPLICATE {second}");
+    assert_eq!(servers[3].1.run(&replicate), "+OK");
+    servers[3]
+        .1
+        .until("INFO replication", |i| i.contains("master_link_status:up"));
+
+    // `{foo}` is in slot 12182, the third's. There is enough to take a while.
+    let big = "v".repeat(1000);
+
+    for n in 0..2000 {
+        let set = format!("SET {{foo}}:{n} {big}{n}");
+        assert_eq!(servers[2].1.run(&set), "+OK");
+    }
+
+    for command in [
+        "HSET {foo}:hash a 1 b 2",
+        "RPUSH {foo}:list x y z",
+        "SADD {foo}:set m n",
+        "ZADD {foo}:zset 1 one 2 two",
+        "XADD {foo}:stream 1-1 f v",
+        "XGROUP CREATE {foo}:stream g 0",
+        "XREADGROUP GROUP g c STREAMS {foo}:stream >",
+        "SET {foo}:brief soon PX 600000",
+    ] {
+        let reply = servers[2].1.run(command);
+        assert!(!reply.starts_with('-'), "{command}: {reply}");
+    }
+
+    let third = servers[2].1.run("CLUSTER MYID");
+    let go = format!("CLUSTER MIGRATESLOTS SLOTSRANGE 12182 12182 NODE {second}");
+    assert!(servers[0].1.run(&go).contains("is not served by this node"));
+
+    // One that cannot take them leaves them where they are.
+    assert_eq!(servers[1].1.run("CONFIG SET maxmemory 1mb"), "+OK");
+    assert_eq!(servers[2].1.run(&go), "+OK");
+    servers[2].1.until("CLUSTER GETSLOTMIGRATIONS", |r| {
+        r.contains("failed") && r.contains("OOM")
+    });
+    assert_eq!(servers[1].1.run("CONFIG SET maxmemory 0"), "+OK");
+    servers[1].1.until("DBSIZE", |n| n == ":0");
+    assert_eq!(servers[2].1.run("DBSIZE"), ":2006");
+
+    // One that is called off leaves them where they are, too.
+    assert_eq!(servers[2].1.run("MULTI"), "+OK");
+    assert_eq!(servers[2].1.run(&go), "+QUEUED");
+    let cancel = servers[2].1.run("CLUSTER CANCELSLOTMIGRATIONS");
+    assert_eq!(cancel, "+QUEUED");
+    assert_eq!(servers[2].1.run("EXEC"), "[+OK +OK]");
+    servers[1].1.until("DBSIZE", |n| n == ":0");
+    assert_eq!(servers[2].1.run("DBSIZE"), ":2006");
+
+    // Writes go on while the slot moves.
+    assert_eq!(servers[2].1.run(&go), "+OK");
+    let mut count = 0;
+
+    loop {
+        let reply = servers[2].1.run("INCR {foo}:count");
+
+        if reply.starts_with("-MOVED") {
+            break;
+        }
+
+        count += 1;
+        assert_eq!(reply, format!(":{count}"));
+        let added = servers[2].1.run(&format!("RPUSH {{foo}}:grows {count}"));
+
+        if added.starts_with("-MOVED") {
+            break;
+        }
+
+        assert_eq!(added, format!(":{count}"));
+        assert!(count < 100_000, "it never moved");
+    }
+
+    let moved = format!("-MOVED 12182 {}", at[1]);
+    assert_eq!(servers[2].1.run("GET {foo}:1"), moved);
+    assert_eq!(servers[2].1.run("DBSIZE"), ":0");
+    let target = &mut servers[1].1;
+    assert_eq!(target.run("GET {foo}:count"), count.to_string());
+    let grown = target.run("LLEN {foo}:grows");
+    assert!(
+        grown == format!(":{count}") || grown == format!(":{}", count - 1),
+        "{grown} of {count}"
+    );
+    assert_eq!(target.run("DBSIZE"), ":2008");
+    assert_eq!(target.run("GET {foo}:1999"), format!("{big}1999"));
+    assert_eq!(target.run("HGET {foo}:hash b"), "2");
+    assert_eq!(target.run("LINDEX {foo}:list 2"), "z");
+    assert_eq!(target.run("SCARD {foo}:set"), ":2");
+    assert_eq!(target.run("ZSCORE {foo}:zset two"), "2");
+    assert_eq!(target.run("XLEN {foo}:stream"), ":1");
+    assert_eq!(target.run("XACK {foo}:stream g 1-1"), ":1");
+    assert!(target.run("PTTL {foo}:brief").starts_with(":5"));
+
+    // Its replica has them too, and the others learn whose they are.
+    servers[3].1.until("DBSIZE", |n| n == ":2008");
+    servers[0].1.until("GET {foo}:1", |r| r == moved);
+    let went = servers[2].1.run("CLUSTER GETSLOTMIGRATIONS");
+    assert!(went.contains("success") && went.contains("12182-12182"), "{went}");
+
+    // And back again.
+    let back = format!("CLUSTER MIGRATESLOTS SLOTSRANGE 12182 12182 NODE {third}");
+    assert_eq!(servers[1].1.run(&back), "+OK");
+    servers[2].1.until("GET {foo}:count", |r| r == count.to_string());
+    servers[1].1.until("DBSIZE", |n| n == ":0");
+    assert_eq!(servers[2].1.run("DBSIZE"), ":2008");
+}

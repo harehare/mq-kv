@@ -119,6 +119,16 @@ impl Store {
             _ => keys.extend(spec.keys(args)),
         }
 
+        // What sends slots here is taken before they are this server's.
+        let sends = |key: &&[u8]| {
+            let cluster = self.cluster.as_ref();
+            cluster.is_some_and(|c| c.transfers.sends(id, Slot::of(key)))
+        };
+
+        if !keys.is_empty() && keys.iter().all(sends) {
+            return Ok(());
+        }
+
         let how = match spec.command {
             // They go where they are, moving or not.
             Command::Keys(KeyCmd::Migrate) => How::Here,

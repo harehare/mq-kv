@@ -24,4 +24,4 @@ times cannot take all the memory. This covers `MGET`, `HMGET`, the random picks,
 of commands.
 
 A [cluster](../guide/cluster.md) redirects clients as Valkey does. It has replicas,
-failover and moving of slots, but no `CLUSTER FAILOVER` or `CLUSTER MIGRATESLOTS` yet.
+automatic and manual failover, and moving of slots by key or in one step.
