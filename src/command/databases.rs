@@ -4,7 +4,7 @@
 use super::keys::{self, CopyArgs};
 use super::table::{Category, Command, ConnectionCmd, KeyCmd, Spec};
 use super::{Context, Error, Log, Result, run};
-use crate::db::{Bytes, Databases, DbIndex, DbSet};
+use crate::db::{Bytes, Databases, DbIndex, DbSet, Freeing};
 use crate::resp::Reply;
 
 /// Runs a command for a client that is in the database `at`. The number of
@@ -41,7 +41,9 @@ fn run_across(
     args: &[Bytes],
 ) -> Reply {
     let result = match command {
-        KeyCmd::Flushall => super::check_flush(args).map(|()| flush_all(dbs, log, args)),
+        KeyCmd::Flushall => {
+            super::check_flush(args).map(|freeing| flush_all(dbs, freeing, log, args))
+        }
         KeyCmd::Swapdb => swap(dbs, log, args),
         KeyCmd::Move => move_key(dbs, at, now, log, args),
         _ => copy(dbs, at, now, log, args),
@@ -50,8 +52,8 @@ fn run_across(
     result.unwrap_or_else(|e| Reply::Error(e.message().into()))
 }
 
-fn flush_all(dbs: &mut Databases, log: &mut Log, args: &[Bytes]) -> Reply {
-    dbs.clear();
+fn flush_all(dbs: &mut Databases, freeing: Freeing, log: &mut Log, args: &[Bytes]) -> Reply {
+    dbs.clear(freeing);
     // Of no database in particular.
     log.set_db(DbIndex::FIRST);
     log.verbatim(args);

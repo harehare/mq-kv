@@ -72,6 +72,15 @@ pub enum Due {
     Keep,
 }
 
+/// Where what is removed all at once is freed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Freeing {
+    /// Before going on.
+    Now,
+    /// On another thread. It counts towards `maxmemory` until it is freed.
+    Later,
+}
+
 /// The data set of one database.
 #[derive(Default)]
 pub struct Db {
@@ -256,9 +265,14 @@ impl Db {
     }
 
     /// Deletes every key.
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self, freeing: Freeing) {
         let (expired, lookups, due) = (self.expired, self.lookups, self.due);
-        *self = Self::default();
+        let old = std::mem::take(self);
+
+        if freeing == Freeing::Later && !old.dict.is_empty() {
+            crate::lazyfree::send(old);
+        }
+
         self.due = due;
         self.expired = expired;
         self.lookups = lookups;

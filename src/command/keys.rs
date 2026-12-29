@@ -21,8 +21,7 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
         },
         KeyCmd::Dbsize => Ok(Reply::count(ctx.db.listed_len())),
         KeyCmd::Flushdb | KeyCmd::Flushall => {
-            check_flush(args)?;
-            ctx.db.clear();
+            ctx.db.clear(check_flush(args)?);
             ctx.record(args);
             Ok(Reply::ok())
         }

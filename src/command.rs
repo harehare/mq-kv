@@ -34,7 +34,7 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use crate::collections::Cell;
-use crate::db::{Bytes, Databases, Db, Due, Object, Value};
+use crate::db::{Bytes, Databases, Db, Due, Freeing, Object, Value};
 use crate::resp::Reply;
 pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
 pub use databases::run_in;
@@ -223,17 +223,13 @@ pub(crate) fn replaying_log() -> bool {
 }
 
 /// Refuses anything but the one optional `ASYNC` or `SYNC` of a flush.
-pub(crate) fn check_flush(args: &[Bytes]) -> std::result::Result<(), Error> {
-    let known = match args {
-        [_] => true,
-        [_, how] => how.eq_ignore_ascii_case(b"ASYNC") || how.eq_ignore_ascii_case(b"SYNC"),
-        _ => false,
-    };
-
-    if known || replaying_log() {
-        Ok(())
-    } else {
-        Err(Error::Syntax)
+pub(crate) fn check_flush(args: &[Bytes]) -> std::result::Result<Freeing, Error> {
+    match args {
+        [_] => Ok(Freeing::Later),
+        [_, how] if how.eq_ignore_ascii_case(b"ASYNC") => Ok(Freeing::Later),
+        [_, how] if how.eq_ignore_ascii_case(b"SYNC") => Ok(Freeing::Now),
+        _ if replaying_log() => Ok(Freeing::Later),
+        _ => Err(Error::Syntax),
     }
 }
 

@@ -1,4 +1,4 @@
-//! Freeing large values away from the event loop, for `UNLINK`.
+//! Freeing what is large away from the event loop, for `UNLINK` and flushing.
 
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Sender};
@@ -9,10 +9,10 @@ use crate::db::Value;
 const SMALL: usize = 1024;
 
 /// The thread that frees, started by the first large value.
-static FREEING: OnceLock<Option<Sender<Value>>> = OnceLock::new();
+static FREEING: OnceLock<Option<Sender<Box<dyn Send>>>> = OnceLock::new();
 
-fn start() -> Option<Sender<Value>> {
-    let (send, receive) = mpsc::channel::<Value>();
+fn start() -> Option<Sender<Box<dyn Send>>> {
+    let (send, receive) = mpsc::channel::<Box<dyn Send>>();
 
     std::thread::Builder::new()
         .name("lazyfree".into())
@@ -37,12 +37,15 @@ fn elements(value: &Value) -> usize {
 /// Frees `value`, on another thread if that would take long. It counts towards
 /// `maxmemory` until it is freed.
 pub fn free(value: Value) {
-    if elements(&value) <= SMALL {
-        return;
+    if elements(&value) > SMALL {
+        send(value);
     }
+}
 
+/// Frees `what` on the other thread, or here if there is none.
+pub fn send(what: impl Send + 'static) {
     if let Some(thread) = FREEING.get_or_init(start) {
         // What cannot be sent comes back and is freed here.
-        let _ = thread.send(value);
+        let _ = thread.send(Box::new(what));
     }
 }

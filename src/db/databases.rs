@@ -1,6 +1,6 @@
 //! The numbered databases, of which a client is in one at a time.
 
-use crate::db::Db;
+use crate::db::{Db, Freeing};
 use crate::intset::integer;
 
 /// The number of a numbered database, always under `DbIndex::COUNT`.
@@ -129,7 +129,7 @@ impl Databases {
     }
 
     /// Deletes every key of every database.
-    pub fn clear(&mut self) {
-        self.0.iter_mut().for_each(Db::clear);
+    pub fn clear(&mut self, freeing: Freeing) {
+        self.0.iter_mut().for_each(|db| db.clear(freeing));
     }
 }
