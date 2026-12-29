@@ -37,8 +37,7 @@ header {
   background: var(--panel);
   border-bottom: 3px solid var(--yellow);
 }
-h1 { margin: 0; font-size: 18px; }
-h1 span { color: var(--accent); font-weight: 500; }
+h1 { margin: 0; font-size: 18px; color: var(--accent); }
 header p, small, kbd { color: var(--dim); font-weight: normal; }
 header p { margin: 0; margin-right: auto; font-size: 12px; }
 button, select, input, textarea { font: inherit; color: inherit; }

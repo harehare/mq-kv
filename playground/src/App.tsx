@@ -72,10 +72,8 @@ export function App() {
   return (
     <CatalogContext value={shell.catalog}>
       <header>
-        <img src="./logo.svg" width="32" height="32" alt="" />
-        <h1>
-          mq-kv <span>playground</span>
-        </h1>
+        <img src="./logo.svg" width="32" height="32" alt="mq-kv" />
+        <h1>playground</h1>
         <p>Runs in this page. Nothing is sent anywhere, and reloading empties it.</p>
         <label>
           Example{" "}
