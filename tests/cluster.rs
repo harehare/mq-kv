@@ -604,9 +604,13 @@ fn a_spare_replica_moves_to_a_primary_left_with_none() {
             .until("INFO replication", |i| i.contains("master_link_status:up"));
     }
 
-    servers[0].1.until("CLUSTER NODES", |nodes| {
-        nodes.matches(&format!("slave {third}")).count() == 2
-    });
+    // Whoever may move has to have heard who copies whom.
+    for n in [0, 3, 4] {
+        servers[n].1.until("CLUSTER NODES", |nodes| {
+            nodes.matches(&format!("slave {third}")).count() == 2
+                && nodes.contains(&format!("slave {second}"))
+        });
+    }
 
     drop(servers.pop());
 
