@@ -1,5 +1,5 @@
 // Each runs on empty data.
-export const examples = [
+export const examples: { name: string; script: string }[] = [
   {
     name: "Basics",
     script: `SET greeting "hello, world"

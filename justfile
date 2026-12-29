@@ -2,9 +2,21 @@
 build-wasm:
     wasm-pack build wasm --release --target web --out-dir ../playground/pkg --no-pack
 
-# Serves the playground at http://127.0.0.1:8765
-playground: build-wasm
-    python3 -m http.server 8765 --bind 127.0.0.1 --directory playground
+# Installs what the page needs, its Node too. Needs pnpm.
+install-playground:
+    cd playground && pnpm install
+
+# Serves the playground at http://127.0.0.1:8765, reloading as it is edited.
+playground: build-wasm install-playground
+    cd playground && pnpm dev
+
+# Builds it as static files in playground/dist.
+build-playground: build-wasm install-playground
+    cd playground && pnpm build
+
+# Type-checks and tests the page. Needs `build-wasm` to have run.
+test-playground: install-playground
+    cd playground && pnpm exec tsc --noEmit && pnpm test
 
 # Tests what the playground runs, natively.
 test-wasm:

@@ -71,10 +71,14 @@ rustup target add wasm32-unknown-unknown
 just playground   # builds with wasm-pack, then serves http://127.0.0.1:8765
 ```
 
-`playground/` is plain HTML and JavaScript, so it can be hosted as static files once
-`just build-wasm` has made `playground/pkg`. What needs a server, such as pub/sub,
-transactions, persistence, replication and access control, is not there. It colours what is typed, and completes
-command names, options and keys (Tab or Enter, Ctrl+Space to ask).
+It needs [wasm-pack](https://github.com/drager/wasm-pack) and [pnpm](https://pnpm.io), which
+fetches the Node it names. `playground/` is React and TypeScript, built by Vite.
+`just build-playground` makes static files in `playground/dist`, and `just test-playground`
+checks the types and runs the tests.
+
+What needs a server, such as pub/sub, transactions, persistence, replication and access
+control, is not there. The page colours what is typed, and completes command names,
+options and keys (Tab or Enter, Ctrl+Space to ask).
 
 ## Documentation
 
