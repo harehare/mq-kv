@@ -5,14 +5,14 @@ mod command;
 mod gossip;
 mod health;
 mod manual;
-mod orphan;
-mod transfer;
 mod migration;
 mod note;
+mod orphan;
 mod publish;
 mod report;
 mod request;
 mod route;
+mod transfer;
 
 use std::collections::HashMap;
 use std::io;
@@ -188,7 +188,6 @@ impl Store {
             if let Some(peer) = cluster.peers.get_mut(&from) {
                 peer.asked = false;
             }
-
 
             if let Some(gossip) = records.filter(|_| !stalled).and_then(|r| Gossip::parse(&r))
                 && cluster.hear(gossip, &from.host).is_some()
