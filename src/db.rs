@@ -1,8 +1,10 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
+use crate::cluster::Slots;
 use crate::expiry::{Expiries, Place};
 use crate::footprint::Samples;
 use crate::intset::integer;
+use crate::slot::Slot;
 use crate::time::UnixMillis;
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -679,12 +681,30 @@ pub struct Db {
     pub lookups: Lookups,
     /// Whether what runs now does not count as a use of the keys.
     pub unseen: bool,
+    /// Slots whose keys are still arriving from another server of a cluster.
+    /// They are not this one's yet, so they are neither listed nor counted.
+    pub incoming: Option<Slots>,
 }
 
 impl Db {
     /// An empty data set.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether `key` is among those that are listed.
+    pub fn lists(&self, key: &[u8]) -> bool {
+        self.incoming
+            .as_ref()
+            .is_none_or(|slots| !slots.has(Slot::of(key)))
+    }
+
+    /// How many keys are listed.
+    pub fn listed_len(&self) -> usize {
+        let hidden = self.incoming.as_ref().map_or(0, |incoming| {
+            incoming.iter().map(|slot| self.dict.slot_len(slot)).sum()
+        });
+        self.dict.len() - hidden
     }
 
     /// Loads what commands on `keys` will read. Changes nothing.

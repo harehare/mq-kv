@@ -833,6 +833,11 @@ fn emptying_a_server_does_not_empty_the_one_its_slots_go_to() {
     servers[0]
         .1
         .until("CLUSTER GETSLOTMIGRATIONS", |r| r.contains("receiving"));
+    // What is arriving is not its own yet.
+    assert_eq!(servers[0].1.run("DBSIZE"), ":1");
+    assert_eq!(servers[0].1.run("KEYS *"), "[{bar}:kept]");
+    assert_eq!(servers[0].1.run("SCAN 0 COUNT 100"), "[0 [{bar}:kept]]");
+    assert_eq!(servers[0].1.run("RANDOMKEY"), "{bar}:kept");
     assert_eq!(servers[1].1.run("FLUSHALL"), "+OK");
     assert_eq!(servers[0].1.run("CLIENT UNPAUSE"), "+OK");
     servers[1]

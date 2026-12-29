@@ -23,7 +23,7 @@ use super::{Cluster, error};
 use crate::cluster::{NodeId, Slots, View};
 use crate::resp::Reply;
 use crate::server::ClientId;
-use crate::slot::{SLOTS, Slot};
+use crate::slot::Slot;
 
 /// How many finished ones `GETSLOTMIGRATIONS` still tells of.
 const REMEMBERED: usize = 16;
@@ -88,6 +88,17 @@ impl Transfers {
         self.imports.get(&id).is_some_and(|i| i.slots.has(slot))
     }
 
+    /// The slots whose keys are arriving, if any are.
+    fn incoming(&self) -> Option<Slots> {
+        let mut all = Slots::default();
+
+        for import in self.imports.values() {
+            import.slots.iter().for_each(|slot| all.set(slot, true));
+        }
+
+        (!self.imports.is_empty()).then_some(all)
+    }
+
     pub(in crate::server) fn is_sender(&self, id: ClientId) -> bool {
         self.imports.contains_key(&id)
     }
@@ -104,17 +115,11 @@ impl Transfers {
     }
 }
 
-fn all(slots: &Slots) -> impl Iterator<Item = Slot> {
-    (0..SLOTS)
-        .map(|n| Slot::wrapping(n as u64))
-        .filter(|&slot| slots.has(slot))
-}
-
 /// `0-5 9-9`
 fn ranges(slots: &Slots) -> String {
     let mut ranges: Vec<(u16, u16)> = Vec::new();
 
-    for slot in all(slots).map(Slot::get) {
+    for slot in slots.iter().map(Slot::get) {
         match ranges.last_mut() {
             Some((_, last)) if *last + 1 == slot => *last = slot,
             _ => ranges.push((slot, slot)),
@@ -127,7 +132,7 @@ fn ranges(slots: &Slots) -> String {
 
 fn serves_all(view: &View, id: NodeId, slots: &Slots) -> bool {
     let served = view.served(id);
-    all(slots).all(|slot| served.has(slot))
+    slots.iter().all(|slot| served.has(slot))
 }
 
 impl Cluster {
@@ -144,7 +149,7 @@ impl Cluster {
         let going = self.transfers.export.iter().map(|e| &e.slots);
 
         for slots in queued.chain(going) {
-            all(slots).for_each(|slot| named.set(slot, true));
+            slots.iter().for_each(|slot| named.set(slot, true));
         }
 
         for (target, slots) in &groups {
@@ -158,7 +163,7 @@ impl Cluster {
 
             let served = view.served(view.me.id);
 
-            for slot in all(slots) {
+            for slot in slots.iter() {
                 let why = if !served.has(slot) {
                     "is not served by this node"
                 } else if view.moving.contains_key(&slot) {

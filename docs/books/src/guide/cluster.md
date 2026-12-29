@@ -107,7 +107,8 @@ from then on. `OK` only says that it has started.
   were and the other drops what it had received.
 - Expiry and eviction wait on the receiving server meanwhile. It should have room: if it
   must evict what is arriving, the move fails.
-- `KEYS`, `SCAN` and `DBSIZE` there count keys that are still arriving.
+- Keys still arriving there are not listed or counted by `KEYS`, `SCAN`, `DBSIZE` and
+  `RANDOMKEY`; its replicas do list them.
 - The last writes may be held back for up to 10 seconds, when the other does not answer.
 
 If a move made with `valkey-cli` is cut short, by a server failing for instance,

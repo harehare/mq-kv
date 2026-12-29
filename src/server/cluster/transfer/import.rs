@@ -1,8 +1,9 @@
 //! The side that takes slots.
 
-use super::{Direction, all, serves_all};
+use super::{Direction, serves_all};
 use crate::cluster::{NodeId, Slots};
 use crate::command::table;
+use crate::db::DbIndex;
 use crate::resp::Reply;
 use crate::server::cluster::error;
 use crate::server::copy::empties;
@@ -38,7 +39,7 @@ impl Store {
             return Err(error("ERR Those slots are not the sender's to give"));
         }
 
-        let busy = all(&slots).any(|slot| {
+        let busy = slots.iter().any(|slot| {
             view.moving.contains_key(&slot) || transfers.imports.values().any(|i| i.slots.has(slot))
         });
 
@@ -56,6 +57,7 @@ impl Store {
                 spoilt: None,
             };
             cluster.transfers.imports.insert(id, import);
+            self.dbs[DbIndex::FIRST].incoming = cluster.transfers.incoming();
         }
 
         Ok(Reply::ok())
@@ -83,9 +85,10 @@ impl Store {
             return Err(error("ERR No slots are being sent here"));
         };
         cluster.view.take_new_epoch();
+        self.dbs[DbIndex::FIRST].incoming = cluster.transfers.incoming();
         let me = cluster.view.me.id;
 
-        for slot in all(&import.slots) {
+        for slot in import.slots.iter() {
             cluster.view.assign(slot, me);
         }
 
@@ -114,8 +117,11 @@ impl Store {
             .transfers
             .remember(Direction::Import, slots, import.source, why);
 
+        let replica = cluster.view.me.is_replica();
+        self.dbs[DbIndex::FIRST].incoming = cluster.transfers.incoming();
+
         // A replica holds what its primary does.
-        if !cluster.view.me.is_replica() {
+        if !replica {
             self.drop_slots(&import.slots);
         }
     }

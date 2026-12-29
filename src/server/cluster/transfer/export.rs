@@ -4,7 +4,7 @@ use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use super::wire::{self, Trouble};
-use super::{Direction, all, ranges, serves_all};
+use super::{Direction, ranges, serves_all};
 use crate::cluster::{NodeId, Slots};
 use crate::command::{Logged, table};
 use crate::db::{Bytes, DbIndex};
@@ -309,7 +309,7 @@ impl Store {
             return;
         };
 
-        for slot in all(&slots) {
+        for slot in slots.iter() {
             cluster.view.assign(slot, target);
         }
 
@@ -327,7 +327,7 @@ impl Store {
     pub(super) fn drop_slots(&mut self, slots: &Slots) {
         let db = DbIndex::FIRST;
 
-        for slot in all(slots) {
+        for slot in slots.iter() {
             let keys: Vec<Bytes> = self.dbs[db]
                 .dict
                 .slot(slot)

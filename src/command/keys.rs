@@ -19,7 +19,7 @@ pub(super) fn execute(ctx: &mut Context, command: KeyCmd, args: &[Bytes]) -> Res
             }
             _ => Err(Error::Arity),
         },
-        KeyCmd::Dbsize => Ok(Reply::count(ctx.db.dict.len())),
+        KeyCmd::Dbsize => Ok(Reply::count(ctx.db.listed_len())),
         KeyCmd::Flushdb | KeyCmd::Flushall => {
             check_flush(args)?;
             ctx.db.clear();
@@ -82,11 +82,20 @@ fn expire_time(ctx: &mut Context, args: &[Bytes], unit: TimeUnit) -> Result {
 
 fn random_key(ctx: &mut Context) -> Reply {
     loop {
+        // Or there would be nothing to stop at.
+        if ctx.db.listed_len() == 0 {
+            return Reply::Null;
+        }
+
         let draw = ctx.db.rng.draw();
 
         let Some(key) = ctx.db.dict.random(draw).map(<[u8]>::to_vec) else {
             return Reply::Null;
         };
+
+        if !ctx.db.lists(&key) {
+            continue;
+        }
 
         // Each expired key found is removed, so this ends.
         ctx.expire_if_due(&key);
@@ -138,7 +147,7 @@ fn all_keys(ctx: &Context, pattern: &[u8]) -> Reply {
 
     loop {
         cursor = ctx.db.dict.scan(cursor, |k, _| {
-            if glob::matches(pattern, k) && !ctx.db.is_expired(k, ctx.now) {
+            if glob::matches(pattern, k) && ctx.db.lists(k) && !ctx.db.is_expired(k, ctx.now) {
                 keys.push(k.to_vec());
             }
         });
@@ -201,6 +210,7 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
 
             if pattern.is_none_or(|p| glob::matches(p, k))
                 && wanted.is_none_or(|t| object.value.kind() == t)
+                && ctx.db.lists(k)
                 && !ctx.db.is_expired(k, ctx.now)
             {
                 keys.push(Reply::Bulk(k.to_vec()));
