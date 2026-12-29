@@ -651,6 +651,13 @@ fn a_spare_replica_moves_to_a_primary_left_with_none() {
     assert!(mine.contains(&format!("slave {third}")), "{mine}");
 }
 
+/// Waits for one that was taking slots to be done with a move that failed, as
+/// it refuses another until then. `DBSIZE` does not tell, leaving out what is
+/// still on its way.
+fn wait_until_not_receiving(client: &mut Client) {
+    client.until("CLUSTER GETSLOTMIGRATIONS", |r| !r.contains("receiving"));
+}
+
 #[test]
 fn slots_are_handed_over_in_one_step() {
     let dir = temp("cluster-migrate-slots");
@@ -718,7 +725,8 @@ fn slots_are_handed_over_in_one_step() {
         r.contains("failed") && r.contains("OOM")
     });
     assert_eq!(servers[1].1.run("CONFIG SET maxmemory 0"), "+OK");
-    servers[1].1.until("DBSIZE", |n| n == ":0");
+    wait_until_not_receiving(&mut servers[1].1);
+    assert_eq!(servers[1].1.run("DBSIZE"), ":0");
     assert_eq!(servers[2].1.run("DBSIZE"), ":2006");
 
     // One that is called off leaves them where they are, too.
@@ -727,7 +735,8 @@ fn slots_are_handed_over_in_one_step() {
     let cancel = servers[2].1.run("CLUSTER CANCELSLOTMIGRATIONS");
     assert_eq!(cancel, "+QUEUED");
     assert_eq!(servers[2].1.run("EXEC"), "[+OK +OK]");
-    servers[1].1.until("DBSIZE", |n| n == ":0");
+    wait_until_not_receiving(&mut servers[1].1);
+    assert_eq!(servers[1].1.run("DBSIZE"), ":0");
     assert_eq!(servers[2].1.run("DBSIZE"), ":2006");
 
     // Writes go on while the slot moves.
