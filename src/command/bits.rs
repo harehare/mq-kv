@@ -122,6 +122,18 @@ impl Span {
     }
 }
 
+/// How many bytes `find` passes over at once.
+const SKIP: usize = 64;
+
+/// How many bits of `bytes` are 1. Counted a word at a time, which the compiler
+/// turns into vector instructions.
+fn all_ones(bytes: &[u8]) -> u64 {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let words = words.iter().map(|w| u64::from_ne_bytes(*w).count_ones());
+    let rest = rest.iter().map(|b| b.count_ones());
+    words.chain(rest).map(u64::from).sum()
+}
+
 /// How many bits from `from` up to `to` are 1.
 fn ones(bytes: &[u8], from: u64, to: u64) -> u64 {
     if from >= to {
@@ -129,10 +141,7 @@ fn ones(bytes: &[u8], from: u64, to: u64) -> u64 {
     }
 
     let (first, last) = ((from / 8) as usize, ((to - 1) / 8) as usize);
-    let whole: u64 = bytes[first..=last]
-        .iter()
-        .map(|b| u64::from(b.count_ones()))
-        .sum();
+    let whole = all_ones(&bytes[first..=last]);
     // Without those of the end bytes that are outside.
     let before = bytes[first] & !(0xff >> (from % 8));
     let after = bytes[last] & (0x7f >> ((to - 1) % 8));
@@ -146,7 +155,11 @@ fn find(bytes: &[u8], bit: bool, from: u64, to: u64) -> Option<u64> {
 
     while at < to {
         if at.is_multiple_of(8) && at + 8 <= to && bytes[(at / 8) as usize] == none_here {
-            at += 8;
+            let whole = &bytes[(at / 8) as usize..(to / 8) as usize];
+            let (chunks, _) = whole.as_chunks::<SKIP>();
+            let none = chunks.iter().take_while(|c| **c == [none_here; SKIP]);
+            // At least the byte just looked at.
+            at += (none.count() * SKIP).max(1) as u64 * 8;
         } else if Offset(at).read(bytes) == bit {
             return Some(at);
         } else {
@@ -218,14 +231,25 @@ impl Operation {
         }
     }
 
-    fn apply(self, a: u8, b: u8) -> u8 {
+    /// Makes `into` what comes of it and `with`, which goes on in zeros. `Not`
+    /// has no use for `with`.
+    fn apply(self, into: &mut [u8], with: &[u8]) {
+        // Chosen once for all the bytes, which leaves a loop that vectorizes.
         match self {
-            Self::And => a & b,
-            Self::Or => a | b,
-            Self::Xor => a ^ b,
-            Self::Not => !a,
+            Self::And => zip_with(into, with, |a, b| a & b),
+            Self::Or => zip_with(into, with, |a, b| a | b),
+            Self::Xor => zip_with(into, with, |a, b| a ^ b),
+            Self::Not => into.iter_mut().for_each(|a| *a = !*a),
         }
     }
+}
+
+fn zip_with(into: &mut [u8], with: &[u8], join: impl Fn(u8, u8) -> u8) {
+    let (both, past) = into.split_at_mut(with.len().min(into.len()));
+    both.iter_mut()
+        .zip(with)
+        .for_each(|(a, &b)| *a = join(*a, b));
+    past.iter_mut().for_each(|a| *a = join(*a, 0));
 }
 
 /// `BITOP operation destination source...`, where shorter strings go on in
@@ -256,14 +280,11 @@ fn operate(
         }
 
         grow(&mut result, source.len());
-
-        for (j, byte) in result.iter_mut().enumerate() {
-            *byte = operation.apply(*byte, source.get(j).copied().unwrap_or(0));
-        }
+        operation.apply(&mut result, source);
     }
 
     if matches!(operation, Operation::Not) {
-        result.iter_mut().for_each(|b| *b = operation.apply(*b, 0));
+        operation.apply(&mut result, &[]);
     }
 
     let len = result.len();
@@ -517,5 +538,51 @@ pub(super) fn execute(ctx: &mut Context, command: BitCmd, args: &[Bytes]) -> Res
         (C::Bitfield, [_, key, rest @ ..]) => fields(ctx, args, key, rest, false),
         (C::BitfieldRo, [_, key, rest @ ..]) => fields(ctx, args, key, rest, true),
         _ => Err(Error::Arity),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shorter_source_goes_on_in_zeros() {
+        for (operation, expected) in [
+            (Operation::And, [0b1000, 0, 0]),
+            (Operation::Or, [0b1110, 0b0101, 0b0011]),
+            (Operation::Xor, [0b0110, 0b0101, 0b0011]),
+        ] {
+            let mut into = [0b1100, 0b0101, 0b0011];
+            operation.apply(&mut into, &[0b1010]);
+            assert_eq!(into, expected);
+        }
+
+        let mut into = [0x0f, 0];
+        Operation::Not.apply(&mut into, &[]);
+        assert_eq!(into, [0xf0, 0xff]);
+    }
+
+    /// The quick ways against one bit at a time.
+    #[test]
+    fn counting_and_finding_agree_with_one_bit_at_a_time() {
+        let mut long = vec![0_u8; 300];
+        long[0] = 0b0100_0000;
+        long[130] = 1;
+        long[299] = 0x80;
+        let inverted: Vec<u8> = long.iter().map(|b| !b).collect();
+        let ends = [0, 1, 7, 8, 9, 63, 64, 511, 512, 513, 1047, 1048, 2399, 2400];
+
+        for bytes in [&long, &inverted] {
+            for (from, to) in ends.iter().flat_map(|&f| ends.map(|t| (f, t))) {
+                let set = |at: &u64| Offset(*at).read(bytes);
+                let counted = (from..to).filter(set).count() as u64;
+                assert_eq!(ones(bytes, from, to), counted, "{from} {to}");
+
+                for bit in [false, true] {
+                    let first = (from..to).find(|at| set(at) == bit);
+                    assert_eq!(find(bytes, bit, from, to), first, "{bit} {from} {to}");
+                }
+            }
+        }
     }
 }
