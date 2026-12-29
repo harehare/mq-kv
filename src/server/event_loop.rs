@@ -1,5 +1,6 @@
 //! Sockets and their buffers.
 
+use crate::aof::Fsync;
 use crate::position::Offset;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
@@ -461,8 +462,10 @@ impl Server {
     /// Has the replies of a connection sent, once what they tell of is logged.
     ///
     /// That is done for many at once, as each write to the log takes a system
-    /// call, and with `always` a wait for the disk. The first is not kept waiting
-    /// for much longer than one turn.
+    /// call. The first is not kept waiting for much longer than one turn.
+    ///
+    /// With `always` each takes a wait for the disk too, far longer than a turn,
+    /// so all that has arrived is run first and waits for one.
     fn answer_soon(&mut self, token: Token) -> io::Result<()> {
         if self.answered.is_empty() {
             self.answered_at = Instant::now();
@@ -470,7 +473,12 @@ impl Server {
 
         self.answered.push(token);
 
-        if self.store.aof.is_none() || self.answered_at.elapsed() >= TURN {
+        let at_once = match &self.store.aof {
+            None => true,
+            Some(aof) => aof.policy() != Fsync::Always && self.answered_at.elapsed() >= TURN,
+        };
+
+        if at_once {
             self.answer()?;
         }
 
