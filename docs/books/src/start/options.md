@@ -11,8 +11,9 @@ to mean no TCP at all.)
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--aof PATH` | Append-only file | off |
+| `--appendonly yes\|no` | As in `valkey.conf`: `yes` logs to `--aof`, or else to `appendonly.aof`; `no` logs nowhere | |
 | `--appendfsync always\|everysec\|no` | When writes reach the disk | `everysec` |
-| `--aof-rewrite-min-size BYTES` | No automatic rewrite below this | 64 MiB |
+| `--aof-rewrite-min-size BYTES[kb\|mb\|gb]` | No automatic rewrite below this | 64 MiB |
 | `--aof-rewrite-percentage N` | Growth that triggers a rewrite; 0 disables | 100 |
 | `--check-aof FILE [--fix cut\|keep]` | Looks over a log or backup, instead of starting | |
 | `--backup-dir DIR` | Where backups go | off |

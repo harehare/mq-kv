@@ -28,6 +28,8 @@ Passwords can be set in the environment, where other users cannot see them in `p
 type Settings = Vec<(String, String)>;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:6380";
+/// Where `--appendonly yes` logs without `--aof`.
+const DEFAULT_AOF: &str = "appendonly.aof";
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum YesNo {
@@ -92,7 +94,10 @@ pub struct Options {
 
     /// Log every change, and load it at the next start
     #[arg(long, value_name = "PATH", help_heading = "Persistence")]
-    pub aof: Option<PathBuf>,
+    aof: Option<PathBuf>,
+    /// Log to --aof, or else to appendonly.aof; no logs nowhere
+    #[arg(long, value_name = "yes|no", help_heading = "Persistence")]
+    appendonly: Option<YesNo>,
     /// always, everysec or no
     #[arg(long, value_name = "WHEN", value_parser = str::parse::<Fsync>, help_heading = "Persistence")]
     pub appendfsync: Option<Fsync>,
@@ -100,10 +105,11 @@ pub struct Options {
     #[arg(
         long,
         value_name = "BYTES",
+        value_parser = size,
         alias = "auto-aof-rewrite-min-size",
         help_heading = "Persistence"
     )]
-    pub aof_rewrite_min_size: Option<u64>,
+    pub aof_rewrite_min_size: Option<usize>,
     /// Rewrite a log that has grown by this much; 0 never does
     #[arg(
         long,
@@ -453,6 +459,15 @@ impl Options {
     pub fn cluster_spare_beyond(&self) -> Option<usize> {
         let allowed = self.cluster_allow_replica_migration.is_none_or(bool::from);
         allowed.then_some(self.cluster_migration_barrier)
+    }
+
+    /// Where changes are to be logged, if they are.
+    pub fn aof(&self) -> Option<&Path> {
+        match self.appendonly {
+            Some(YesNo::No) => None,
+            Some(YesNo::Yes) => Some(self.aof.as_deref().unwrap_or(Path::new(DEFAULT_AOF))),
+            None => self.aof.as_deref(),
+        }
     }
 
     pub fn clustered(&self) -> bool {

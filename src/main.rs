@@ -82,7 +82,7 @@ fn run() -> io::Result<()> {
     store.backups.every = options.backup_every;
     store.backups.keep = options.backup_keep;
 
-    if let Some(path) = &options.aof {
+    if let Some(path) = options.aof() {
         let mut aof = Aof::open(
             path,
             options.appendfsync.unwrap_or_default(),
@@ -90,7 +90,7 @@ fn run() -> io::Result<()> {
         )?;
 
         if let Some(size) = options.aof_rewrite_min_size {
-            aof.auto.min_size = size;
+            aof.auto.min_size = size as u64;
         }
 
         if let Some(percentage) = options.aof_rewrite_percentage {

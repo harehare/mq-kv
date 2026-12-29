@@ -112,6 +112,62 @@ fn a_wrong_line_stops_the_start_and_is_pointed_at() {
 }
 
 #[test]
+fn appendonly_logs_to_a_file_of_its_own_choosing() {
+    let dir = common::temp("appendonly");
+    let file = dir.join("server.conf");
+    let serve = |conf: &str, args: &[&str]| {
+        std::fs::write(&file, conf).unwrap();
+        let mut child = {
+            let _alone = common::starting();
+            Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+                .current_dir(&dir)
+                .arg(&file)
+                .args(["--port", "0"])
+                .args(args)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let addr = lines.find_map(|line| {
+            let line = line.unwrap();
+            let addr = line.strip_prefix("mq-kv listening on ")?;
+            Some(addr.parse::<std::net::SocketAddr>().unwrap())
+        });
+        (child, Client::new(addr.expect("it never listened")))
+    };
+    let stop = |mut child: std::process::Child| {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    };
+
+    let (child, mut client) = serve("appendonly yes\nauto-aof-rewrite-min-size 64mb\n", &[]);
+    client.run("SET kept 1");
+    let size = client.run("CONFIG GET auto-aof-rewrite-min-size");
+    assert_eq!(size, "[auto-aof-rewrite-min-size 67108864]");
+    assert_eq!(client.run("CONFIG GET appendonly"), "[appendonly yes]");
+    stop(child);
+    assert!(dir.join("appendonly.aof").exists());
+
+    // The command line has the last word, as over every line of the file.
+    let (child, mut client) = serve("appendonly yes\n", &["--appendonly", "no"]);
+    assert_eq!(client.run("GET kept"), "$-1");
+    assert_eq!(client.run("CONFIG GET appendonly"), "[appendonly no]");
+    stop(child);
+
+    let (child, mut client) = serve("appendonly yes\n", &[]);
+    assert_eq!(client.run("GET kept"), "1");
+    stop(child);
+
+    let (child, mut client) = serve("appendonly yes\naof other.aof\n", &[]);
+    client.run("SET kept 2");
+    stop(child);
+    assert!(dir.join("other.aof").exists());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn port_zero_takes_a_free_port_and_tells_which() {
     let mut child = {
         let _alone = common::starting();
