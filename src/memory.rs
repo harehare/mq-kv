@@ -5,8 +5,35 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static USED: AtomicUsize = AtomicUsize::new(0);
 
-/// The system allocator, counting requested bytes (not resident size).
+/// The system allocator, counting the blocks it hands out for what is asked.
 pub struct Counting;
+
+/// About what an allocation of `size` bytes takes: allocators have set sizes,
+/// and asking one how large a block turned out would cost a call each time.
+#[cfg(target_os = "macos")]
+const fn block(size: usize) -> usize {
+    /// Up to here the sizes are 16 bytes apart.
+    const TINY: usize = 128;
+    /// Up to here there are four between a power of two and the next.
+    const SMALL: usize = 32 * 1024;
+    const PAGE: usize = 16 * 1024;
+
+    if size <= TINY {
+        size.next_multiple_of(16)
+    } else if size <= SMALL {
+        size.next_multiple_of(size.next_power_of_two() / 8)
+    } else {
+        size.next_multiple_of(PAGE)
+    }
+}
+
+/// As glibc does: a header of 8 bytes, then steps of 16 from 32 on.
+#[cfg(not(target_os = "macos"))]
+const fn block(size: usize) -> usize {
+    let whole = (size + 8).next_multiple_of(16);
+
+    if whole < 32 { 32 } else { whole }
+}
 
 // SAFETY: every call goes to `System` with the caller's arguments unchanged.
 unsafe impl GlobalAlloc for Counting {
@@ -14,7 +41,7 @@ unsafe impl GlobalAlloc for Counting {
         let ptr = unsafe { System.alloc(layout) };
 
         if !ptr.is_null() {
-            USED.fetch_add(layout.size(), Ordering::Relaxed);
+            USED.fetch_add(block(layout.size()), Ordering::Relaxed);
         }
 
         ptr
@@ -22,22 +49,22 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) };
-        USED.fetch_sub(layout.size(), Ordering::Relaxed);
+        USED.fetch_sub(block(layout.size()), Ordering::Relaxed);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let new = unsafe { System.realloc(ptr, layout, size) };
 
         if !new.is_null() {
-            USED.fetch_add(size, Ordering::Relaxed);
-            USED.fetch_sub(layout.size(), Ordering::Relaxed);
+            USED.fetch_add(block(size), Ordering::Relaxed);
+            USED.fetch_sub(block(layout.size()), Ordering::Relaxed);
         }
 
         new
     }
 }
 
-/// Heap bytes currently allocated.
+/// Heap bytes currently taken.
 pub fn used() -> usize {
     USED.load(Ordering::Relaxed)
 }
@@ -125,4 +152,38 @@ pub fn purge() {
 /// what was freed but kept, and the program itself.
 pub fn resident() -> Option<usize> {
     os::resident()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_holds_what_is_asked_and_little_more() {
+        for size in 1..100_000 {
+            let block = block(size);
+            assert!(block >= size, "{size}");
+            assert!(block <= size + size / 4 + 16 * 1024, "{size}");
+        }
+    }
+
+    /// Above 32 KB it goes by pages, which is near enough.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn small_blocks_are_as_large_as_the_system_says() {
+        unsafe extern "C" {
+            fn malloc_size(ptr: *const std::ffi::c_void) -> usize;
+        }
+
+        for size in 1..=32 * 1024 {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            // SAFETY: the layout is not empty, and what it gives is freed with it.
+            unsafe {
+                let ptr = System.alloc(layout);
+                assert!(!ptr.is_null());
+                assert_eq!(block(size), malloc_size(ptr.cast()), "{size}");
+                System.dealloc(ptr, layout);
+            }
+        }
+    }
 }
