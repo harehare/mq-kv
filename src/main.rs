@@ -120,7 +120,9 @@ fn run() -> io::Result<()> {
         let bound = addr.to_socket_addrs()?.next();
         let bound = bound.ok_or_else(|| io::Error::other("no such address"))?;
         let timeout = Duration::from_millis(options.cluster_node_timeout);
-        store.join_cluster(file, bound, options.cluster_announce_ip, timeout)?;
+        let announced = options.cluster_announce_ip;
+        let spare = options.cluster_spare_beyond();
+        store.join_cluster(file, bound, announced, timeout, spare)?;
     }
 
     if let Some(members) = options.group.clone() {

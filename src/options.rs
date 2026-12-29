@@ -262,6 +262,12 @@ pub struct Options {
     /// A server silent for this long has failed
     #[arg(long, value_name = "MILLIS", default_value_t = 15_000, value_parser = clap::value_parser!(u64).range(100..), help_heading = "Cluster")]
     pub cluster_node_timeout: u64,
+    /// Let a replica move to a primary that has lost all of its own [default: yes]
+    #[arg(long, value_name = "yes|no", help_heading = "Cluster")]
+    cluster_allow_replica_migration: Option<YesNo>,
+    /// How many replicas a primary keeps when others move from it
+    #[arg(long, value_name = "N", default_value_t = 1, help_heading = "Cluster")]
+    cluster_migration_barrier: usize,
 
     /// The file the settings began with, which `CONFIG REWRITE` writes.
     #[arg(skip)]
@@ -440,6 +446,13 @@ impl Options {
             true => format!("{host}:{port}"),
             false => addr.to_string(),
         }
+    }
+
+    /// How many replicas a primary of a cluster keeps when one may move from it
+    /// to another that has none, or `None` if none may.
+    pub fn cluster_spare_beyond(&self) -> Option<usize> {
+        let allowed = self.cluster_allow_replica_migration.is_none_or(bool::from);
+        allowed.then_some(self.cluster_migration_barrier)
     }
 
     pub fn clustered(&self) -> bool {

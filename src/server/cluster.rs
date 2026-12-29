@@ -5,6 +5,7 @@ mod command;
 mod gossip;
 mod health;
 mod manual;
+mod orphan;
 mod migration;
 mod note;
 mod publish;
@@ -46,6 +47,11 @@ pub(super) struct Cluster {
     timeout: Duration,
     /// Members that `FORGET` named, and until when.
     banned: HashMap<NodeId, Instant>,
+    /// A replica may move to a primary left with none if its own keeps this
+    /// many; `None` never moves it.
+    spare_beyond: Option<usize>,
+    /// The primary seen without a replica, and since when.
+    orphaned: Option<(NodeId, Instant)>,
     /// Those this one tells, by where they are.
     peers: HashMap<Address, Peer>,
     /// When the others were last told; `None` to tell them at once.
@@ -103,6 +109,7 @@ impl Store {
         addr: SocketAddr,
         announced: Option<IpAddr>,
         timeout: Duration,
+        spare_beyond: Option<usize>,
     ) -> io::Result<()> {
         // Nobody is reached at `0.0.0.0`.
         let ip = announced
@@ -134,6 +141,8 @@ impl Store {
             seen_revision: 0,
             timeout,
             banned: HashMap::new(),
+            spare_beyond,
+            orphaned: None,
             peers: HashMap::new(),
             told_at: None,
             answers,
@@ -196,6 +205,7 @@ impl Store {
             return;
         };
         cluster.assess();
+        cluster.adopt_orphan();
         self.tend_manual_failover();
         self.elect();
         self.take_role();

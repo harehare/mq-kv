@@ -64,6 +64,14 @@ not within 5 seconds, it is given up, and the primary takes writes again after 1
 - `CLUSTER FAILOVER TAKEOVER` does not ask for votes either, for when most serving servers
   are gone. Two replicas told this can both claim the slots for a while.
 
+## Spare replicas
+
+A primary left without a working replica is given one from the primary that has the most,
+5 seconds later, if that one keeps `--cluster-migration-barrier` (1) of its own. So with one
+spare replica anywhere, the cluster stands two failures of the same shard one after the
+other. A primary that never had a replica is left as it is.
+`--cluster-allow-replica-migration no` keeps replicas where they are.
+
 ## Adding and removing servers
 
 A server that joins serves nothing until slots are moved to it:
@@ -100,5 +108,4 @@ the open slot and `--cluster fix` closes it, once every server that serves slots
 ## Not yet
 
 - **Atomic slot migration** (`CLUSTER MIGRATESLOTS`), which moves a slot in one step.
-- **Replicas moving to another primary** that has been left with none.
 - `mq-kv` and Valkey servers cannot be in one cluster.

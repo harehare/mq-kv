@@ -562,3 +562,81 @@ fn a_replica_takes_over_when_asked_and_no_write_is_lost() {
         primary = replica;
     }
 }
+
+#[test]
+fn a_spare_replica_moves_to_a_primary_left_with_none() {
+    let dir = temp("cluster-spare-replica");
+    let quick = ["--cluster-node-timeout", "1000"];
+    let at: Vec<String> = (0..6).map(|_| common::free_addr().to_string()).collect();
+    let mut servers: Vec<_> = (0..6)
+        .map(|n| member_with(&dir, n, Some(&at[n]), &quick))
+        .collect();
+    let ranges = ["0 5460", "5461 10922", "10923 16383"];
+
+    for (n, (_, client)) in servers.iter_mut().take(3).enumerate() {
+        let added = client.run(&format!("CLUSTER ADDSLOTSRANGE {}", ranges[n]));
+        assert_eq!(added, "+OK");
+        let epoch = format!("CLUSTER SET-CONFIG-EPOCH {}", n + 1);
+        assert_eq!(client.run(&epoch), "+OK");
+    }
+
+    for other in &at[1..] {
+        let (ip, port) = other.rsplit_once(':').unwrap();
+        let met = servers[0].1.run(&format!("CLUSTER MEET {ip} {port}"));
+        assert_eq!(met, "+OK");
+    }
+
+    for (_, client) in &mut servers {
+        client.until("CLUSTER INFO", |info| {
+            info.contains("cluster_state:ok") && info.contains("cluster_known_nodes:6")
+        });
+    }
+
+    // The third has two replicas, the second one.
+    let second = servers[1].1.run("CLUSTER MYID");
+    let third = servers[2].1.run("CLUSTER MYID");
+
+    for (replica, primary) in [(3, &third), (4, &third), (5, &second)] {
+        let replicate = format!("CLUSTER REPLICATE {primary}");
+        assert_eq!(servers[replica].1.run(&replicate), "+OK");
+        servers[replica]
+            .1
+            .until("INFO replication", |i| i.contains("master_link_status:up"));
+    }
+
+    servers[0].1.until("CLUSTER NODES", |nodes| {
+        nodes.matches(&format!("slave {third}")).count() == 2
+    });
+
+    drop(servers.pop());
+
+    // One of the third's goes to the second, and copies it.
+    let started = Instant::now();
+    let moved = loop {
+        let is_of = |n: usize, id: &str, servers: &mut Vec<(Server, Client)>| {
+            let nodes = servers[n].1.run("CLUSTER NODES");
+            nodes
+                .lines()
+                .any(|l| l.contains("myself") && l.contains(&format!("slave {id}")))
+        };
+
+        if let Some(n) = [3, 4]
+            .into_iter()
+            .find(|&n| is_of(n, &second, &mut servers))
+        {
+            break n;
+        }
+
+        assert!(started.elapsed() < Duration::from_secs(20), "none moved");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let follows = format!("master_port:{}", at[1].rsplit_once(':').unwrap().1);
+    servers[moved].1.until("INFO replication", |i| {
+        i.contains(&follows) && i.contains("master_link_status:up")
+    });
+    // The other stays.
+    let stayed = servers[7 - moved].1.run("CLUSTER NODES");
+    let mine = stayed.lines().find(|l| l.contains("myself")).unwrap();
+    assert!(mine.contains(&format!("slave {third}")), "{mine}");
+}

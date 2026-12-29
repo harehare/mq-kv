@@ -43,6 +43,8 @@ and `--version` tells the version.
 | `--cluster-config-file PATH` | What the server keeps of the cluster | `nodes.conf` |
 | `--cluster-announce-ip IP` | Where clients and the others reach it | `ADDR` |
 | `--cluster-node-timeout MILLIS` | A server silent for this long has failed | `15000` |
+| `--cluster-allow-replica-migration yes\|no` | Let a replica move to a primary that has lost all of its own | `yes` |
+| `--cluster-migration-barrier N` | How many replicas a primary keeps when others move from it | 1 |
 | `--import-rdb FILE` | [Fill an empty server from a dump](../guide/persistence.md#moving-from-valkey-or-redis) | |
 
 `MQKV_PASSWORD` and `MQKV_PRIMARY_PASSWORD` set the passwords without showing them in `ps`.

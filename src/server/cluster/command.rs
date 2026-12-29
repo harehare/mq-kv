@@ -81,7 +81,7 @@ impl Cluster {
         Ok(was_replica)
     }
 
-    fn replicate(&mut self, id: NodeId, keys: usize) -> Result<Reply, Reply> {
+    pub(super) fn replicate(&mut self, id: NodeId, keys: usize) -> Result<Reply, Reply> {
         let view = &mut self.view;
 
         if id == view.me.id {
