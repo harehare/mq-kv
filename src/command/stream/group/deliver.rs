@@ -172,7 +172,7 @@ fn history(
     let ids: Vec<StreamId> = group.consumers()[consumer]
         .pending()
         .range(later)
-        .copied()
+        .map(|(&id, _)| id)
         .take(count)
         .collect();
     let mut entries = Vec::with_capacity(ids.len());

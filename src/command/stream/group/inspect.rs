@@ -73,7 +73,7 @@ pub(in crate::command::stream) fn pending(
             let held = group.consumers().get(name.as_slice());
             Box::new(
                 held.into_iter()
-                    .flat_map(move |c| c.pending().range(range.clone()).copied()),
+                    .flat_map(move |c| c.pending().range(range.clone()).map(|(&id, _)| id)),
             )
         }
     };
@@ -114,7 +114,7 @@ fn group_reply(log: &EntryLog, name: &Bytes, group: &Group, count: usize) -> Rep
         ])
     });
     let consumers = group.consumers().iter().map(|(name, consumer)| {
-        let held = consumer.pending().iter().take(count);
+        let held = consumer.pending().keys().take(count);
         let held = held.filter_map(|id| Some((id, group.pending().get(id)?)));
         let held = held.map(|(id, pending)| {
             Reply::Array(vec![

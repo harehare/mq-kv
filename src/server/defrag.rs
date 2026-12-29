@@ -347,7 +347,7 @@ mod tests {
                 // Kept twice, which has to agree.
                 for (name, consumer) in group.consumers() {
                     let has = group.pending().iter().filter(|(_, p)| p.consumer == *name);
-                    assert!(has.map(|(id, _)| id).eq(consumer.pending()));
+                    assert!(has.map(|(id, _)| id).eq(consumer.pending().keys()));
                 }
 
                 let pending = group.pending().iter();

@@ -4,13 +4,15 @@
 
 mod dedup;
 mod node;
+mod packed;
 
 pub use dedup::{Dedup, DedupConfig, DedupStats};
 pub use node::Fields;
+pub use packed::Packed;
 use node::Node;
 
 use crate::footprint::Samples;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -91,12 +93,12 @@ pub struct Consumer {
     /// When it last got an entry, if ever.
     pub active_at: Option<u64>,
     /// The entries it has, as in the group's `pending`.
-    pending: BTreeSet<StreamId>,
+    pending: Packed<StreamId, ()>,
 }
 
 impl Consumer {
     /// The entries it has not acknowledged, oldest first.
-    pub fn pending(&self) -> &BTreeSet<StreamId> {
+    pub fn pending(&self) -> &Packed<StreamId, ()> {
         &self.pending
     }
 }
@@ -110,11 +112,11 @@ pub struct Group {
     /// `last_delivered`, if that is known.
     pub entries_read: Option<u64>,
     /// Kept with each consumer's set, so changed only through methods.
-    pending: BTreeMap<StreamId, Pending>,
+    pending: Packed<StreamId, Pending>,
     consumers: BTreeMap<ConsumerName, Consumer>,
     /// The pending entries by when each was last given out. Made when first
     /// asked for, as most groups never are.
-    by_age: Option<BTreeSet<(u64, StreamId)>>,
+    by_age: Option<Packed<(u64, StreamId), ()>>,
 }
 
 impl Group {
@@ -128,7 +130,7 @@ impl Group {
     }
 
     /// Every entry not acknowledged, oldest first.
-    pub fn pending(&self) -> &BTreeMap<StreamId, Pending> {
+    pub fn pending(&self) -> &Packed<StreamId, Pending> {
         &self.pending
     }
 
@@ -160,7 +162,7 @@ impl Group {
             None => consumer.into(),
         };
         let held = self.consumers.entry(name.clone()).or_default();
-        held.pending.insert(id);
+        held.pending.insert(id, ());
         let pending = Pending {
             consumer: name,
             delivered_at,
@@ -169,7 +171,7 @@ impl Group {
         self.pending.insert(id, pending);
 
         if let Some(by_age) = &mut self.by_age {
-            by_age.insert((delivered_at, id));
+            by_age.insert((delivered_at, id), ());
         }
     }
 
@@ -184,12 +186,12 @@ impl Group {
     ) -> Vec<StreamId> {
         let pending = &self.pending;
         let by_age = self.by_age.get_or_insert_with(|| {
-            let ages = pending.iter().map(|(&id, p)| (p.delivered_at, id));
+            let ages = pending.iter().map(|(&id, p)| ((p.delivered_at, id), ()));
             ages.collect()
         });
         let (mut found, mut gone) = (Vec::new(), Vec::new());
 
-        for &(at, id) in by_age.range(..=(cutoff, StreamId::MAX)) {
+        for (&(at, id), ()) in by_age.range(..=(cutoff, StreamId::MAX)) {
             if found.len() >= count {
                 break;
             }
@@ -211,7 +213,7 @@ impl Group {
     /// When the longest waiting of the pending entries was given out, if
     /// `idle_since` has been asked.
     pub fn oldest_delivery(&self) -> Option<u64> {
-        let oldest = self.by_age.as_ref()?.first();
+        let oldest = self.by_age.as_ref()?.first_key();
         oldest.map(|&(at, _)| at)
     }
 
@@ -245,7 +247,7 @@ impl Group {
             return 0;
         };
 
-        for &id in &consumer.pending {
+        for &id in consumer.pending.keys() {
             let removed = self.pending.remove(&id);
 
             if let (Some(by_age), Some(pending)) = (&mut self.by_age, removed) {
@@ -286,20 +288,14 @@ impl Stream {
         let nodes = self.log.nodes.values().map(|n| slot + n.heap_size());
         let groups = self.groups.iter().map(|(name, group)| {
             // The names are those of the consumers, counted with them.
-            let pending = group
-                .pending
-                .values()
-                .map(|_| size_of::<(StreamId, Pending)>() + size_of::<StreamId>());
-            let aged = group.by_age.as_ref().map_or(0, BTreeSet::len);
-            let consumers = group
-                .consumers
-                .keys()
-                .map(|c| size_of::<(ConsumerName, Consumer)>() + c.len());
+            let held = group.consumers.iter().map(|(name, consumer)| {
+                size_of::<(ConsumerName, Consumer)>() + name.len() + consumer.pending.heap_size()
+            });
             size_of::<(Bytes, Group)>()
                 + name.capacity()
-                + samples.total(group.pending.len(), pending)
-                + consumers.sum::<usize>()
-                + aged * size_of::<(u64, StreamId)>()
+                + group.pending.heap_size()
+                + held.sum::<usize>()
+                + group.by_age.as_ref().map_or(0, Packed::heap_size)
         });
         let dedup = self.dedup.as_ref().map_or(0, |d| d.heap_size());
         samples.total(self.log.nodes.len(), nodes) + groups.sum::<usize>() + dedup

@@ -211,7 +211,7 @@ fn write_stream(out: &mut Sink, key: &[u8], stream: &Stream) {
             group_command(out, GroupVerb::CreateConsumer, &[name, consumer]);
         }
 
-        for (&id, pending) in group.pending() {
+        for (&id, pending) in group.pending().iter() {
             let (consumer, at) = (&pending.consumer, pending.delivered_at);
             let claim = claim_command(key, name, consumer, id, at, pending.deliveries);
             out.push(&claim);
