@@ -1,7 +1,13 @@
 // Each runs on empty data.
-export const examples: { name: string; script: string }[] = [
+export type Example = { name: string; about: string; script: string };
+
+export const categories: { name: string; examples: Example[] }[] = [
+  {
+    name: "Data types",
+    examples: [
   {
     name: "Basics",
+    about: "Strings, counters, expiry and key patterns",
     script: `SET greeting "hello, world"
 GET greeting
 INCR visits
@@ -14,6 +20,7 @@ KEYS user:*
   },
   {
     name: "Lists, sets and sorted sets",
+    about: "A queue, unique tags and a ranking",
     script: `RPUSH queue build test deploy
 LPOP queue
 LRANGE queue 0 -1
@@ -28,6 +35,7 @@ ZRANK scores alice
   },
   {
     name: "Hashes and path hashes",
+    about: "Fields of an object, and values found by path prefix",
     script: `HSET user:1 name alice lang rust
 HGETALL user:1
 
@@ -40,6 +48,7 @@ PHPREFIXES routes /api/users/42 WITHVALUES
   },
   {
     name: "Streams and consumer groups",
+    about: "An event log read by a group of workers",
     script: `XADD events * type signup user alice
 XADD events * type login user alice
 XRANGE events - +
@@ -49,8 +58,14 @@ XREADGROUP GROUP workers w1 COUNT 1 STREAMS events >
 XPENDING events workers
 `,
   },
+    ],
+  },
+  {
+    name: "Documents and memory",
+    examples: [
   {
     name: "Markdown documents",
+    about: "Sections of a document, read and written by heading",
     script: `MD.SET notes "# Project
 
 ## Todo
@@ -69,6 +84,7 @@ MD.QUERY notes ".h | to_text()"
   },
   {
     name: "Agent memory",
+    about: "Notes recalled by meaning, weight and age",
     script: `MEM.ADD project "commit messages have no signature" IMPORTANCE 9 TAG rule
 MEM.ADD project "the next release adds a playground" TTL 7d
 MEM.ADD project "lunch was good" IMPORTANCE 1
@@ -76,8 +92,14 @@ MEM.SEARCH project "release playground"
 MEM.SEARCH project "" LIMIT 2
 `,
   },
+    ],
+  },
+  {
+    name: "Scripts",
+    examples: [
   {
     name: "Scripts in mq",
+    about: "Several commands with nothing running in between",
     script: `SET stock 5
 
 # Takes one if any is left, with nothing running in between
@@ -85,4 +107,18 @@ MQ.EVAL 'if (to_number(kv_get(KEYS[0])) > 0): kv_call("DECR", [KEYS[0]]) else: -
 GET stock
 `,
   },
+  {
+    name: "Status and error replies",
+    about: "A rate limit that answers as a command of its own would",
+    script: `# Allows 2 calls a minute, and says why when it refuses the next
+MQ.EVAL 'let n = kv_incr(KEYS[0]) | if (n == 1): kv_call("EXPIRE", [KEYS[0], 60]) else: 0 | if (n > 2): {"err": "LIMITED try again later"} else: {"ok": "ALLOWED"}' 1 rate:alice
+MQ.EVAL 'let n = kv_incr(KEYS[0]) | if (n == 1): kv_call("EXPIRE", [KEYS[0], 60]) else: 0 | if (n > 2): {"err": "LIMITED try again later"} else: {"ok": "ALLOWED"}' 1 rate:alice
+MQ.EVAL 'let n = kv_incr(KEYS[0]) | if (n == 1): kv_call("EXPIRE", [KEYS[0], 60]) else: 0 | if (n > 2): {"err": "LIMITED try again later"} else: {"ok": "ALLOWED"}' 1 rate:alice
+TTL rate:alice
+`,
+  },
+    ],
+  },
 ];
+
+export const first = categories[0]!.examples[0]!;

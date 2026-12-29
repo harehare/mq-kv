@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { CodeField } from "./components/CodeField";
+import { Examples } from "./components/Examples";
 import { CatalogContext } from "./components/Highlighted";
 import { Keys } from "./components/Keys";
 import { Replies } from "./components/Replies";
-import { examples } from "./examples";
+import { first, type Example } from "./examples";
 import type { Usage } from "./lib/complete";
 import { decode, encode } from "./lib/share";
 import { useShell } from "./useShell";
@@ -12,8 +13,8 @@ import { useShell } from "./useShell";
 export function App() {
   const shell = useShell();
   // A shared script is shown, not run: whoever opens it can read it first.
-  const [script, setScript] = useState(() => decode(location.hash) ?? examples[0]!.script);
-  const [example, setExample] = useState(0);
+  const [script, setScript] = useState(() => decode(location.hash) ?? first.script);
+  const [choosing, setChoosing] = useState(false);
   const [line, setLine] = useState("");
   const [usage, setUsage] = useState<Usage | null>(null);
   const [copied, setCopied] = useState("");
@@ -23,20 +24,19 @@ export function App() {
 
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+      if (choosing || event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
       event.preventDefault();
       runScript(script);
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [runScript, script]);
+  }, [runScript, script, choosing]);
 
-  function pick(index: number) {
-    const chosen = examples[index]!.script;
-    setExample(index);
-    setScript(chosen);
+  function pick(example: Example) {
+    setChoosing(false);
+    setScript(example.script);
     shell.empty();
-    shell.runScript(chosen);
+    shell.runScript(example.script);
   }
 
   async function share() {
@@ -75,16 +75,9 @@ export function App() {
         <img src="./logo.svg" width="32" height="32" alt="mq-kv" />
         <h1>playground</h1>
         <p>Runs in this page. Nothing is sent anywhere, and reloading empties it.</p>
-        <label>
-          Example{" "}
-          <select id="examples" disabled={!ready} value={example} onChange={(e) => pick(Number(e.target.value))}>
-            {examples.map(({ name }, i) => (
-              <option key={name} value={i}>
-                {name}
-              </option>
-            ))}
-          </select>
-        </label>
+        <button id="examples" type="button" disabled={!ready} onClick={() => setChoosing(true)}>
+          Examples
+        </button>
         <button id="run" type="button" disabled={!ready} onClick={() => shell.runScript(script)}>
           Run <kbd>⌘/Ctrl ↵</kbd>
         </button>
@@ -137,6 +130,7 @@ export function App() {
         </section>
         <Keys db={shell.db} keys={shell.keys} onShow={(command) => shell.run([command])} />
       </main>
+      {choosing && <Examples current={script} onPick={pick} onClose={() => setChoosing(false)} />}
     </CatalogContext>
   );
 }
