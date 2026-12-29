@@ -62,6 +62,19 @@ until you switch over; see
 mq-kv --aof data.aof --import-rdb dump.rdb
 ```
 
+## Playground
+
+The data commands also run in a browser, as WebAssembly, with no server:
+
+```sh
+rustup target add wasm32-unknown-unknown
+just playground   # builds with wasm-pack, then serves http://127.0.0.1:8765
+```
+
+`playground/` is plain HTML and JavaScript, so it can be hosted as static files once
+`just build-wasm` has made `playground/pkg`. What needs a server, such as pub/sub,
+transactions, persistence, replication and access control, is not there.
+
 ## Documentation
 
 The book is in [`docs/books`](docs/books/src/index.md); build it with `mdbook build docs/books`.
