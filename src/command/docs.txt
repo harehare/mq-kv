@@ -366,7 +366,7 @@ ZREMRANGEBYLEX key min max # Removes the members with names in a range. # RW del
 ZINTERCARD numkeys:integer key... [LIMIT limit:integer] # Counts the members that all the sorted sets have. # RO access
 
 # Streams
-XADD key [NOMKSTREAM] [<MAXLEN | MINID> [= | ~] threshold [LIMIT count:integer]] <* | id> {field value}... # Adds an entry. # RW update
+XADD key [NOMKSTREAM] [IDMPAUTO producer-id | IDMP producer-id idempotent-id] [<MAXLEN | MINID> [= | ~] threshold [LIMIT count:integer]] <* | id> {field value}... # Adds an entry. # RW update
 XLEN key # Counts the entries. # RO
 XRANGE key start end [COUNT count:integer] # Tells the entries in a range. # RO access
 XREVRANGE key end start [COUNT count:integer] # Tells the entries in a range, the newest first. # RO access
@@ -374,6 +374,7 @@ XDEL key id... # Deletes entries. # RW delete
 XDELEX key [KEEPREF | DELREF | ACKED] {IDS numids:integer id...} # Deletes entries, and says what happens to where groups refer to them. # RW update
 XACKDEL key group [KEEPREF | DELREF | ACKED] {IDS numids:integer id...} # Marks entries as done and deletes them. # RW update
 XTRIM key {<MAXLEN | MINID> [= | ~] threshold [LIMIT count:integer]} # Deletes the oldest entries. # RW delete
+XCFGSET key [IDMP-DURATION idmp-duration:integer] [IDMP-MAXSIZE idmp-maxsize:integer] # Sets how long idempotent IDs are remembered. # RW update
 XSETID key last-id [ENTRIESADDED entries-added:integer] [MAXDELETEDID max-deleted-id] # Sets the last ID of the stream. # RW update
 XREAD [COUNT count:integer] [BLOCK milliseconds:integer] {STREAMS key... id...} # Tells the entries after the given ones, and may wait for some. # RO access
 XGROUP # Manages the groups that share the entries of a stream.

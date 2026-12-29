@@ -5,7 +5,7 @@ use super::{no_group, with_group};
 use crate::command::{Context, Error, ReplySize, Result, parse_int, typed};
 use crate::db::Bytes;
 use crate::resp::Reply;
-use crate::stream::{EntryLog, Fields, Group, StreamId};
+use crate::stream::{DedupStats, EntryLog, Fields, Group, StreamId};
 
 /// `XPENDING key group [[IDLE ms] start end count [consumer]]`
 pub(in crate::command::stream) fn pending(
@@ -145,6 +145,20 @@ fn group_reply(log: &EntryLog, name: &Bytes, group: &Group, count: usize) -> Rep
     Reply::Map(fields.into_iter().flatten().collect())
 }
 
+/// What `XINFO STREAM` adds for a stream with idempotent IDs.
+fn dedup_fields(stats: DedupStats) -> impl Iterator<Item = [Reply; 2]> {
+    [
+        ("idmp-duration", u64::from(stats.config.duration_s)),
+        ("idmp-maxsize", u64::from(stats.config.max_size)),
+        ("pids-tracked", stats.producers as u64),
+        ("iids-tracked", stats.ids as u64),
+        ("iids-added", stats.added),
+        ("iids-duplicates", stats.duplicates),
+    ]
+    .into_iter()
+    .map(|(name, n)| field(name, Reply::count(n)))
+}
+
 /// What one `XINFO` asks about.
 enum Query<'a> {
     Stream,
@@ -211,7 +225,11 @@ pub(in crate::command::stream) fn info(
                     edge(log.range_back(StreamId::MIN, StreamId::MAX).next()),
                 ),
             ];
-            Ok(Reply::Map(fields.into_iter().flatten().collect()))
+            let dedup = stream.dedup.as_ref().map(|d| dedup_fields(d.stats(now)));
+            let dedup = dedup.into_iter().flatten();
+            Ok(Reply::Map(
+                fields.into_iter().chain(dedup).flatten().collect(),
+            ))
         }
         Query::Full(count) => {
             let entries = log.range(StreamId::MIN, StreamId::MAX).take(count);

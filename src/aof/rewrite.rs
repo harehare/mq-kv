@@ -4,7 +4,7 @@ use crate::time::UnixMillis;
 use std::collections::BTreeSet;
 
 use crate::command::table::GroupVerb;
-use crate::command::{claim_command, encode_in, entries_read};
+use crate::command::{claim_command, config_command, encode_in, entries_read, record_command};
 use crate::db::{Bytes, Databases, Db, DbIndex, Object, Value};
 use crate::stream::{Stream, StreamId};
 
@@ -222,6 +222,14 @@ fn write_stream(out: &mut Sink, key: &[u8], stream: &Stream) {
 
     for part in gone.chunks(BATCH) {
         command(out, "XDEL", key, part.to_vec());
+    }
+
+    if let Some(dedup) = &stream.dedup {
+        out.push(&config_command(key, dedup.config()));
+
+        for (pid, iid, id, at) in dedup.records() {
+            out.push(&record_command(key, pid, iid, id, at));
+        }
     }
 
     // Last, as the additions and deletions above move the counters.

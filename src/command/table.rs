@@ -756,6 +756,7 @@ commands! {
         Xackdel = "XACKDEL": write(-6).fast(),
         Xtrim = "XTRIM": write(-4),
         Xsetid = "XSETID": write(-3).fast(),
+        Xcfgset = "XCFGSET": write(-2).fast(),
         Xread = "XREAD": read(-4).keys(Keys::Streams).blocks(Blocks::Option),
         Xgroup = "XGROUP": write(-2).keys(Keys::Second).grows(),
         Xreadgroup = "XREADGROUP": write(-7).keys(Keys::Streams).blocks(Blocks::Option).lookups(CountsLookups::Counted),

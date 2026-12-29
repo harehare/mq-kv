@@ -398,3 +398,71 @@ fn ids_and_counts(reply: &Reply) -> Vec<(String, i64, i64)> {
         })
         .collect()
 }
+
+fn bulk(reply: &Reply) -> String {
+    match reply {
+        Reply::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn records(db: &Db) -> Vec<String> {
+    let dedup = stream(db, "s").dedup.as_ref().expect("idempotent IDs");
+    let mut records: Vec<String> = dedup.records().map(|r| format!("{r:?}")).collect();
+    records.sort();
+    records.push(format!("{:?}", dedup.config()));
+    records
+}
+
+#[test]
+fn what_a_producer_sends_twice_is_added_once() {
+    let mut pair = Pair {
+        now: 1_000,
+        ..Pair::default()
+    };
+    let first = bulk(&pair.run("XADD s IDMP p1 m1 * a 1"));
+    // Whatever it holds this time, and with nothing trimmed away for it.
+    assert_eq!(bulk(&pair.run("XADD s IDMP p1 m1 MAXLEN 0 * a 2")), first);
+    assert_ne!(bulk(&pair.run("XADD s IDMP p2 m1 * a 1")), first);
+    let auto = bulk(&pair.run("XADD s IDMPAUTO p1 * a 1 b 2"));
+    assert_eq!(bulk(&pair.run("XADD s IDMPAUTO p1 * a 1 b 2")), auto);
+    assert_ne!(bulk(&pair.run("XADD s IDMPAUTO p1 * a 1b 2 c")), auto);
+    assert_eq!(stream(&pair.db, "s").log.len(), 4);
+    // Trimming the entry away does not forget what added it.
+    pair.run("XTRIM s MAXLEN 0");
+    assert_eq!(bulk(&pair.run("XADD s IDMP p1 m1 * a 1")), first);
+    pair.assert_same("s");
+    assert_eq!(records(&pair.db), records(&pair.replayed));
+
+    pair.now += 100_000;
+    assert_ne!(bulk(&pair.run("XADD s IDMP p1 m1 * a 1")), first);
+}
+
+#[test]
+fn idempotent_ids_are_checked_and_configured() {
+    let mut pair = Pair {
+        now: 1_000,
+        ..Pair::default()
+    };
+    let error = |reply: Reply| match reply {
+        Reply::Error(e) => e,
+        other => panic!("{other:?}"),
+    };
+    assert!(error(pair.run("XADD s IDMP p m 5-5 a 1")).contains("auto-generated"));
+    assert!(error(pair.run("XCFGSET s IDMP-MAXSIZE 1")).contains("no such key"));
+    pair.run("XADD s IDMP p m1 * a 1");
+    assert!(error(pair.run("XCFGSET s IDMP-MAXSIZE 0")).contains("invalid maxsize"));
+    assert!(error(pair.run("XCFGSET s IDMP-DURATION 86401")).contains("invalid duration"));
+    assert!(error(pair.run("XCFGSET s IDMP-DURATION")).contains("syntax"));
+    let first = bulk(&pair.run("XADD s IDMP p m1 * a 1"));
+
+    // Setting it forgets what was seen, and keeps what was not named.
+    pair.run("XCFGSET s IDMP-MAXSIZE 1");
+    assert_ne!(bulk(&pair.run("XADD s IDMP p m1 * a 1")), first);
+    let second = bulk(&pair.run("XADD s IDMP p m2 * a 1"));
+    assert_ne!(bulk(&pair.run("XADD s IDMP p m1 * a 1")), second);
+    let config = stream(&pair.db, "s").dedup.as_ref().unwrap().config();
+    assert_eq!((config.duration_s, config.max_size), (100, 1));
+    pair.assert_same("s");
+    assert_eq!(records(&pair.db), records(&pair.replayed));
+}

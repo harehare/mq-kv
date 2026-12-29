@@ -490,6 +490,7 @@ fn stream<'a>(c: X, done: Done<'a>) -> Told<'a> {
         }
         X::Xdelex | X::Xackdel => Told::nothing(),
         X::Xsetid => done.keep(STREAM, "xsetid"),
+        X::Xcfgset => done.keep(STREAM, "xcfgset"),
         // The consumer may be new.
         X::Xreadgroup | X::Xclaim | X::Xautoclaim => Told::of(
             changes

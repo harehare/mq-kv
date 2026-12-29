@@ -67,7 +67,11 @@ fn key_position(args: &[Bytes]) -> Option<usize> {
         | Command::Set(SetCmd::Sadd)
         | Command::ZSet(ZSetCmd::Zadd)
         | Command::Stream(
-            StreamCmd::Xadd | StreamCmd::Xclaim | StreamCmd::Xdel | StreamCmd::Xsetid,
+            StreamCmd::Xadd
+            | StreamCmd::Xcfgset
+            | StreamCmd::Xclaim
+            | StreamCmd::Xdel
+            | StreamCmd::Xsetid,
         )
         | Command::Markdown(MarkdownCmd::Set)
         | Command::Memory(MemoryCmd::Restore | MemoryCmd::Seq) => 1,

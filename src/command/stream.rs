@@ -3,6 +3,10 @@
 
 mod delete;
 mod group;
+mod idempotency;
+
+use idempotency::Idempotent;
+pub(crate) use idempotency::{config_command, record_command};
 
 use super::table::{StreamCmd, streams_at};
 use super::{
@@ -197,9 +201,11 @@ impl NewId {
     }
 }
 
-/// `XADD key [NOMKSTREAM] [MAXLEN|MINID ...] *|id field value [field value ...]`
+/// `XADD key [NOMKSTREAM] [IDMP pid iid|IDMPAUTO pid] [MAXLEN|MINID ...] *|id
+/// field value [field value ...]`
 struct Add<'a> {
     create: bool,
+    idempotent: Option<Idempotent<'a>>,
     trim: Option<Trim>,
     id: NewId,
     fields: &'a [Bytes],
@@ -207,7 +213,7 @@ struct Add<'a> {
 
 impl<'a> Add<'a> {
     fn parse(mut args: &'a [Bytes]) -> std::result::Result<Self, Error> {
-        let (mut create, mut trim) = (true, None);
+        let (mut create, mut trim, mut idempotent) = (true, None, None);
 
         loop {
             if let Some((found, rest)) = parse_trim(args)? {
@@ -223,6 +229,11 @@ impl<'a> Add<'a> {
                 continue;
             }
 
+            if let Some((found, rest)) = Idempotent::parse(word, args)? {
+                (idempotent, args) = (Some(found), rest);
+                continue;
+            }
+
             let id = NewId::parse(word)?;
 
             if args.is_empty() || !args.len().is_multiple_of(2) {
@@ -233,8 +244,15 @@ impl<'a> Add<'a> {
                 return Err(Error::Other("ERR too many fields in one entry"));
             }
 
+            if idempotent.is_some() && !matches!(id, NewId::Auto) {
+                return Err(Error::Other(
+                    "ERR IDMP/IDMPAUTO can be used only with auto-generated IDs",
+                ));
+            }
+
             return Ok(Self {
                 create,
+                idempotent,
                 trim,
                 id,
                 fields: args,
@@ -246,6 +264,15 @@ impl<'a> Add<'a> {
 fn add(ctx: &mut Context, key: &[u8], args: &[Bytes]) -> Result {
     let wanted = Add::parse(args)?;
     let now = ctx.now;
+    let producer = wanted.idempotent.map(|idempotent| idempotent.id(wanted.fields));
+    // One seen before is answered with the entry it added, and nothing changes.
+    if let Some((pid, iid)) = &producer
+        && let Some(stream) = typed!(ctx, key, Stream)
+        && let Some(id) = stream.dedup.as_mut().and_then(|d| d.find(pid, iid, now))
+    {
+        return Ok(id_reply(id));
+    }
+
     // Settled before anything is made, so that a refused ID changes nothing.
     let id = match typed!(ctx, key, Stream) {
         Some(stream) => wanted.id.resolve(&stream.log, now)?,
@@ -260,7 +287,16 @@ fn add(ctx: &mut Context, key: &[u8], args: &[Bytes]) -> Result {
     let cut = wanted.trim.map_or(0, |trim| stream.log.trim(trim));
     let len = stream.log.len();
 
+    if let Some((pid, iid)) = &producer {
+        let dedup = stream.dedup.get_or_insert_default();
+        dedup.remember(pid, iid, id, now);
+    }
+
     ctx.log.xadd(key, id, wanted.fields);
+
+    if let Some((pid, iid)) = &producer {
+        ctx.record(&idempotency::record_command(key, pid, iid, id, now));
+    }
 
     if cut > 0 {
         ctx.log.xtrim(key, len);
@@ -595,6 +631,7 @@ pub(super) fn execute(ctx: &mut Context, command: StreamCmd, args: &[Bytes]) -> 
         (C::Xdel, [_, key, ids @ ..]) => delete(ctx, args, key, ids),
         (C::Xtrim, [_, key, options @ ..]) => trim(ctx, key, options),
         (C::Xsetid, [_, key, last, rest @ ..]) => set_id(ctx, args, key, last, rest),
+        (C::Xcfgset, [_, key, options @ ..]) => idempotency::configure(ctx, args, key, options),
         (C::Xread, _) => read(ctx, args),
         (C::Xreadgroup, _) => group::read(ctx, args),
         (C::Xgroup, [_, sub, rest @ ..]) => group::manage(ctx, sub, rest),

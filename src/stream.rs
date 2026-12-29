@@ -2,8 +2,10 @@
 //! which remember what each of their consumers has been given and not yet
 //! acknowledged.
 
+mod dedup;
 mod node;
 
+pub use dedup::{Dedup, DedupConfig, DedupStats};
 pub use node::Fields;
 use node::Node;
 
@@ -271,6 +273,8 @@ pub struct Stream {
     pub log: EntryLog,
     /// The consumer groups, by name.
     pub groups: BTreeMap<Bytes, Group>,
+    /// The idempotent IDs seen, for a stream that has been given any.
+    pub dedup: Option<Box<Dedup>>,
 }
 
 impl Stream {
@@ -297,14 +301,16 @@ impl Stream {
                 + consumers.sum::<usize>()
                 + aged * size_of::<(u64, StreamId)>()
         });
-        samples.total(self.log.nodes.len(), nodes) + groups.sum::<usize>()
+        let dedup = self.dedup.as_ref().map_or(0, |d| d.heap_size());
+        samples.total(self.log.nodes.len(), nodes) + groups.sum::<usize>() + dedup
     }
 
     /// How many things it is made of, which tells how long a copy takes.
     pub fn parts(&self) -> usize {
         let groups = self.groups.values();
         let held = groups.map(|group| 1 + group.pending.len() + group.consumers.len());
-        self.log.len() + held.sum::<usize>()
+        let dedup = self.dedup.as_ref().map_or(0, |d| d.parts());
+        self.log.len() + held.sum::<usize>() + dedup
     }
 
     /// A group to change, with the entries it reads.

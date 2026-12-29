@@ -16,7 +16,7 @@
 | Set | `SADD` `SREM` `SPOP` `SMEMBERS` `SISMEMBER` `SCARD` `SINTER` `SUNION` `SDIFF` `SSCAN` `SMISMEMBER` `SMOVE` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SRANDMEMBER` `SINTERCARD` |
 | Sorted set | `ZADD` `ZREM` `ZSCORE` `ZMSCORE` `ZCARD` `ZCOUNT` `ZRANGE` `ZRANGEBYSCORE` `ZRANK` `ZINCRBY` `ZPOPMIN` `ZPOPMAX` `ZSCAN` `ZREVRANGE` `ZREVRANK` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `BZPOPMIN` `BZPOPMAX` `ZREVRANGEBYSCORE` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZMPOP` `BZMPOP` `ZRANDMEMBER` `ZRANGESTORE` `ZLEXCOUNT` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREMRANGEBYLEX` `ZINTERCARD` |
 | Path hash | `PHSET` `PHMSET` `PHGET` `PHMGET` `PHGETALL` `PHDEL` `PHSCAN` `PHPATHSCAN` `PHPATHDEL` `PHPATHEXISTS` `PHPATHCOUNT` `PHPREFIXES` |
-| Stream | `XADD` `XLEN` `XRANGE` `XREVRANGE` `XDEL` `XDELEX` `XACKDEL` `XTRIM` `XSETID` `XREAD` `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` `XINFO` |
+| Stream | `XADD` `XLEN` `XRANGE` `XREVRANGE` `XDEL` `XDELEX` `XACKDEL` `XTRIM` `XSETID` `XCFGSET` `XREAD` `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` `XINFO` |
 | Geo | `GEOADD` `GEOPOS` `GEOHASH` `GEODIST` `GEORADIUS` `GEORADIUS_RO` `GEORADIUSBYMEMBER` `GEORADIUSBYMEMBER_RO` `GEOSEARCH` `GEOSEARCHSTORE` |
 | HyperLogLog | `PFADD` `PFCOUNT` `PFMERGE` |
 | Bitmap | `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` `BITFIELD` `BITFIELD_RO` |
@@ -76,6 +76,21 @@ wakes when a pending entry has waited long enough. Valkey has no `CLAIM`.
 ```text
 XREADGROUP GROUP workers w2 COUNT 10 BLOCK 5000 CLAIM 60000 STREAMS jobs >
 ```
+
+## Adding an entry only once
+
+A producer that gets no reply cannot tell whether its `XADD` ran. With an idempotent ID it can simply send it again:
+
+```
+XADD orders IDMP worker-1 order-42 * item book
+XADD orders IDMPAUTO worker-1 * item book
+```
+
+The second time, the reply is the ID of the entry added the first time, and nothing is added or trimmed. `IDMP` takes the message's ID from the caller; `IDMPAUTO` makes it from the fields and values, in their order. Both need the entry ID `*`, and each producer's IDs are its own.
+
+An ID is remembered for 100 seconds, and at most 100 of each producer; `XCFGSET key IDMP-DURATION seconds IDMP-MAXSIZE ids` changes that (up to 86400 and 10000) and forgets what has been seen. Trimming or deleting an entry does not forget its ID. The IDs are kept in the append only file and on replicas, and `XINFO STREAM` counts them.
+
+The commands follow Redis 8.6. Valkey has none of them.
 
 ## Scripts
 
