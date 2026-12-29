@@ -2,6 +2,7 @@
 //! Valkey's `quicklist`.
 
 use crate::footprint::Samples;
+use crate::memory;
 use std::collections::VecDeque;
 
 use crate::db::Bytes;
@@ -132,8 +133,8 @@ impl List {
             Self::Small(pack) => pack.heap_size(),
             Self::Large(list) => {
                 let packs = list.packs.iter().map(Pack::heap_size);
-                size_of::<Packs>()
-                    + list.packs.capacity() * size_of::<Pack>()
+                memory::taken(size_of::<Packs>())
+                    + memory::taken(list.packs.capacity() * size_of::<Pack>())
                     + samples.total(list.packs.len(), packs)
             }
         }

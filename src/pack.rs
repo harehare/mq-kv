@@ -12,6 +12,8 @@
 //! The allocation is just as large as what it holds, so that a pack is only a
 //! pointer and a length, and fits in a value.
 
+use crate::memory;
+
 /// Bytes of the count of items, before the first.
 const HEADER: usize = 2;
 /// Items below this length have one byte for each of their two lengths.
@@ -81,7 +83,7 @@ fn read_varint<'a>(bytes: impl Iterator<Item = &'a u8>) -> (usize, usize) {
 impl Pack {
     /// Bytes it holds on the heap.
     pub fn heap_size(&self) -> usize {
-        self.0.len()
+        memory::taken(self.0.len())
     }
 
     /// Number of items.

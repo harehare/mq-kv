@@ -1,6 +1,7 @@
 //! A byte string that is kept where it is used if it is short, and apart from it
 //! if it is long.
 
+use crate::memory;
 use std::ops::Deref;
 
 use crate::entry::Entry;
@@ -40,8 +41,10 @@ impl<const N: usize> Text<N> {
     pub fn heap_size(&self) -> usize {
         match &self.0 {
             Form::Short { .. } => 0,
-            Form::Long(entry) => Entry::<()>::size_for(entry.name().len()),
-            Form::Growing(bytes) => size_of::<Vec<u8>>() + bytes.capacity(),
+            Form::Long(entry) => memory::taken(Entry::<()>::size_for(entry.name().len())),
+            Form::Growing(bytes) => {
+                memory::taken(size_of::<Vec<u8>>()) + memory::taken(bytes.capacity())
+            }
         }
     }
 

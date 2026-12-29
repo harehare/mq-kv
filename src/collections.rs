@@ -4,6 +4,7 @@
 
 use crate::footprint::Samples;
 use crate::intset::{Digits, IntSet, integer};
+use crate::memory;
 use std::ops::{Bound, Deref};
 
 use crate::db::{Bytes, End, Score};
@@ -179,7 +180,9 @@ impl<V: Cell> Table<V> {
     pub fn heap_size(&self, samples: Samples) -> usize {
         match self {
             Self::Small(pack) => pack.heap_size(),
-            Self::Large(dict) => size_of::<Dict<V>>() + dict.heap_size(samples, |_| 0),
+            Self::Large(dict) => {
+                memory::taken(size_of::<Dict<V>>()) + dict.heap_size(samples, |_| 0)
+            }
         }
     }
 
@@ -350,7 +353,9 @@ impl Set {
     pub fn heap_size(&self, samples: Samples) -> usize {
         match self {
             Self::Integers(set) => set.heap_size(),
-            Self::Strings(table) => size_of::<Table<()>>() + table.heap_size(samples),
+            Self::Strings(table) => {
+                memory::taken(size_of::<Table<()>>()) + table.heap_size(samples)
+            }
         }
     }
 
@@ -599,7 +604,7 @@ impl SortedSet {
     pub fn heap_size(&self, samples: Samples) -> usize {
         match self {
             Self::Small(pack) => pack.heap_size(),
-            Self::Large(ranked) => size_of::<Ranked>() + ranked.heap_size(samples),
+            Self::Large(ranked) => memory::taken(size_of::<Ranked>()) + ranked.heap_size(samples),
         }
     }
 

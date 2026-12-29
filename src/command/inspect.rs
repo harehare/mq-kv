@@ -7,6 +7,7 @@ use crate::db::{Bytes, Object};
 use crate::entry::Entry;
 use crate::expiry::Expiries;
 use crate::footprint::Samples;
+use crate::memory;
 use crate::resp::Reply;
 
 /// The object at `key`, if it is still there, without touching it.
@@ -61,7 +62,8 @@ fn memory(ctx: &mut Context, subcommand: &[u8], rest: &[Bytes]) -> Result {
     // The entry with the name and value, its share of a bucket, and what the
     // value holds elsewhere. When it expires is kept apart.
     let slot = size_of::<usize>() + 1;
-    let mut size = Entry::<Object>::size_for(key.len()) + slot + object.value.heap_size(samples);
+    let entry = memory::taken(Entry::<Object>::size_for(key.len()));
+    let mut size = entry + slot + object.value.heap_size(samples);
 
     if expires {
         size += Expiries::SIZE;

@@ -2,6 +2,7 @@
 //! Valkey's `hashtable`.
 
 use crate::footprint::Samples;
+use crate::memory;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::iter;
 use std::sync::LazyLock;
@@ -212,9 +213,10 @@ impl<V: Trail> Dict<V> {
                 (table.len() + overflow) * size_of::<Bucket<V>>()
             })
             .sum();
-        let entries = self
-            .iter()
-            .map(|(name, value)| Entry::<V>::size_for(name.len() + value.trailing()) + held(value));
+        let entries = self.iter().map(|(name, value)| {
+            let size = Entry::<V>::size_for(name.len() + value.trailing());
+            memory::taken(size) + held(value)
+        });
         buckets + samples.total(self.len(), entries)
     }
 

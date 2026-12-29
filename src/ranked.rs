@@ -6,6 +6,7 @@ use crate::db::Score;
 use crate::dict::Dict;
 use crate::entry::Ref;
 use crate::footprint::Samples;
+use crate::memory;
 
 /// The most members of a block. Adding one moves the pointers after it.
 const FULL: usize = 256;
@@ -132,11 +133,13 @@ impl Ranked {
     pub fn heap_size(&self, samples: Samples) -> usize {
         let order = &self.order;
         let blocks = order.blocks.iter();
-        let pointers: usize = blocks.map(|b| b.capacity() * size_of::<Ref<Score>>()).sum();
+        let pointers: usize = blocks
+            .map(|b| memory::taken(b.capacity() * size_of::<Ref<Score>>()))
+            .sum();
         self.members.heap_size(samples, |_| 0)
-            + order.blocks.capacity() * size_of::<Vec<Ref<Score>>>()
+            + memory::taken(order.blocks.capacity() * size_of::<Vec<Ref<Score>>>())
             + pointers
-            + order.counts.capacity() * size_of::<u16>()
+            + memory::taken(order.counts.capacity() * size_of::<u16>())
     }
 
     /// True if `member` is new.

@@ -64,6 +64,11 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+/// What one allocation of `size` bytes is counted as; none is made for 0.
+pub fn taken(size: usize) -> usize {
+    if size == 0 { 0 } else { block(size) }
+}
+
 /// Heap bytes currently taken.
 pub fn used() -> usize {
     USED.load(Ordering::Relaxed)

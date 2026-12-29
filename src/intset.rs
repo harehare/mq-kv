@@ -1,5 +1,6 @@
 //! A set of integers as a sorted array, only as wide as its widest member.
 
+use crate::memory;
 use std::cmp::Ordering;
 
 /// The most bytes an `i64` is spelled in.
@@ -211,7 +212,7 @@ impl IntSet {
 
     /// Bytes it holds on the heap.
     pub fn heap_size(&self) -> usize {
-        self.0.len()
+        memory::taken(self.0.len())
     }
 }
 

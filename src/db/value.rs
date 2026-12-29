@@ -7,6 +7,7 @@ use crate::eviction::Access;
 use crate::footprint::Samples;
 use crate::intset::integer;
 use crate::list::List;
+use crate::memory;
 use crate::pack::Pack;
 use crate::pathhash::PathHash;
 use crate::stream::Stream;
@@ -421,10 +422,10 @@ impl Value {
             Self::List(l) => l.heap_size(samples),
             Self::Set(s) => s.heap_size(samples),
             Self::ZSet(z) => z.heap_size(samples),
-            Self::Stream(s) => size_of::<Stream>() + s.heap_size(samples),
+            Self::Stream(s) => memory::taken(size_of::<Stream>()) + s.heap_size(samples),
             Self::Markdown(d) => cloned_size(d),
             Self::Memory(m) => cloned_size(m),
-            Self::PathHash(p) => size_of::<PathHash>() + p.heap_size(samples),
+            Self::PathHash(p) => memory::taken(size_of::<PathHash>()) + p.heap_size(samples),
         }
     }
 }
@@ -432,9 +433,9 @@ impl Value {
 /// What a copy of `value` allocates, for those made of too many nested parts to
 /// add up one by one.
 fn cloned_size<T: Clone>(value: &T) -> usize {
-    let before = crate::memory::used();
+    let before = memory::used();
     let copy = value.clone();
-    let size = crate::memory::used().saturating_sub(before);
+    let size = memory::used().saturating_sub(before);
     drop(copy);
     size_of::<T>() + size
 }
@@ -450,9 +451,9 @@ impl Hash {
                         .times
                         .keys()
                         .map(|field| size_of::<(Bytes, u64)>() + field.capacity());
-                    size_of::<FieldExpiries>() + samples.total(e.times.len(), times)
+                    memory::taken(size_of::<FieldExpiries>()) + samples.total(e.times.len(), times)
                 });
-                size_of::<FullHash>() + hash.fields.heap_size(samples) + expiries
+                memory::taken(size_of::<FullHash>()) + hash.fields.heap_size(samples) + expiries
             }
         }
     }

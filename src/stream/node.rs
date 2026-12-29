@@ -6,6 +6,7 @@
 //! flag, and then either a value for each of the node's names, or a count and
 //! that many names and values. Numbers and lengths are in groups of 7 bits.
 
+use crate::memory;
 use std::fmt;
 
 use super::StreamId;
@@ -139,7 +140,7 @@ impl Node {
 
     /// Bytes it holds on the heap.
     pub(super) fn heap_size(&self) -> usize {
-        self.names.heap_size() + self.data.capacity()
+        self.names.heap_size() + memory::taken(self.data.capacity())
     }
 
     /// Adds an entry after the others, unless there is no room for it. `id` is
