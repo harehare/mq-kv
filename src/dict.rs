@@ -5,7 +5,9 @@ use crate::footprint::Samples;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::iter;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use crate::entry::{Entry, Husk};
 use crate::prefetch::prefetch;
@@ -153,6 +155,7 @@ pub struct Dict<V> {
     moving: Option<Box<Moving<V>>>,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Dict<u64>>() == 32);
 
 /// A resize under way.

@@ -5,24 +5,24 @@
 
 use std::cell::RefCell;
 
-use aws_lc_rs::digest;
+use crate::digest::sha1;
 
 use super::table::{self, Command, GroupVerb, HashCmd, ListCmd, MarkdownCmd, MemoryCmd};
 use super::table::{PathHashCmd, SetCmd, StreamCmd, StringCmd, ZSetCmd};
 use super::{Context, Error, GENERIC_EVENT, Log, Result, UnixMillis, parse_int};
-use crate::aof::{Sink, write_value};
 use crate::db::{Bytes, Db, DbIndex, Value};
 use crate::eviction::Access;
 use crate::rdb;
 use crate::resp::{self, Reply};
+use crate::rewrite::{Sink, write_value};
 
 const MAGIC: &[u8] = b"MQKV\x01";
 const SUM: usize = 20;
 const BAD_PAYLOAD: Error = Error::Other("ERR DUMP payload version or checksum are wrong");
 const BAD_DATA: Error = Error::Other("ERR Bad data format");
 
-fn checksum(data: &[u8]) -> digest::Digest {
-    digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data)
+fn checksum(data: &[u8]) -> [u8; 20] {
+    sha1(data)
 }
 
 /// `DUMP key`
@@ -119,7 +119,7 @@ fn build(db: &mut Db, key: &[u8], payload: &[u8]) -> std::result::Result<Value, 
     let body = payload.len().checked_sub(SUM).ok_or(BAD_PAYLOAD)?;
     let (body, sum) = payload.split_at(body);
 
-    if checksum(body).as_ref() != sum {
+    if checksum(body) != sum {
         return Err(BAD_PAYLOAD);
     }
 

@@ -1,7 +1,9 @@
 //! One table per hash slot, so that a slot's keys can be listed and moved.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::Instant;
 
 use crate::dict::{self, Dict, Leftovers};
 use crate::expiry::Place;

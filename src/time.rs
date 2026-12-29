@@ -2,6 +2,12 @@
 
 use std::fmt;
 
+/// The clocks. A browser has its own, which the standard ones do not reach.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
 /// The unit of a time argument.
 #[derive(Debug, Clone, Copy)]
 pub enum TimeUnit {

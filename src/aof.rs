@@ -6,15 +6,13 @@ mod checksum;
 mod disk;
 mod policy;
 mod replay;
-mod rewrite;
 mod rewriting;
 
+pub use crate::rewrite::{snapshot, write_entry};
 pub use beside::Position;
 pub use check::{Fix, Report, check, fix};
 pub use checksum::Checksum;
 pub use policy::{AutoRewrite, Fsync};
-pub(crate) use rewrite::{Sink, write_value};
-pub use rewrite::{snapshot, write_entry};
 
 use std::fs::File;
 use std::io::{self, Seek, Write};

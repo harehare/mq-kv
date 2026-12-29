@@ -48,6 +48,7 @@ enum Times {
     Many(Box<BTreeMap<NonZeroU64, UnixMillis>>),
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Times>() == 24);
 
 impl Default for Times {

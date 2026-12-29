@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn a_long_pattern_takes_no_time_by_the_square() {
         let pattern = [b"*", &b"a".repeat(100_000)[..], b"b"].concat();
-        let begun = std::time::Instant::now();
+        let begun = crate::time::Instant::now();
         assert!(!matches(&pattern, &b"a".repeat(400_000)));
         assert!(begun.elapsed().as_secs() < 5);
     }

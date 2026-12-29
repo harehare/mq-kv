@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use aws_lc_rs::digest::{SHA256, digest};
+use crate::digest::sha256;
 
 /// The SHA-256 of a password, which is all that is kept of one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -10,9 +10,7 @@ pub struct PasswordHash([u8; 32]);
 
 impl PasswordHash {
     pub(super) fn of(password: &[u8]) -> Self {
-        let mut hash = [0; 32];
-        hash.copy_from_slice(digest(&SHA256, password).as_ref());
-        Self(hash)
+        Self(sha256(password))
     }
 
     /// Reads the sixty-four hex digits it is written as.

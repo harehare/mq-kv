@@ -6,8 +6,9 @@ use crate::footprint::Samples;
 use crate::intset::integer;
 use crate::slot::Slot;
 use crate::time::UnixMillis;
+use crate::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::collections::HashMap;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::collections::{Set, SortedSet, Table, View};
 use crate::eviction::{Access, Rng};

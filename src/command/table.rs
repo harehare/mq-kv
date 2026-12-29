@@ -8,6 +8,13 @@ use std::sync::LazyLock;
 use crate::hash::Trusted;
 use crate::migrate::Request;
 
+impl Command {
+    /// `WATCH` reads keys, so access rules apply to it.
+    pub(crate) fn is_watch(self) -> bool {
+        self == Command::Transaction(TransactionCmd::Watch)
+    }
+}
+
 /// What a command does, as access control sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Category {

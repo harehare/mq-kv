@@ -4,9 +4,9 @@
 use super::super::{Context, Error, Result, parse_int, typed};
 use super::parse_id;
 use crate::db::Bytes;
+use crate::digest::Sha256;
 use crate::resp::Reply;
 use crate::stream::{Dedup, DedupConfig, StreamId};
-use aws_lc_rs::digest;
 use std::borrow::Cow;
 
 /// The option of `XCFGSET` that logs and rewrites restore an ID with. It
@@ -57,14 +57,14 @@ impl<'a> Idempotent<'a> {
 /// 128 bits of the SHA-256 of the fields and values in their order, each after
 /// its length, so that no two lists of them read alike.
 fn hash(fields: &[Bytes]) -> Vec<u8> {
-    let mut context = digest::Context::new(&digest::SHA256);
+    let mut context = Sha256::new();
 
     for part in fields {
         context.update(&(part.len() as u64).to_le_bytes());
         context.update(part);
     }
 
-    context.finish().as_ref()[..16].to_vec()
+    context.finish()[..16].to_vec()
 }
 
 /// The command that remembers one ID again.
