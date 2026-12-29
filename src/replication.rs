@@ -169,9 +169,49 @@ pub(crate) fn open(address: &Address, credentials: &Credentials) -> io::Result<B
 
 /// Puts one question to another server, which answers with an array of strings.
 pub fn ask(address: &Address, credentials: &Credentials, question: &Args) -> io::Result<Args> {
-    let mut stream = connect(address, credentials, QUESTION_TIMEOUT)?;
-    let mut out = Vec::new();
-    log_in(credentials, &mut out);
+    Questions::new(address.clone(), credentials.clone()).ask(question)
+}
+
+/// A connection to another server that questions are put over one at a time.
+/// It is made when first asked, and again after it has failed.
+pub(crate) struct Questions {
+    address: Address,
+    credentials: Credentials,
+    stream: Option<Box<dyn Stream>>,
+}
+
+impl Questions {
+    pub(crate) fn new(address: Address, credentials: Credentials) -> Self {
+        Self {
+            address,
+            credentials,
+            stream: None,
+        }
+    }
+
+    /// Puts `question` and waits for its answer. It may be put twice, so it has
+    /// to do no harm then: a connection kept may have been closed meanwhile,
+    /// which only shows when it is used.
+    pub(crate) fn ask(&mut self, question: &Args) -> io::Result<Args> {
+        if let Some(mut stream) = self.stream.take()
+            && let Ok(reply) = exchange(&mut stream, &[], question)
+        {
+            self.stream = Some(stream);
+            return Ok(reply);
+        }
+
+        let mut stream = connect(&self.address, &self.credentials, QUESTION_TIMEOUT)?;
+        let mut login = Vec::new();
+        log_in(&self.credentials, &mut login);
+        let reply = exchange(&mut stream, &login, question)?;
+        self.stream = Some(stream);
+        Ok(reply)
+    }
+}
+
+/// Sends `question`, after `login` if there is one, and reads the answer.
+fn exchange(stream: &mut Box<dyn Stream>, login: &[u8], question: &Args) -> io::Result<Args> {
+    let mut out = login.to_vec();
     resp::encode_command(question, &mut out);
     stream.write_all(&out)?;
     stream.flush()?;

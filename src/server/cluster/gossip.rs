@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::mpsc::{Sender, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use super::note::{Gossip, Note};
@@ -10,12 +11,44 @@ use crate::address::Address;
 use crate::cluster::{Member, NodeId};
 use crate::db::Bytes;
 use crate::position::{Epoch, Offset};
-use crate::replication;
+use crate::replication::{Credentials, Questions};
 use crate::resp::Reply;
 use crate::server::{ClientId, Store};
 
 /// How often each other member is told what this one knows.
 const ROUND: Duration = Duration::from_millis(500);
+
+/// Another member, and the thread that tells it what this server knows, over a
+/// connection it keeps.
+pub(super) struct Peer {
+    questions: SyncSender<Vec<Bytes>>,
+    /// It has a question that no answer has come to.
+    pub(super) asked: bool,
+}
+
+impl Peer {
+    /// The thread ends once this is dropped.
+    fn start(address: Address, credentials: Credentials, answers: Sender<Answer>) -> Self {
+        let (questions, asked) = sync_channel::<Vec<Bytes>>(1);
+
+        std::thread::spawn(move || {
+            let mut link = Questions::new(address.clone(), credentials);
+
+            for question in asked {
+                let records = link.ask(&question).ok();
+                let from = address.clone();
+
+                if answers.send(Answer::Gossip { from, records }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            questions,
+            asked: false,
+        }
+    }
+}
 
 /// What came of asking another member.
 pub(super) enum Answer {
@@ -114,8 +147,19 @@ impl Store {
             let mut records: Vec<Bytes> = cluster.records().collect();
             records.extend(notes);
 
+            // Those no longer known are hung up on.
+            cluster
+                .peers
+                .retain(|address, _| addresses.contains_key(address));
+
             for (address, word) in addresses {
-                if !cluster.asking.insert(address.clone()) {
+                let peer = cluster.peers.entry(address.clone()).or_insert_with(|| {
+                    let credentials = self.config.primary.clone();
+                    Peer::start(address.clone(), credentials, cluster.answer_to.clone())
+                });
+
+                // One that has not answered yet is left to do so.
+                if peer.asked {
                     continue;
                 }
 
@@ -124,16 +168,7 @@ impl Store {
                 let mut question: Vec<Bytes> = head.map(<[u8]>::to_vec).to_vec();
                 question.push(address.host.clone().into_bytes());
                 question.extend_from_slice(&records);
-                let credentials = self.config.primary.clone();
-                let answer_to = cluster.answer_to.clone();
-
-                std::thread::spawn(move || {
-                    let records = replication::ask(&address, &credentials, &question).ok();
-                    let _ = answer_to.send(Answer::Gossip {
-                        from: address,
-                        records,
-                    });
-                });
+                peer.asked = peer.questions.try_send(question).is_ok();
             }
         }
     }

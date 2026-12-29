@@ -12,14 +12,14 @@ mod report;
 mod request;
 mod route;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::time::{Duration, Instant};
 
-use self::gossip::Answer;
+use self::gossip::{Answer, Peer};
 use self::health::Health;
 use self::note::Gossip;
 use super::Store;
@@ -46,8 +46,8 @@ pub(super) struct Cluster {
     timeout: Duration,
     /// Members that `FORGET` named, and until when.
     banned: HashMap<NodeId, Instant>,
-    /// Those being told something right now.
-    asking: HashSet<Address>,
+    /// Those this one tells, by where they are.
+    peers: HashMap<Address, Peer>,
     /// When the others were last told; `None` to tell them at once.
     told_at: Option<Instant>,
     answers: Receiver<Answer>,
@@ -134,7 +134,7 @@ impl Store {
             seen_revision: 0,
             timeout,
             banned: HashMap::new(),
-            asking: HashSet::new(),
+            peers: HashMap::new(),
             told_at: None,
             answers,
             answer_to,
@@ -172,7 +172,10 @@ impl Store {
                     continue;
                 }
             };
-            cluster.asking.remove(&from);
+            if let Some(peer) = cluster.peers.get_mut(&from) {
+                peer.asked = false;
+            }
+
 
             if let Some(gossip) = records.filter(|_| !stalled).and_then(|r| Gossip::parse(&r))
                 && cluster.hear(gossip, &from.host).is_some()
