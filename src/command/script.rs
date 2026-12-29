@@ -6,20 +6,26 @@
 //! so what is logged is the writes, not the script. Writes made before a
 //! failure stay.
 //!
+//! `MQ.SCRIPT LOAD` keeps a script, compiled, for `MQ.EVALSHA` to run by its
+//! SHA1. As in Redis, what is kept is gone after a restart and is not sent to
+//! replicas.
+//!
 //! As in Redis's Lua, a dict of one string under `ok` replies as a status, and
 //! under `err` as an error.
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use mq_lang::{HostFnResult, HostFunctionError, RuntimeValue, Shared};
+use mq_lang::{CompiledProgram, HostFnResult, HostFunctionError, RuntimeValue, Shared};
 
 use super::table::{self, Category, Command, PubSubCmd, ServerCmd, Spec};
 use super::{Context, Error, Log, Result, parse_int};
 use crate::acl::{Acl, Denial};
 use crate::db::{Bytes, Db, DbIndex};
+use crate::digest;
 use crate::resp::Reply;
 use crate::sandbox::Sandbox;
 
@@ -30,6 +36,10 @@ const MAX_SCRIPT: usize = 4 * 1024;
 const MAX_RESULT: usize = 8 * 1024 * 1024;
 /// Evaluations before the engine is replaced, as each compile grows it.
 const RUNS_PER_ENGINE: usize = 32;
+/// Scripts kept at once.
+const MAX_KEPT: usize = 1000;
+/// Compilations before the engine of the kept scripts is replaced.
+const COMPILES_PER_ENGINE: usize = 256;
 /// The largest integer an mq number holds exactly.
 const MAX_EXACT: i64 = 1 << 53;
 
@@ -129,6 +139,7 @@ struct Running {
 thread_local! {
     static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
     static ENGINE: RefCell<Option<(Sandbox, usize)>> = const { RefCell::new(None) };
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
 }
 
 fn value_of(reply: &Reply) -> HostFnResult {
@@ -402,35 +413,160 @@ fn reply_of(value: &RuntimeValue, size: &mut usize) -> std::result::Result<Reply
     Ok(reply)
 }
 
-fn evaluate(script: &str, keys: &[Bytes], argv: &[Bytes]) -> std::result::Result<Reply, String> {
-    ENGINE.with_borrow_mut(|slot| {
-        if slot
-            .as_ref()
-            .is_some_and(|(mq, runs)| *runs >= RUNS_PER_ENGINE || mq.has_printed())
-        {
-            *slot = None;
-        }
-
-        let (mq, runs) = slot.get_or_insert_with(|| (new_engine(), 0));
-        *runs += 1;
-        let engine = &mut mq.engine;
-        engine
-            .define_value("KEYS", array(keys))
-            .and_then(|()| engine.define_value("ARGV", array(argv)))
-            .map_err(|e| e.to_string())?;
-        let output = engine
-            .eval(script, std::iter::once(RuntimeValue::NONE))
-            .map_err(|e| e.to_string())?;
-
-        match output.values().first() {
-            Some(value) => reply_of(value, &mut 0),
-            None => Ok(Reply::Null),
-        }
-    })
+/// The scripts of `MQ.SCRIPT LOAD`, by the hex of their SHA1.
+#[derive(Default)]
+struct Kept {
+    sources: HashMap<String, String>,
+    /// Those of them compiled for `engine`.
+    compiled: HashMap<String, CompiledProgram>,
+    engine: Option<Sandbox>,
+    compiles: usize,
 }
 
-/// Runs `MQ.EVAL`, whose number of arguments has been checked. `publisher` is
-/// given back as it was lent.
+impl Kept {
+    /// The engine and the compiled script kept under `sha`.
+    fn program(
+        &mut self,
+        sha: &str,
+    ) -> std::result::Result<(&mut Sandbox, &CompiledProgram), String> {
+        let worn = |mq: &Sandbox| mq.has_printed() || self.compiles >= COMPILES_PER_ENGINE;
+
+        if self.engine.as_ref().is_some_and(worn) {
+            self.engine = None;
+            self.compiled.clear();
+            self.compiles = 0;
+        }
+
+        let mq = self.engine.get_or_insert_with(new_engine);
+
+        if !self.compiled.contains_key(sha) {
+            let source = self.sources.get(sha).ok_or("no such script")?;
+            self.compiles += 1;
+            let program = mq.engine.compile(source).map_err(|e| e.to_string())?;
+            self.compiled.insert(sha.to_string(), program);
+        }
+
+        Ok((mq, &self.compiled[sha]))
+    }
+
+    /// Keeps `source`, which must compile, and returns its SHA1.
+    fn load(&mut self, source: &str) -> std::result::Result<String, String> {
+        let sha = hex(&digest::sha1(source.as_bytes()));
+
+        if self.sources.contains_key(&sha) {
+            return Ok(sha);
+        }
+
+        if self.sources.len() >= MAX_KEPT {
+            return Err("too many scripts are kept; MQ.SCRIPT FLUSH drops them".into());
+        }
+
+        self.sources.insert(sha.clone(), source.to_string());
+
+        if let Err(why) = self.program(&sha).map(drop) {
+            self.sources.remove(&sha);
+            return Err(why);
+        }
+
+        Ok(sha)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What to run.
+enum Script<'a> {
+    Source(&'a str),
+    /// Kept under this SHA1.
+    Kept(String),
+}
+
+fn define(mq: &Sandbox, keys: &[Bytes], argv: &[Bytes]) -> std::result::Result<(), String> {
+    mq.engine
+        .define_value("KEYS", array(keys))
+        .and_then(|()| mq.engine.define_value("ARGV", array(argv)))
+        .map_err(|e| e.to_string())
+}
+
+fn evaluate(script: &Script, keys: &[Bytes], argv: &[Bytes]) -> std::result::Result<Reply, String> {
+    let input = || std::iter::once(RuntimeValue::NONE);
+    let output = match script {
+        Script::Source(source) => ENGINE.with_borrow_mut(|slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|(mq, runs)| *runs >= RUNS_PER_ENGINE || mq.has_printed())
+            {
+                *slot = None;
+            }
+
+            let (mq, runs) = slot.get_or_insert_with(|| (new_engine(), 0));
+            *runs += 1;
+            define(mq, keys, argv)?;
+            mq.engine.eval(source, input()).map_err(|e| e.to_string())
+        }),
+        Script::Kept(sha) => KEPT.with_borrow_mut(|kept| {
+            let (mq, program) = kept.program(sha)?;
+            define(mq, keys, argv)?;
+            mq.engine
+                .eval_compiled(program, input())
+                .map_err(|e| e.to_string())
+        }),
+    }?;
+
+    match output.values().first() {
+        Some(value) => reply_of(value, &mut 0),
+        None => Ok(Reply::Null),
+    }
+}
+
+/// The script in `text`, if it is one that may be run.
+fn source(text: &[u8]) -> std::result::Result<&str, Error> {
+    std::str::from_utf8(text)
+        .ok()
+        .filter(|s| s.len() <= MAX_SCRIPT)
+        .ok_or(Error::Other("ERR a script is at most 4 KiB of UTF-8"))
+}
+
+/// `MQ.SCRIPT LOAD script | EXISTS sha1... | FLUSH [ASYNC|SYNC]`
+pub fn manage(args: &[Bytes]) -> Result {
+    let [_, subcommand, rest @ ..] = args else {
+        return Err(Error::Arity);
+    };
+    let sha = |arg: &Bytes| String::from_utf8_lossy(arg).to_ascii_lowercase();
+
+    match (subcommand.to_ascii_uppercase().as_slice(), rest) {
+        (b"LOAD", [script]) => {
+            let script = source(script)?;
+
+            Ok(match KEPT.with_borrow_mut(|kept| kept.load(script)) {
+                Ok(sha) => Reply::Bulk(sha.into_bytes()),
+                Err(why) => Reply::Error(format!("ERR script: {}", why.replace('\n', " "))),
+            })
+        }
+        (b"EXISTS", [_, ..]) => KEPT.with_borrow(|kept| {
+            let found = rest.iter().map(|a| kept.sources.contains_key(&sha(a)));
+            Ok(Reply::Array(found.map(|f| Reply::Int(f.into())).collect()))
+        }),
+        (b"FLUSH", []) => {
+            KEPT.take();
+            Ok(Reply::ok())
+        }
+        (b"FLUSH", [mode])
+            if mode.eq_ignore_ascii_case(b"ASYNC") || mode.eq_ignore_ascii_case(b"SYNC") =>
+        {
+            KEPT.take();
+            Ok(Reply::ok())
+        }
+        _ => Err(Error::Other(
+            "ERR MQ.SCRIPT takes LOAD script, EXISTS sha1... or FLUSH [ASYNC|SYNC]",
+        )),
+    }
+}
+
+/// Runs `MQ.EVAL` or `MQ.EVALSHA`, whose number of arguments has been checked.
+/// `publisher` is given back as it was lent.
 pub fn eval(
     ctx: &mut Context,
     args: &[Bytes],
@@ -438,17 +574,24 @@ pub fn eval(
     calls: &mut Vec<Call>,
     publisher: &mut Option<Box<dyn Publisher>>,
 ) -> Result {
-    let [_, script, numkeys, rest @ ..] = args else {
+    let [name, script, numkeys, rest @ ..] = args else {
         return Err(Error::Arity);
     };
     let numkeys = usize::try_from(parse_int(numkeys)?)
         .ok()
         .filter(|&n| n <= rest.len())
         .ok_or(Error::Other("ERR Number of keys is out of range"))?;
-    let script = std::str::from_utf8(script)
-        .ok()
-        .filter(|s| s.len() <= MAX_SCRIPT)
-        .ok_or(Error::Other("ERR a script is at most 4 KiB of UTF-8"))?;
+    let script = if name.eq_ignore_ascii_case(b"MQ.EVALSHA") {
+        let sha = String::from_utf8_lossy(script).to_ascii_lowercase();
+
+        if !KEPT.with_borrow(|kept| kept.sources.contains_key(&sha)) {
+            return Err(Error::Other("NOSCRIPT No matching script."));
+        }
+
+        Script::Kept(sha)
+    } else {
+        Script::Source(source(script)?)
+    };
     let (keys, argv) = rest.split_at(numkeys);
 
     RUNNING.set(Some(Running {
@@ -461,7 +604,7 @@ pub fn eval(
         publisher: publisher.take(),
     }));
     // The data must come back even if the language panics.
-    let outcome = std::panic::catch_unwind(|| evaluate(script, keys, argv));
+    let outcome = std::panic::catch_unwind(|| evaluate(&script, keys, argv));
 
     if let Some(running) = RUNNING.take() {
         *ctx.db = running.db;
@@ -475,6 +618,11 @@ pub fn eval(
         Ok(Err(message)) => Reply::Error(format!("ERR script: {}", message.replace('\n', " "))),
         Err(_) => {
             ENGINE.set(None);
+            KEPT.with_borrow_mut(|kept| {
+                kept.engine = None;
+                kept.compiled.clear();
+                kept.compiles = 0;
+            });
             Reply::Error("ERR script failed".into())
         }
     })

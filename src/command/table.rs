@@ -811,6 +811,9 @@ commands! {
     }
     Script(ScriptCmd) {
         Eval = "MQ.EVAL": write(-3).keys(Keys::Counted(2)).grows(),
+        Evalsha = "MQ.EVALSHA": write(-3).keys(Keys::Counted(2)).grows(),
+        // Keeps scripts and no data, so a replica takes it too.
+        Script = "MQ.SCRIPT": read(-2).keys(Keys::None),
     }
 }
 

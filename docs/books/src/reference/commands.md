@@ -24,7 +24,7 @@
 | Markdown | `MD.SET` `MD.GET` `MD.TOC` `MD.SECTION` `MD.APPEND` `MD.QUERY` |
 | Inspection | `OBJECT` `MEMORY USAGE` `MEMORY STATS` `MEMORY DOCTOR` `MEMORY PURGE` |
 | Memory | `MEM.ADD` `MEM.SEARCH` `MEM.GET` `MEM.DEL` `MEM.LEN` `MEM.TOUCH` `MEM.RESTORE` `MEM.SEQ` |
-| Script | `MQ.EVAL` (experimental) |
+| Script | `MQ.EVAL` `MQ.EVALSHA` `MQ.SCRIPT` (experimental) |
 
 `EXPIRE` and its variants take `NX`, `XX`, `GT` and `LT`. `HSCAN`, `SSCAN` and `ZSCAN`
 return a key of up to 128 entries in one reply, and a larger one in parts. `HSCAN ... NOVALUES` and
@@ -115,6 +115,12 @@ MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 coun
 - A script has 100 ms. Writes made before it fails stay.
 - The writes are logged and replicated, not the script.
 - mq numbers are 64-bit floats, so `to_number` rounds integers above 2^53.
+
+`MQ.SCRIPT LOAD script` keeps a script, compiled, and returns its SHA1, for
+`MQ.EVALSHA sha1 numkeys key... arg...` to run. `MQ.SCRIPT EXISTS sha1...` tells which
+are kept, and `MQ.SCRIPT FLUSH` drops them all. Up to 1000 are kept. They are gone after a
+restart and are not sent to replicas, so load them again when `MQ.EVALSHA` replies
+`NOSCRIPT`.
 
 A script, like an `MD.QUERY` program, reaches nothing outside the server: it can
 import only the modules bundled with mq (`import "json" | json::json_parse(...)`),

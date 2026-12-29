@@ -447,3 +447,5 @@ MEM.SEQ key next-id:integer # Is how the next ID is kept in the append-only file
 
 # Scripts
 MQ.EVAL script numkeys:integer [key]... [arg]... # Runs a script written in mq. # RW access update
+MQ.EVALSHA sha1 numkeys:integer [key]... [arg]... # Runs a script kept by MQ.SCRIPT LOAD. # RW access update
+MQ.SCRIPT LOAD|EXISTS|FLUSH [argument]... # Keeps mq scripts to be run by their SHA1.

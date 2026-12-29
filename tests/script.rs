@@ -1,12 +1,12 @@
 mod common;
 
 use common::{Client, start};
-use mq_kv::server::Config;
 use mq_kv::acl::Acl;
 use mq_kv::command::script::{self, Gate, Runner};
 use mq_kv::command::{Context, Log};
 use mq_kv::db::{Db, DbIndex};
 use mq_kv::resp::Reply;
+use mq_kv::server::Config;
 
 struct Session {
     db: Db,
@@ -218,6 +218,30 @@ fn a_script_tells_the_time() {
 
     assert!(seconds.parse::<u64>().unwrap() > 1_600_000_000, "{time}");
     assert!(micros.parse::<u32>().unwrap() < 1_000_000, "{time}");
+}
+
+#[test]
+fn a_kept_script_runs_by_its_sha() {
+    let mut client = Client::new(start(Config::default));
+    let mut load = |code| {
+        client.send_args(&["MQ.SCRIPT", "LOAD", code]);
+        client.read()
+    };
+    let sha = load(r#"[kv_incr(KEYS[0]), ARGV[0]]"#);
+    assert_eq!(sha.len(), 40, "{sha}");
+    assert!(load("let =").starts_with("-ERR script:"));
+
+    // Keys and arguments are those of each run.
+    let upper = sha.to_uppercase();
+    assert_eq!(client.run(&format!("MQ.EVALSHA {sha} 1 a x")), "[:1 x]");
+    assert_eq!(client.run(&format!("MQ.EVALSHA {upper} 1 b y")), "[:1 y]");
+    assert_eq!(client.run(&format!("MQ.EVALSHA {sha} 1 a z")), "[:2 z]");
+
+    assert_eq!(client.run(&format!("MQ.SCRIPT EXISTS {sha} 0")), "[:1 :0]");
+    assert_eq!(client.run("MQ.SCRIPT FLUSH"), "+OK");
+    let gone = client.run(&format!("MQ.EVALSHA {sha} 1 a x"));
+    assert!(gone.starts_with("-NOSCRIPT"), "{gone}");
+    assert!(client.run("MQ.SCRIPT KILL").starts_with("-ERR"));
 }
 
 #[test]

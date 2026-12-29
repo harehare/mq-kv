@@ -44,7 +44,7 @@ pub use list::Side;
 pub use log::{Log, Logged, Removal};
 pub(crate) use log::{claim_command, encode_in, entries_read};
 pub(crate) use stream::{config_command, record_command};
-use table::{Blocks, Command, Spec};
+use table::{Blocks, Command, ScriptCmd, Spec};
 
 /// What a command produces.
 pub type Result = std::result::Result<Reply, Error>;
@@ -699,7 +699,8 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::Markdown(c) => markdown::execute(ctx, c, args),
         Command::Memory(c) => recall::execute(ctx, c, args),
         // The server narrows what a script may do to what its user may.
-        Command::Script(_) => script::eval(
+        Command::Script(ScriptCmd::Script) => script::manage(args),
+        Command::Script(ScriptCmd::Eval | ScriptCmd::Evalsha) => script::eval(
             ctx,
             args,
             script::Gate::default(),

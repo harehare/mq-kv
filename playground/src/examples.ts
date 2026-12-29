@@ -117,6 +117,17 @@ MQ.EVAL 'let n = kv_incr(KEYS[0]) | if (n == 1): kv_call("EXPIRE", [KEYS[0], 60]
 TTL rate:alice
 `,
   },
+  {
+    name: "Kept scripts",
+    about: "Load a script once, then run it by its SHA1",
+    script: `SET stock 5
+MQ.SCRIPT LOAD 'if (to_number(kv_get(KEYS[0])) >= to_number(ARGV[0])): kv_call("DECRBY", [KEYS[0], ARGV[0]]) else: {"err": "SHORT not enough left"}'
+# Takes as many as asked for, if there are that many
+MQ.EVALSHA 40352061971358f26fbea53854204418b31b439d 1 stock 3
+MQ.EVALSHA 40352061971358f26fbea53854204418b31b439d 1 stock 3
+GET stock
+`,
+  },
     ],
   },
 ];

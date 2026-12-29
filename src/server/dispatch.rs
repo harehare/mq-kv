@@ -13,8 +13,8 @@ use crate::acl::{Denial, Reason};
 use crate::command;
 use crate::command::script::{self, Gate, Publisher, Runner};
 use crate::command::table::{
-    self, Category, Command, ConnectionCmd, InspectCmd, KeyCmd, PubSubCmd, ServerCmd, Spec,
-    TransactionCmd,
+    self, Category, Command, ConnectionCmd, InspectCmd, KeyCmd, PubSubCmd, ScriptCmd, ServerCmd,
+    Spec, TransactionCmd,
 };
 use crate::db::{Bytes, Databases, Db, DbIndex, Due};
 use crate::migrate::{self, Parcel, Request};
@@ -453,7 +453,7 @@ impl Store {
                 let message = args.get(1).cloned().unwrap_or_default();
                 Reply::Array(vec![Reply::Bulk(b"pong".to_vec()), Reply::Bulk(message)])
             }
-            Command::Script(_) => self.run_script(id, args),
+            Command::Script(ScriptCmd::Eval | ScriptCmd::Evalsha) => self.run_script(id, args),
             Command::Keys(KeyCmd::Migrate) => self.migrate(self.db_of(id), args),
             Command::Inspect(InspectCmd::MemoryOf) if args.len() == 2 => {
                 match args[1].to_ascii_uppercase().as_slice() {
