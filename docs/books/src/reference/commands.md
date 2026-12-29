@@ -102,14 +102,16 @@ MQ.EVAL 'if (to_number(kv_get(KEYS[0])) < 10): kv_incr(KEYS[0]) else: -1' 1 coun
 ```
 
 - `kv_call(name, [arg...])` runs a command on keys, such as
-  `kv_call("LPUSH", [KEYS[0], "job"])`. Server, connection, pub/sub and
-  transaction commands are not offered, nor is `SORT`.
+  `kv_call("LPUSH", [KEYS[0], "job"])`. Of the commands that name no key, only
+  `TIME` and `PUBLISH` are offered. Other server, connection, pub/sub and
+  transaction commands are not, nor is `SORT`.
 - `kv_get(key)`, `kv_set(key, value)` and `kv_incr(key)` are short for `GET`,
   `SET` and `INCR`.
 - Every key a command names must be among the keys passed, and the user must be
   allowed to run the command.
 - Arrays and sets reply as mq arrays, maps as a flat array of names and values,
-  and no value as `None`. A dict the script returns replies as a map.
+  and no value as `None`. A dict the script returns replies as a map, except that
+  `{"ok": "PONG"}` replies as a status and `{"err": "CODE message"}` as an error.
 - A script has 100 ms. Writes made before it fails stay.
 - The writes are logged and replicated, not the script.
 - mq numbers are 64-bit floats, so `to_number` rounds integers above 2^53.

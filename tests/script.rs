@@ -1,3 +1,7 @@
+mod common;
+
+use common::{Client, start};
+use mq_kv::server::Config;
 use mq_kv::acl::Acl;
 use mq_kv::command::script::{self, Gate, Runner};
 use mq_kv::command::{Context, Log};
@@ -22,7 +26,7 @@ impl Session {
         args.extend(keys.iter().map(|k| k.to_string()));
         let args: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
         let mut ctx = Context::new(&mut self.db, 1_000_000, &mut self.log);
-        script::eval(&mut ctx, &args, gate, &mut Vec::new())
+        script::eval(&mut ctx, &args, gate, &mut Vec::new(), &mut None)
             .unwrap_or_else(|e| Reply::Error(format!("{e:?}")))
     }
 
@@ -182,4 +186,71 @@ fn a_program_reaches_nothing_outside_the_server() {
     // Printing goes nowhere, and does not stop the next script.
     s.eval(r#"print("x") | stderr("y")"#, &[]);
     assert_eq!(s.eval("1", &[]), Reply::Int(1));
+}
+
+/// Sends `MQ.EVAL code numkeys key...`.
+fn evaluate(client: &mut Client, code: &str, keys: &[&str]) -> String {
+    let count = keys.len().to_string();
+    let mut args = vec!["MQ.EVAL", code, &count];
+    args.extend(keys);
+    client.send_args(&args);
+    client.read()
+}
+
+#[test]
+fn a_dict_replies_as_a_status_or_an_error() {
+    let mut client = Client::new(start(Config::default));
+    let mut eval = |code| evaluate(&mut client, code, &[]);
+
+    assert_eq!(eval(r#"{"ok": "PONG"}"#), "+PONG");
+    assert_eq!(eval(r#"{"err": "BUSY try later"}"#), "-BUSY try later");
+    // A line break would end the reply early.
+    assert_eq!(eval(r#"[{"ok": "a\r\nb"}]"#), "[+a  b]");
+    // Any other dict is a map.
+    assert_eq!(eval(r#"{"ok": 1}"#), "[ok :1]");
+}
+
+#[test]
+fn a_script_tells_the_time() {
+    let mut client = Client::new(start(Config::default));
+    let time = evaluate(&mut client, r#"kv_call("TIME", [])"#, &[]);
+    let (seconds, micros) = time.trim_matches(['[', ']']).split_once(' ').unwrap();
+
+    assert!(seconds.parse::<u64>().unwrap() > 1_600_000_000, "{time}");
+    assert!(micros.parse::<u32>().unwrap() < 1_000_000, "{time}");
+}
+
+#[test]
+fn a_script_publishes() {
+    let primary = start(Config::default);
+    let replica = start(Config::default);
+    let mut client = Client::new(primary);
+    let mut other = Client::new(replica);
+    other.run(&format!("REPLICAOF {} {}", primary.ip(), primary.port()));
+    other.until("INFO replication", |info| {
+        info.contains("master_link_status:up")
+    });
+
+    let mut here = Client::new(primary);
+    let mut there = Client::new(replica);
+    here.run("SUBSCRIBE news");
+    there.run("SUBSCRIBE news");
+
+    let publish = r#"kv_call("PUBLISH", ["news", "from a script"])"#;
+    assert_eq!(evaluate(&mut client, publish, &[]), ":1");
+    assert_eq!(here.read(), "[message news from a script]");
+    assert_eq!(there.read(), "[message news from a script]");
+
+    // The subscriptions are there still after a script that failed.
+    let failing = r#"kv_call("PUBLISH", ["news", "first"]) | error("MINE")"#;
+    assert!(evaluate(&mut client, failing, &[]).contains("MINE"));
+    assert_eq!(here.read(), "[message news first]");
+    assert!(evaluate(&mut client, publish, &["a", "b"]).starts_with(':'));
+    assert_eq!(here.read(), "[message news from a script]");
+
+    // A user may publish from a script only where they may anyway.
+    client.run("ACL SETUSER narrow on nopass ~* resetchannels &own +@all");
+    client.run("AUTH narrow any");
+    let refused = evaluate(&mut client, publish, &[]);
+    assert!(refused.to_lowercase().contains("channel"), "{refused}");
 }

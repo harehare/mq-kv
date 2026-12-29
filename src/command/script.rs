@@ -5,14 +5,18 @@
 //! or `kv_get`, `kv_set` and `kv_incr` for short. Each call runs the command,
 //! so what is logged is the writes, not the script. Writes made before a
 //! failure stay.
+//!
+//! As in Redis's Lua, a dict of one string under `ok` replies as a status, and
+//! under `err` as an error.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use mq_lang::{HostFnResult, HostFunctionError, RuntimeValue, Shared};
 
-use super::table::{self, Category, Command, Spec};
+use super::table::{self, Category, Command, PubSubCmd, ServerCmd, Spec};
 use super::{Context, Error, Log, Result, parse_int};
 use crate::acl::{Acl, Denial};
 use crate::db::{Bytes, Db, DbIndex};
@@ -28,6 +32,13 @@ const MAX_RESULT: usize = 8 * 1024 * 1024;
 const RUNS_PER_ENGINE: usize = 32;
 /// The largest integer an mq number holds exactly.
 const MAX_EXACT: i64 = 1 << 53;
+
+/// Where `PUBLISH` from a script goes. The data commands know of no
+/// subscribers, so the server lends what does for the length of a script.
+pub trait Publisher: Any {
+    /// Sends `message`, and tells how many this server reached.
+    fn publish(&mut self, channel: &[u8], message: &[u8]) -> usize;
+}
 
 /// Who runs a script, and where.
 pub struct Runner {
@@ -112,6 +123,7 @@ struct Running {
     keys: Vec<Bytes>,
     gate: Gate,
     calls: Vec<Call>,
+    publisher: Option<Box<dyn Publisher>>,
 }
 
 thread_local! {
@@ -136,6 +148,7 @@ fn value_of(reply: &Reply) -> HostFnResult {
         }
         Reply::Int(n) => bytes_value(n.to_string().into_bytes()),
         Reply::Simple(s) => bytes_value(s.as_bytes().to_vec()),
+        Reply::Status(s) => bytes_value(s.as_bytes().to_vec()),
         Reply::Error(message) => return Err(HostFunctionError::new(message.clone())),
         Reply::Array(list) | Reply::Set(list) | Reply::Map(list) => items(list)?,
         Reply::Many(_) | Reply::Push(_) => {
@@ -182,6 +195,26 @@ fn scriptable(command: Command) -> bool {
     )
 }
 
+/// What a command that names no key replies, if a script may run it.
+fn keyless(running: &mut Running, command: Command, args: &[Bytes]) -> Option<HostFnResult> {
+    match command {
+        Command::Server(ServerCmd::Time) => {
+            let parts = [running.now / 1000, running.now % 1000 * 1000];
+            Some(Ok(array(&parts.map(|n| n.to_string().into_bytes()))))
+        }
+        Command::PubSub(PubSubCmd::Publish) => {
+            let Some(publisher) = &mut running.publisher else {
+                return Some(Err(HostFunctionError::new("PUBLISH needs a server")));
+            };
+            let reached = publisher.publish(&args[1], &args[2]);
+            // For the subscribers of replicas.
+            running.log.verbatim(args);
+            Some(Ok(RuntimeValue::Number((reached as f64).into())))
+        }
+        _ => None,
+    }
+}
+
 /// Runs the command `args` for the script.
 fn call(values: Vec<RuntimeValue>) -> HostFnResult {
     let args = values
@@ -197,7 +230,12 @@ fn call(values: Vec<RuntimeValue>) -> HostFnResult {
         return refuse("wrong number of arguments");
     }
 
-    if !scriptable(spec.command) || spec.keys(&args).next().is_none() {
+    let without_keys = matches!(
+        spec.command,
+        Command::Server(ServerCmd::Time) | Command::PubSub(PubSubCmd::Publish)
+    );
+
+    if !without_keys && (!scriptable(spec.command) || spec.keys(&args).next().is_none()) {
         return refuse(&format!("'{}' cannot be run from a script", spec.name));
     }
 
@@ -227,6 +265,22 @@ fn call(values: Vec<RuntimeValue>) -> HostFnResult {
             .all(|key| running.keys.iter().any(|k| k == key))
         {
             return refuse("the script used a key it did not declare");
+        }
+
+        if let Some(value) = keyless(running, spec.command, &args) {
+            let to = running.log.commands().len();
+
+            if value.is_ok() {
+                running.calls.push(Call {
+                    spec,
+                    args,
+                    reply: Reply::Null,
+                    logged: to..to,
+                    denied: None,
+                });
+            }
+
+            return value;
         }
 
         let from = running.log.commands().len();
@@ -299,6 +353,19 @@ fn reply_of(value: &RuntimeValue, size: &mut usize) -> std::result::Result<Reply
             return Ok(Reply::Array(items.collect::<std::result::Result<_, _>>()?));
         }
         RuntimeValue::Bytes(b) => Reply::Bulk(b.to_vec()),
+        RuntimeValue::Dict(entries)
+            if let [(name, RuntimeValue::String(text))] =
+                entries.iter().collect::<Vec<_>>()[..]
+                && matches!(name.to_string().as_str(), "ok" | "err") =>
+        {
+            let line = text.replace(['\r', '\n'], " ");
+
+            if name.to_string() == "ok" {
+                Reply::Status(line)
+            } else {
+                Reply::Error(line)
+            }
+        }
         RuntimeValue::Dict(entries) => {
             let mut pairs = Vec::new();
 
@@ -322,8 +389,10 @@ fn reply_of(value: &RuntimeValue, size: &mut usize) -> std::result::Result<Reply
         }
     };
 
-    if let Reply::Bulk(bytes) = &reply {
-        *size += bytes.len();
+    match &reply {
+        Reply::Bulk(bytes) => *size += bytes.len(),
+        Reply::Status(line) | Reply::Error(line) => *size += line.len(),
+        _ => {}
     }
 
     if *size > MAX_RESULT {
@@ -360,8 +429,15 @@ fn evaluate(script: &str, keys: &[Bytes], argv: &[Bytes]) -> std::result::Result
     })
 }
 
-/// Runs `MQ.EVAL`, whose number of arguments has been checked.
-pub fn eval(ctx: &mut Context, args: &[Bytes], gate: Gate, calls: &mut Vec<Call>) -> Result {
+/// Runs `MQ.EVAL`, whose number of arguments has been checked. `publisher` is
+/// given back as it was lent.
+pub fn eval(
+    ctx: &mut Context,
+    args: &[Bytes],
+    gate: Gate,
+    calls: &mut Vec<Call>,
+    publisher: &mut Option<Box<dyn Publisher>>,
+) -> Result {
     let [_, script, numkeys, rest @ ..] = args else {
         return Err(Error::Arity);
     };
@@ -382,6 +458,7 @@ pub fn eval(ctx: &mut Context, args: &[Bytes], gate: Gate, calls: &mut Vec<Call>
         keys: keys.to_vec(),
         gate,
         calls: Vec::new(),
+        publisher: publisher.take(),
     }));
     // The data must come back even if the language panics.
     let outcome = std::panic::catch_unwind(|| evaluate(script, keys, argv));
@@ -390,6 +467,7 @@ pub fn eval(ctx: &mut Context, args: &[Bytes], gate: Gate, calls: &mut Vec<Call>
         *ctx.db = running.db;
         *ctx.log = running.log;
         *calls = running.calls;
+        *publisher = running.publisher;
     }
 
     Ok(match outcome {

@@ -279,6 +279,7 @@ fn quoted(bytes: &[u8], out: &mut String) {
 fn show(reply: &Reply, indent: &str, out: &mut String) {
     match reply {
         Reply::Simple(s) => out.push_str(s),
+        Reply::Status(s) => out.push_str(s),
         Reply::Error(e) => {
             let _ = write!(out, "(error) {e}");
         }

@@ -699,7 +699,13 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
         Command::Markdown(c) => markdown::execute(ctx, c, args),
         Command::Memory(c) => recall::execute(ctx, c, args),
         // The server narrows what a script may do to what its user may.
-        Command::Script(_) => script::eval(ctx, args, script::Gate::default(), &mut Vec::new()),
+        Command::Script(_) => script::eval(
+            ctx,
+            args,
+            script::Gate::default(),
+            &mut Vec::new(),
+            &mut None,
+        ),
         // These need the server.
         Command::Server(_) | Command::PubSub(_) | Command::Transaction(_) => {
             Err(Error::Other("ERR command is not allowed here"))

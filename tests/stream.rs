@@ -85,6 +85,7 @@ fn text(reply: &Reply) -> String {
         Reply::Error(e) => e.to_string(),
         Reply::Null | Reply::NullArray => "nil".into(),
         Reply::Simple(s) => s.to_string(),
+        Reply::Status(s) => s.clone(),
         Reply::Array(items) | Reply::Map(items) => {
             let items: Vec<_> = items.iter().map(text).collect();
             format!("[{}]", items.join(" "))

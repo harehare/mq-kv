@@ -186,6 +186,8 @@ impl Partial {
 pub enum Reply {
     /// A status line such as `OK`.
     Simple(&'static str),
+    /// A status line made while running, as by a script. It has no line break.
+    Status(String),
     /// The message includes its code, such as `ERR`.
     Error(String),
     /// An integer.
@@ -253,6 +255,7 @@ impl Reply {
 
         match self {
             Self::Simple(s) => line_reply(out, b'+', s.as_bytes()),
+            Self::Status(s) => line_reply(out, b'+', s.as_bytes()),
             Self::Error(message) => line_reply(out, b'-', message.as_bytes()),
             Self::Int(n) => number_reply(out, b':', *n),
             Self::Bulk(data) => bulk_reply(out, data),

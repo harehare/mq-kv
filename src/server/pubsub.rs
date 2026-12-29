@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::session::Subscriptions;
 use super::{ClientId, Store};
+use crate::command::script::Publisher;
 use crate::command::table::PubSubCmd;
 use crate::db::Bytes;
 use crate::glob::matches;
@@ -66,6 +67,12 @@ pub(super) struct PubSub {
     mail: HashMap<ClientId, Vec<u8>>,
     /// Clients that speak RESP3.
     resp3: HashSet<ClientId>,
+}
+
+impl Publisher for PubSub {
+    fn publish(&mut self, channel: &[u8], message: &[u8]) -> usize {
+        PubSub::publish(self, channel, message)
+    }
 }
 
 impl PubSub {

@@ -1,17 +1,20 @@
 //! The path of every command: look it up, check it, then run or queue it.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::denials::Origin;
+use super::pubsub::PubSub;
 use super::session::Replies;
 use super::{ClientId, Store, resp3};
 use crate::acl::{Denial, Reason};
 use crate::command;
-use crate::command::script::{self, Gate, Runner};
+use crate::command::script::{self, Gate, Publisher, Runner};
 use crate::command::table::{
-    self, Category, Command, ConnectionCmd, InspectCmd, KeyCmd, ServerCmd, Spec, TransactionCmd,
+    self, Category, Command, ConnectionCmd, InspectCmd, KeyCmd, PubSubCmd, ServerCmd, Spec,
+    TransactionCmd,
 };
 use crate::db::{Bytes, Databases, Db, DbIndex, Due};
 use crate::migrate::{self, Parcel, Request};
@@ -495,15 +498,28 @@ impl Store {
         let now = self.clock.now_ms();
         let mut calls = Vec::new();
         let db = self.db_of(id);
+        let lent: Box<dyn Publisher> = Box::new(std::mem::take(&mut self.pubsub));
+        let mut lent = Some(lent);
         let mut ctx = self.context(db, now);
-        let reply = script::eval(&mut ctx, args, gate, &mut calls)
+        let reply = script::eval(&mut ctx, args, gate, &mut calls, &mut lent)
             .unwrap_or_else(|e| Reply::Error(e.message().into()));
+        let back: Option<Box<dyn Any>> = lent.map(|p| p as Box<dyn Any>);
+
+        if let Some(Ok(pubsub)) = back.map(|b| b.downcast::<PubSub>()) {
+            self.pubsub = *pubsub;
+        }
 
         // What it ran is told of as if the client had run it.
         for call in calls {
             if let Some(denial) = &call.denied {
                 self.note_denial(id, user.as_bytes(), denial, Origin::Script);
                 continue;
+            }
+
+            if let (Command::PubSub(PubSubCmd::Publish), [_, channel, message]) =
+                (call.spec.command, call.args.as_slice())
+            {
+                self.spread_message(channel, message);
             }
 
             self.notify_logged(
