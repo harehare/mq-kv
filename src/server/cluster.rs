@@ -4,6 +4,7 @@
 mod command;
 mod gossip;
 mod health;
+mod manual;
 mod migration;
 mod note;
 mod publish;
@@ -166,6 +167,10 @@ impl Store {
                     votes.push((from, granted, epoch));
                     continue;
                 }
+                Answer::Paused { from, offset } => {
+                    cluster.primary_paused(from, offset);
+                    continue;
+                }
             };
             cluster.asking.remove(&from);
 
@@ -188,6 +193,7 @@ impl Store {
             return;
         };
         cluster.assess();
+        self.tend_manual_failover();
         self.elect();
         self.take_role();
         self.redirect_blocked();

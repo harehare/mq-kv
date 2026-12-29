@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
 
+use super::manual::{Manual, Stage};
 use super::note::Note;
 use super::{Answer, Cluster, error};
 use crate::cluster::{Member, NodeId, View};
@@ -29,7 +30,11 @@ pub(super) struct Health {
     pub offsets: HashMap<NodeId, Offset>,
     /// When a replica of each primary last had this server's vote.
     voted_for: HashMap<NodeId, Instant>,
-    election: Option<Election>,
+    pub(super) election: Option<Election>,
+    /// A failover of this replica asked for by hand.
+    pub(super) manual: Option<Manual>,
+    /// Until when this primary holds writes back for a replica to take over.
+    pub(super) held_until: Option<Instant>,
     /// Keys are refused: not every slot is served by a member that is there, or
     /// this server is cut off from most of those that serve.
     pub down: bool,
@@ -48,7 +53,7 @@ const REJOIN: Duration = Duration::from_secs(2);
 const STALL: Duration = Duration::from_millis(500);
 
 /// The try of this replica to take over.
-struct Election {
+pub(super) struct Election {
     /// When to ask for votes.
     at: Instant,
     /// The epoch asked for, once asked.
@@ -182,10 +187,15 @@ impl Store {
         };
         let pause = cluster.round();
         let view = &mut cluster.view;
+        // Asked for by hand, the primary need not have failed.
+        let forced = cluster
+            .health
+            .manual
+            .is_some_and(|m| m.stage == Stage::Voting);
         let lost = view.me.primary.filter(|&primary| {
-            holds_data
+            (holds_data || forced)
                 && view.copied == Some(view.me.shard)
-                && cluster.health.failed.contains(&primary)
+                && (forced || cluster.health.failed.contains(&primary))
                 && !view.served(primary).is_empty()
         });
         let Some(primary) = lost else {
@@ -203,7 +213,14 @@ impl Store {
                 m.id != view.me.id && (theirs, &view.me.id) > (offset, &m.id)
             });
             let rank = u32::try_from(ahead.count()).unwrap_or(u32::MAX);
-            let delay = pause + random_below(pause) + pause.saturating_mul(rank.saturating_mul(2));
+            let mut delay =
+                pause + random_below(pause) + pause.saturating_mul(rank.saturating_mul(2));
+
+            // Only one replica was asked: there is nobody to wait for.
+            if forced {
+                delay = Duration::ZERO;
+            }
+
             Election {
                 at: now + delay,
                 epoch: None,
@@ -228,7 +245,7 @@ impl Store {
         view.voted = view.current_epoch;
         election.epoch = Some(view.current_epoch);
         cluster.dirty = true;
-        let question: Vec<_> = [
+        let mut question: Vec<_> = [
             "CLUSTER",
             "VOTE-REQUEST",
             &view.current_epoch.to_string(),
@@ -237,6 +254,10 @@ impl Store {
         ]
         .map(|word| word.as_bytes().to_vec())
         .to_vec();
+
+        if forced {
+            question.push(b"FORCE".to_vec());
+        }
 
         for voter in view.voters().filter_map(|id| view.others.get(&id)) {
             let Some(address) = voter.address() else {
@@ -294,12 +315,21 @@ impl Store {
             return;
         }
 
+        self.win(epoch);
+    }
+
+    /// Takes the place of the primary this replica copies, as of `epoch`.
+    pub(super) fn win(&mut self, epoch: Epoch) {
+        let Some(cluster) = &mut self.cluster else {
+            return;
+        };
         cluster.health.election = None;
+        cluster.health.manual = None;
         cluster.view.take_over(epoch);
         cluster.dirty = true;
         // Told at once, so that the clients are sent here.
         cluster.told_at = None;
-        eprintln!("mq-kv: took over from the failed primary, in epoch {epoch}");
+        eprintln!("mq-kv: took over from the primary, in epoch {epoch}");
         self.save_cluster();
         self.promote();
     }
@@ -310,6 +340,7 @@ impl Store {
         epoch: Epoch,
         candidate: NodeId,
         primary: NodeId,
+        forced: bool,
     ) -> Reply {
         let Some(cluster) = &mut self.cluster else {
             return error("ERR This instance has cluster support disabled");
@@ -324,8 +355,8 @@ impl Store {
             && !view.served(view.me.id).is_empty()
             && epoch >= view.current_epoch
             && epoch > view.voted
-            && !recently
-            && cluster.health.failed.contains(&primary)
+            // Asked for by hand, neither the failure nor the wait applies.
+            && (forced || (!recently && cluster.health.failed.contains(&primary)))
             && view
                 .others
                 .get(&candidate)

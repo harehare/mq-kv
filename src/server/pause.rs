@@ -76,7 +76,8 @@ impl Store {
 
     fn paused(&self) -> Option<Scope> {
         let asked = self.pauses.asked.map(|(scope, _)| scope);
-        let failover = self.holds_writes_for_failover().then_some(Scope::Writes);
+        let failover = (self.holds_writes_for_failover() || self.handover_end().is_some())
+            .then_some(Scope::Writes);
         asked.or(failover)
     }
 
@@ -87,7 +88,8 @@ impl Store {
 
     /// When the pause that was asked for ends.
     pub(super) fn pause_end(&self) -> Option<Instant> {
-        self.pauses.asked.map(|(_, end)| end)
+        let asked = self.pauses.asked.map(|(_, end)| end);
+        asked.into_iter().chain(self.handover_end()).min()
     }
 
     pub(super) fn is_postponed(&self, id: ClientId) -> bool {

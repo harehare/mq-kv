@@ -9,7 +9,7 @@ use super::{Cluster, error};
 use crate::address::Address;
 use crate::cluster::{Member, NodeId};
 use crate::db::Bytes;
-use crate::position::Epoch;
+use crate::position::{Epoch, Offset};
 use crate::replication;
 use crate::resp::Reply;
 use crate::server::{ClientId, Store};
@@ -29,6 +29,8 @@ pub(super) enum Answer {
         granted: bool,
         epoch: Epoch,
     },
+    /// The primary holds writes back for this replica to take over.
+    Paused { from: NodeId, offset: Offset },
 }
 
 impl Cluster {

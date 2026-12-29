@@ -1,5 +1,6 @@
 //! What a `CLUSTER` command asks for, read in full before anything is done.
 
+use super::manual::Mode;
 use super::migration::SlotState;
 use super::{error, number, unknown};
 use crate::cluster::{NodeId, NotAnId, Slots};
@@ -48,7 +49,11 @@ pub(super) enum Request<'a> {
         epoch: Epoch,
         candidate: NodeId,
         primary: NodeId,
+        /// Asked for by hand, while the primary may be well.
+        forced: bool,
     },
+    Failover(Mode),
+    HoldFor(NodeId),
     CountKeys(Slot),
     GetKeys(Slot, usize),
     Meet(IpAddr, u16),
@@ -104,12 +109,23 @@ impl<'a> Request<'a> {
                 Self::SetSlot(slot, state)
             }
             ("REPLICATE", [id]) => Self::Replicate(known_id(id, "ERR Unknown node")?),
-            ("VOTE-REQUEST", [epoch, candidate, primary]) => {
+            ("FAILOVER", []) => Self::Failover(Mode::Graceful),
+            ("FAILOVER", [word]) if word.eq_ignore_ascii_case(b"FORCE") => {
+                Self::Failover(Mode::Force)
+            }
+            ("FAILOVER", [word]) if word.eq_ignore_ascii_case(b"TAKEOVER") => {
+                Self::Failover(Mode::Takeover)
+            }
+            ("FAILOVER", [_]) => return Err(error("ERR syntax error")),
+            ("MFSTART", [id]) => Self::HoldFor(known_id(id, "ERR Unknown node")?),
+            ("VOTE-REQUEST", [epoch, candidate, primary, word @ ..]) if word.len() <= 1 => {
+                let forced = word.first().is_some_and(|w| w == b"FORCE");
                 let id = |raw| node_id(raw).map_err(|_| error("ERR invalid node id"));
                 Self::AskVote {
                     epoch: number(epoch).ok_or_else(|| error("ERR invalid epoch"))?,
                     candidate: id(candidate)?,
                     primary: id(primary)?,
+                    forced,
                 }
             }
             ("COUNTKEYSINSLOT", [slot]) => Self::CountKeys(slot_of(slot)?),

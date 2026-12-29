@@ -460,3 +460,97 @@ fn a_slot_moves_with_its_keys() {
     assert_eq!(to.run("GET {t}b"), "2");
     assert!(!to.run("CLUSTER NODES").contains(&format!("[{slot}")));
 }
+
+#[test]
+fn a_replica_takes_over_when_asked_and_no_write_is_lost() {
+    let dir = temp("cluster-manual-failover");
+    let at: Vec<String> = (0..4).map(|_| common::free_addr().to_string()).collect();
+    let mut servers: Vec<_> = (0..4).map(|n| member(&dir, n, Some(&at[n]))).collect();
+    let ranges = ["0 5460", "5461 10922", "10923 16383"];
+
+    for (n, (_, client)) in servers.iter_mut().take(3).enumerate() {
+        let added = client.run(&format!("CLUSTER ADDSLOTSRANGE {}", ranges[n]));
+        assert_eq!(added, "+OK");
+        let epoch = format!("CLUSTER SET-CONFIG-EPOCH {}", n + 1);
+        assert_eq!(client.run(&epoch), "+OK");
+    }
+
+    for other in &at[1..] {
+        let (ip, port) = other.rsplit_once(':').unwrap();
+        let met = servers[0].1.run(&format!("CLUSTER MEET {ip} {port}"));
+        assert_eq!(met, "+OK");
+    }
+
+    for (_, client) in &mut servers {
+        client.until("CLUSTER INFO", |info| {
+            info.contains("cluster_state:ok") && info.contains("cluster_known_nodes:4")
+        });
+    }
+
+    let third = servers[2].1.run("CLUSTER MYID");
+    assert!(servers[2].1.run("CLUSTER FAILOVER").contains("to a replica"));
+    let replicate = format!("CLUSTER REPLICATE {third}");
+    assert_eq!(servers[3].1.run(&replicate), "+OK");
+    servers[3]
+        .1
+        .until("INFO replication", |i| i.contains("master_link_status:up"));
+
+    // `foo` is the third's. It is counted up while the two change places, by
+    // whichever of them takes it.
+    let mut count = 0;
+    let mut primary = 2;
+
+    for (round, mode) in ["", " FORCE", " TAKEOVER"].into_iter().enumerate() {
+        let replica = 5 - primary;
+        let follows = format!("master_port:{}", at[primary].rsplit_once(':').unwrap().1);
+        servers[replica].1.until("INFO replication", |i| {
+            i.contains(&follows) && i.contains("master_link_status:up")
+        });
+
+        // Without the primary's help, what it has not sent yet could be lost.
+        if !mode.is_empty() {
+            let waited = servers[primary].1.run("WAIT 1 5000");
+            assert_eq!(waited, ":1", "round {round}");
+        }
+
+        // A replica knows that it holds the data a moment after its link is up.
+        let ask = format!("CLUSTER FAILOVER{mode}");
+        servers[replica].1.until(&ask, |reply| reply == "+OK");
+
+        for _ in 0..200 {
+            let reply = servers[primary].1.run("INCR foo");
+
+            if reply.starts_with("-MOVED") {
+                break;
+            }
+
+            // Only the graceful way promises that each of these is kept.
+            if mode.is_empty() {
+                count += 1;
+                assert_eq!(reply, format!(":{count}"));
+            }
+
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        servers[replica]
+            .1
+            .until("INFO replication", |i| i.contains("role:master"));
+        let moved = format!("-MOVED 12182 {}", at[replica]);
+        servers[primary].1.until("GET foo", |reply| reply == moved);
+
+        if mode.is_empty() {
+            let kept = servers[replica].1.run("GET foo");
+            assert_eq!(kept, count.to_string(), "round {round}");
+        }
+
+        count += 1;
+        let reply = servers[replica].1.run("INCR foo");
+
+        if mode.is_empty() {
+            assert_eq!(reply, format!(":{count}"));
+        }
+
+        primary = replica;
+    }
+}

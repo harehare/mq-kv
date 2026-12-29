@@ -49,7 +49,9 @@ CLUSTER SET-CONFIG-EPOCH config-epoch:integer # Sets the epoch of a server not y
 CLUSTER SETSLOT slot:integer <IMPORTING node-id | MIGRATING node-id | NODE node-id | STABLE> # Moves a slot to another server.
 CLUSTER SHARDS # Lists the shards with their slots and servers.
 CLUSTER SLOTS # Lists ranges of slots and who serves them.
-CLUSTER VOTE-REQUEST epoch:integer candidate:string primary:string # A replica asks to take over.
+CLUSTER VOTE-REQUEST epoch:integer candidate:string primary:string [FORCE] # A replica asks to take over.
+CLUSTER FAILOVER [FORCE | TAKEOVER] # Has a replica take over from its primary.
+CLUSTER MFSTART replica-id:string # A replica asks its primary to stop writing before it takes over.
 ASKING # Only of use in a cluster, which this is not.
 READONLY # Does nothing, as a replica may always be read.
 READWRITE # Does nothing, as a replica may always be read.

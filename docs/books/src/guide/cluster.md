@@ -49,8 +49,20 @@ when it comes back, becomes a replica of the new one.
 - Only a replica that has had a whole copy of the data takes over.
 - Without `--aof`, a primary that restarts before it is taken to have failed comes back
   empty, and its replica copies that. Keep `--aof` on.
-- `FAILOVER` and `REPLICAOF` are refused: the cluster decides who leads. There is no
-  `CLUSTER FAILOVER` yet.
+- `FAILOVER` and `REPLICAOF` are refused in a cluster: use `CLUSTER FAILOVER`.
+
+## Failing over by hand
+
+Before a primary is restarted or moved, send `CLUSTER FAILOVER` to one of its replicas.
+The primary holds writes back, the replica takes in all that the primary has, and the
+others vote it in. No write is lost, and held writes are then answered `MOVED`. The reply
+`OK` only says that it has started; `ROLE` on the replica tells when it is done. If it is
+not within 5 seconds, it is given up, and the primary takes writes again after 10.
+
+- `CLUSTER FAILOVER FORCE` does not ask the primary, for when it cannot be reached. The
+  others still vote. What the replica had not received is lost.
+- `CLUSTER FAILOVER TAKEOVER` does not ask for votes either, for when most serving servers
+  are gone. Two replicas told this can both claim the slots for a while.
 
 ## Adding and removing servers
 
@@ -88,6 +100,5 @@ the open slot and `--cluster fix` closes it, once every server that serves slots
 ## Not yet
 
 - **Atomic slot migration** (`CLUSTER MIGRATESLOTS`), which moves a slot in one step.
-- **`CLUSTER FAILOVER`**, to hand over to a replica by hand.
 - **Replicas moving to another primary** that has been left with none.
 - `mq-kv` and Valkey servers cannot be in one cluster.
