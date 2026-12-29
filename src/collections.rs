@@ -8,9 +8,9 @@ use std::ops::{Bound, Deref};
 
 use crate::db::{Bytes, End, Score};
 use crate::dict::Dict;
+use crate::entry::{Entry, Trail, Trailing};
 use crate::pack::Pack;
 use crate::ranked::Ranked;
-use crate::text::Field;
 
 /// The most entries that are packed together.
 pub const SMALL: usize = 128;
@@ -18,53 +18,55 @@ pub const SMALL: usize = 128;
 const SHORT: usize = 64;
 
 /// What a `Table` has beside each name.
-pub trait Cell {
+pub trait Cell: Trail + Sized {
     /// Whether there is anything, or only names.
     const HELD: bool;
 
-    /// Makes one of its bytes.
-    fn of(bytes: &[u8]) -> Self;
-    /// Its bytes.
-    fn bytes(&self) -> &[u8];
+    /// The bytes of the value of `entry`.
+    fn value(entry: &Entry<Self>) -> &[u8];
+    /// Stores `value` for `name` in `dict`; true if the name is new.
+    fn store(dict: &mut Dict<Self>, name: &[u8], value: &[u8]) -> bool;
 }
 
 impl Cell for () {
     const HELD: bool = false;
 
-    fn of(_: &[u8]) -> Self {}
-
-    fn bytes(&self) -> &[u8] {
+    fn value(_: &Entry<Self>) -> &[u8] {
         &[]
+    }
+
+    fn store(dict: &mut Dict<Self>, name: &[u8], _: &[u8]) -> bool {
+        dict.insert(name, ()).is_none()
     }
 }
 
-impl Cell for Field {
+impl Cell for Trailing {
     const HELD: bool = true;
 
-    fn of(bytes: &[u8]) -> Self {
-        bytes.into()
+    fn value(entry: &Entry<Self>) -> &[u8] {
+        entry.bytes()
     }
 
-    fn bytes(&self) -> &[u8] {
-        self
+    fn store(dict: &mut Dict<Self>, name: &[u8], value: &[u8]) -> bool {
+        dict.set_bytes(name, value)
     }
 }
 
 /// Visits about `count` entries of `dict` from `cursor` and returns the next
 /// cursor, 0 when done.
-fn scan_dict<V>(
+fn scan_dict<V: Trail>(
     dict: &Dict<V>,
     mut cursor: u64,
     count: usize,
-    mut visit: impl FnMut(&[u8], &V),
+    mut visit: impl FnMut(&Entry<V>),
 ) -> u64 {
     let mut seen = 0;
 
     // Bounds the work on a sparse table.
     for _ in 0..count.saturating_mul(10) {
-        cursor = dict.scan(cursor, |name, value| {
+        cursor = dict.scan_entries(cursor, |entry| {
             seen += 1;
-            visit(name, value);
+            visit(entry);
         });
 
         if cursor == 0 || seen >= count {
@@ -113,7 +115,7 @@ impl<'a, V: Cell> View<'a, V> {
             Self::Small(pack) => packed::<V>(pack)
                 .find(|(_, n, _)| *n == name)
                 .map(|(.., value)| value),
-            Self::Large(dict) => dict.peek(name).map(V::bytes),
+            Self::Large(dict) => dict.entry(name).map(V::value),
         }
     }
 
@@ -134,8 +136,8 @@ impl<'a, V: Cell> View<'a, V> {
                 Some((name, value))
             }
             Self::Large(dict) => {
-                let (name, value) = dict.fair_random(random)?;
-                Some((name, value.bytes()))
+                let entry = dict.fair_random_entry(random)?;
+                Some((entry.name(), V::value(entry)))
             }
         }
     }
@@ -143,10 +145,11 @@ impl<'a, V: Cell> View<'a, V> {
     pub(crate) fn iter(self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
         let (small, large) = match self {
             Self::Small(pack) => (Some(packed::<V>(pack)), None),
-            Self::Large(dict) => (None, Some(dict.iter())),
+            Self::Large(dict) => (None, Some(dict.entries())),
         };
         let small = small.into_iter().flatten().map(|(_, n, v)| (n, v));
-        let large = large.into_iter().flatten().map(|(n, v)| (n, v.bytes()));
+        let large = large.into_iter().flatten();
+        let large = large.map(|entry| (entry.name(), V::value(entry)));
         small.chain(large)
     }
 
@@ -161,7 +164,7 @@ impl<'a, V: Cell> View<'a, V> {
                 packed::<V>(pack).for_each(|(_, name, value)| visit(name, value));
                 0
             }
-            Self::Large(dict) => scan_dict(dict, cursor, count, |n, v| visit(n, v.bytes())),
+            Self::Large(dict) => scan_dict(dict, cursor, count, |e| visit(e.name(), V::value(e))),
         }
     }
 }
@@ -172,18 +175,18 @@ impl<V: Cell> Table<V> {
         matches!(self, Self::Small(_))
     }
 
-    /// Bytes it holds on the heap, with what `held` says each value holds.
-    pub fn heap_size(&self, samples: Samples, held: impl Fn(&V) -> usize) -> usize {
+    /// Bytes it holds on the heap.
+    pub fn heap_size(&self, samples: Samples) -> usize {
         match self {
             Self::Small(pack) => pack.heap_size(),
-            Self::Large(dict) => size_of::<Dict<V>>() + dict.heap_size(samples, held),
+            Self::Large(dict) => size_of::<Dict<V>>() + dict.heap_size(samples, |_| 0),
         }
     }
 
     /// Stores a value; true if `name` is new.
     pub fn insert(&mut self, name: &[u8], value: &[u8]) -> bool {
         let pack = match self {
-            Self::Large(dict) => return dict.insert(name, V::of(value)).is_none(),
+            Self::Large(dict) => return V::store(dict, name, value),
             Self::Small(pack) => pack,
         };
         let at = packed::<V>(pack).find(|(_, n, _)| *n == name);
@@ -215,10 +218,10 @@ impl<V: Cell> Table<V> {
         let mut dict = Box::new(Dict::new());
 
         for (_, name, value) in packed::<V>(pack) {
-            dict.insert(name, V::of(value));
+            V::store(&mut dict, name, value);
         }
 
-        dict.insert(name, V::of(value));
+        V::store(&mut dict, name, value);
         *self = Self::Large(dict);
         at.is_none()
     }
@@ -347,7 +350,7 @@ impl Set {
     pub fn heap_size(&self, samples: Samples) -> usize {
         match self {
             Self::Integers(set) => set.heap_size(),
-            Self::Strings(table) => size_of::<Table<()>>() + table.heap_size(samples, |_| 0),
+            Self::Strings(table) => size_of::<Table<()>>() + table.heap_size(samples),
         }
     }
 
@@ -692,8 +695,8 @@ impl SortedSet {
                 scored(pack).for_each(|(_, member, score)| visit(member, score));
                 0
             }
-            Self::Large(ranked) => scan_dict(ranked.members(), cursor, count, |m, score| {
-                visit(m, score.0)
+            Self::Large(ranked) => scan_dict(ranked.members(), cursor, count, |entry| {
+                visit(entry.name(), entry.value().0)
             }),
         }
     }

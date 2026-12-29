@@ -2,6 +2,7 @@
 
 use crate::collections::{Set, SortedSet, Table, View};
 use crate::db::Bytes;
+use crate::entry::{Trail, Trailing};
 use crate::eviction::Access;
 use crate::footprint::Samples;
 use crate::intset::integer;
@@ -9,7 +10,7 @@ use crate::list::List;
 use crate::pack::Pack;
 use crate::pathhash::PathHash;
 use crate::stream::Stream;
-use crate::text::{Field, Str};
+use crate::text::Str;
 use crate::time::UnixMillis;
 use std::collections::HashMap;
 
@@ -58,7 +59,7 @@ impl Default for Hash {
 /// What a hash holds once it is more than a pack.
 #[derive(Clone, Default)]
 pub struct FullHash {
-    fields: Table<Field>,
+    fields: Table<Trailing>,
     /// Only while some field has an expiry.
     expiries: Option<Box<FieldExpiries>>,
 }
@@ -72,7 +73,7 @@ struct FieldExpiries {
 }
 
 impl Hash {
-    fn view(&self) -> View<'_, Field> {
+    fn view(&self) -> View<'_, Trailing> {
         match self {
             Self::Small(pack) => View::Small(pack),
             Self::Full(full) => match &full.fields {
@@ -83,7 +84,7 @@ impl Hash {
     }
 
     /// Changes the fields, moving to the full form if they outgrow a pack.
-    fn change<T>(&mut self, change: impl FnOnce(&mut Table<Field>) -> T) -> T {
+    fn change<T>(&mut self, change: impl FnOnce(&mut Table<Trailing>) -> T) -> T {
         match self {
             Self::Full(full) => change(&mut full.fields),
             Self::Small(pack) => {
@@ -451,11 +452,14 @@ impl Hash {
                         .map(|field| size_of::<(Bytes, u64)>() + field.capacity());
                     size_of::<FieldExpiries>() + samples.total(e.times.len(), times)
                 });
-                size_of::<FullHash>() + hash.fields.heap_size(samples, Field::heap_size) + expiries
+                size_of::<FullHash>() + hash.fields.heap_size(samples) + expiries
             }
         }
     }
 }
+
+impl Trail for Object {}
+impl Trail for Score {}
 
 /// A value and what eviction needs to know about it.
 pub struct Object {

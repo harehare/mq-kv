@@ -9,7 +9,7 @@ use mq_kv::db::{End, Hash};
 use mq_kv::eviction::Rng;
 use mq_kv::list::{List, Side};
 use mq_kv::pack::Pack;
-use mq_kv::text::{Field, Str};
+use mq_kv::text::{Str, Text};
 use mq_kv::time::UnixMillis;
 
 fn at_ms(ms: u64) -> UnixMillis {
@@ -388,7 +388,7 @@ fn a_text_agrees_with_a_vec_as_it_changes_form() {
 
             assert_eq!(*text, *model);
             assert_eq!(*text.clone(), *model);
-            assert_eq!(*Field::from(&*model), *model);
+            assert_eq!(*Text::<14>::from(&*model), *model);
         }
     });
 }

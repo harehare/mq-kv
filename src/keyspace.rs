@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use crate::entry::Trail;
 use crate::time::Instant;
 
 use crate::dict::{self, Dict, Leftovers};
@@ -23,7 +24,7 @@ pub struct Keyspace<V> {
     len: usize,
 }
 
-impl<V> Default for Keyspace<V> {
+impl<V: Trail> Default for Keyspace<V> {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
@@ -35,7 +36,7 @@ impl<V> Default for Keyspace<V> {
     }
 }
 
-impl<V> Keyspace<V> {
+impl<V: Trail> Keyspace<V> {
     /// Number of keys.
     pub fn len(&self) -> usize {
         self.len

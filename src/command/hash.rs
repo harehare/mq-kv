@@ -6,8 +6,8 @@ use super::{
     bulks, float_sum, parse_float, parse_int, sample, typed, typed_or_insert,
 };
 use crate::db::Bytes;
+use crate::entry::Trailing;
 use crate::resp::Reply;
-use crate::text::Field;
 
 /// The fields of `FIELDS numfields field...`.
 fn field_list(args: &[Bytes]) -> std::result::Result<&[Bytes], Error> {
@@ -535,7 +535,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
             let hash = typed!(ctx, key, Hash);
             let options = ScanArgs::wanted(options, hash.is_some());
             Ok(
-                ScanArgs::parse_with(cursor, options, Some(b"NOVALUES"))?.run::<Field>(
+                ScanArgs::parse_with(cursor, options, Some(b"NOVALUES"))?.run::<Trailing>(
                     |cursor, count, visit| hash.map_or(0, |h| h.scan(cursor, count, visit)),
                 ),
             )

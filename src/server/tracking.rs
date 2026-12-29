@@ -11,6 +11,7 @@ use crate::command::Logged;
 use crate::command::table::{self, Category, Command, KeyCmd, MemoryCmd, Spec};
 use crate::db::{Bytes, DbIndex, DbSet};
 use crate::dict::Dict;
+use crate::entry::Trail;
 use crate::eviction::Rng;
 use crate::hash::Trusted;
 use crate::resp::{Protocol, Reply};
@@ -39,6 +40,8 @@ enum Mode {
     /// Every change of a key that starts with one of these.
     Broadcast(BTreeSet<Bytes>),
 }
+
+impl Trail for Vec<ClientId> {}
 
 struct Tracker {
     mode: Mode,

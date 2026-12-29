@@ -2,13 +2,38 @@
 //! `Box<(Box<[u8]>, V)>` would take a second allocation and 16 bytes to find it.
 //!
 //! ```text
-//! | value | length (u32) | name ... |
+//! | value | length (u32) | name ... | bytes of the value's own ... |
 //! ```
+//!
+//! What follows the name is nothing, but for a `Trailing` value.
 
 use std::alloc::{self, Layout};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::slice;
+
+/// The value of an entry, which may keep bytes after the name.
+pub trait Trail {
+    /// How many of the bytes after the value are its own, at the end.
+    fn trailing(&self) -> usize {
+        0
+    }
+}
+
+impl Trail for () {}
+impl Trail for i32 {}
+impl Trail for u32 {}
+impl Trail for u64 {}
+
+/// A value that is only bytes, kept after the name: how many there are.
+#[derive(Clone, Copy)]
+pub struct Trailing(u32);
+
+impl Trail for Trailing {
+    fn trailing(&self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// An owned name and value.
 pub struct Entry<V> {
@@ -59,6 +84,11 @@ const fn name_at<V>() -> usize {
     length_at::<V>() + size_of::<u32>()
 }
 
+/// What is stored for the length of `len` bytes. Panics at 4 GiB.
+fn stored(len: usize) -> u32 {
+    u32::try_from(len).expect("a name under 4 GiB")
+}
+
 fn layout<V>(len: usize) -> Layout {
     let align = align_of::<V>().max(align_of::<u32>());
     let size = name_at::<V>().checked_add(len);
@@ -67,7 +97,7 @@ fn layout<V>(len: usize) -> Layout {
 }
 
 impl<V> Entry<V> {
-    /// Bytes the allocation of one with a name this long takes.
+    /// Bytes the allocation of one with this many bytes after the value takes.
     pub fn size_for(name_len: usize) -> usize {
         layout::<V>(name_len).size()
     }
@@ -77,22 +107,28 @@ impl<V> Entry<V> {
         self.at.as_ptr()
     }
 
-    /// Copies `name`. Panics if it is 4 GiB or longer.
-    pub fn new(name: &[u8], value: V) -> Self {
-        let len = u32::try_from(name.len()).expect("a name under 4 GiB");
-        let layout = layout::<V>(name.len());
+    /// Copies `name`, and `rest` after it, into a new allocation. Panics at
+    /// 4 GiB.
+    fn allocate(name: &[u8], rest: &[u8], value: V) -> Self {
+        let len = name.len() + rest.len();
+        let stored = stored(len);
+        let layout = layout::<V>(len);
 
         // SAFETY: the layout holds at least the length, so it is not empty. The
-        // three parts are within it, apart from each other, and aligned: the
-        // value is at the start and the length at a multiple of its alignment.
+        // parts are within it, apart from each other, and aligned: the value is
+        // at the start and the length at a multiple of its alignment. `rest`
+        // follows `name`.
         unsafe {
             let Some(at) = NonNull::new(alloc::alloc(layout)) else {
                 alloc::handle_alloc_error(layout);
             };
             at.cast::<V>().write(value);
-            at.add(length_at::<V>()).cast::<u32>().write(len);
-            at.add(name_at::<V>())
-                .copy_from_nonoverlapping(NonNull::from(name).cast(), name.len());
+            at.add(length_at::<V>()).cast::<u32>().write(stored);
+            let bytes = at.add(name_at::<V>());
+            bytes.copy_from_nonoverlapping(NonNull::from(name).cast(), name.len());
+            bytes
+                .add(name.len())
+                .copy_from_nonoverlapping(NonNull::from(rest).cast(), rest.len());
 
             Self {
                 at,
@@ -101,16 +137,22 @@ impl<V> Entry<V> {
         }
     }
 
-    /// The name.
-    pub fn name(&self) -> &[u8] {
-        // SAFETY: the entry is alive for as long as `self` is borrowed.
-        unsafe { Ref::from(self).get().0 }
+    /// Where it keeps the length of what follows the value.
+    fn len(&self) -> usize {
+        // SAFETY: `allocate` wrote the length there.
+        unsafe { self.at.add(length_at::<V>()).cast::<u32>().read() as usize }
+    }
+
+    /// All that follows the value.
+    fn bytes_after(&self) -> &[u8] {
+        // SAFETY: that many bytes were written there, and `self` is borrowed.
+        unsafe { slice::from_raw_parts(self.at.add(name_at::<V>()).as_ptr(), self.len()) }
     }
 
     /// The value.
     pub fn value(&self) -> &V {
-        // SAFETY: as in `name`.
-        unsafe { Ref::from(self).get().1 }
+        // SAFETY: `allocate` wrote a value there, and `self` is borrowed.
+        unsafe { self.at.cast::<V>().as_ref() }
     }
 
     /// The value, to change it.
@@ -122,9 +164,9 @@ impl<V> Entry<V> {
     /// Moves it to a new allocation, returning the old one. No `Ref` to it may
     /// be used any more.
     pub fn relocate(&mut self) -> Husk {
-        let layout = layout::<V>(self.name().len());
+        let layout = layout::<V>(self.len());
 
-        // SAFETY: `new` allocated the old one with this layout, so both are as
+        // SAFETY: `allocate` made the old one with this layout, so both are as
         // large. All of it is copied, and the old one is freed without dropping
         // the value, which has moved.
         unsafe {
@@ -154,8 +196,9 @@ impl<V> Entry<V> {
     ///
     /// To be called once, with nothing using the entry afterwards.
     unsafe fn free(&self) {
-        let layout = layout::<V>(self.name().len());
-        // SAFETY: `new` allocated it with this layout.
+        // Not the name, which takes the value to tell, and that may be gone.
+        let layout = layout::<V>(self.len());
+        // SAFETY: `allocate` made it with this layout.
         unsafe { alloc::dealloc(self.at.as_ptr(), layout) };
     }
 }
@@ -172,7 +215,67 @@ impl<V> Drop for Entry<V> {
 
 impl<V: Clone> Clone for Entry<V> {
     fn clone(&self) -> Self {
-        Self::new(self.name(), self.value().clone())
+        Self::allocate(self.bytes_after(), &[], self.value().clone())
+    }
+}
+
+impl<V: Trail> Entry<V> {
+    /// Copies `name`. Panics if it is 4 GiB or longer.
+    pub fn new(name: &[u8], value: V) -> Self {
+        Self::allocate(name, &[], value)
+    }
+
+    /// The name.
+    pub fn name(&self) -> &[u8] {
+        // SAFETY: the entry is alive for as long as `self` is borrowed.
+        unsafe { Ref::from(self).get().0 }
+    }
+}
+
+impl Entry<Trailing> {
+    /// Copies `name` and `bytes`, which together must be under 4 GiB.
+    pub fn pair(name: &[u8], bytes: &[u8]) -> Self {
+        Self::allocate(name, bytes, Trailing(stored(bytes.len())))
+    }
+
+    /// The bytes kept as its value.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes_after()[self.name().len()..]
+    }
+
+    /// Replaces the value, moving the entry if its size changes.
+    pub fn set_bytes(&mut self, bytes: &[u8]) {
+        let name = self.name().len();
+
+        if bytes.len() != self.value().trailing() {
+            let len = name + bytes.len();
+            let (stored_len, trailing) = (stored(len), Trailing(stored(bytes.len())));
+            let old = layout::<Trailing>(self.len());
+            let new = layout::<Trailing>(len);
+
+            // SAFETY: `allocate` or this made it with `old`, whose alignment
+            // `new` has too, and `new` has a size. The value and the length are
+            // within it and aligned, and the name stays where it was.
+            unsafe {
+                let at = alloc::realloc(self.at.as_ptr(), old, new.size());
+                let Some(at) = NonNull::new(at) else {
+                    alloc::handle_alloc_error(new);
+                };
+                at.cast::<Trailing>().write(trailing);
+                at.add(length_at::<Trailing>())
+                    .cast::<u32>()
+                    .write(stored_len);
+                self.at = at;
+            }
+        }
+
+        // SAFETY: as many bytes as `bytes` holds follow the name, and `bytes`
+        // is not of this entry, which is borrowed alone.
+        unsafe {
+            self.at
+                .add(name_at::<Trailing>() + name)
+                .copy_from_nonoverlapping(NonNull::from(bytes).cast(), bytes.len());
+        }
     }
 }
 
@@ -182,19 +285,50 @@ impl<V> From<&Entry<V>> for Ref<V> {
     }
 }
 
-impl<V> Ref<V> {
+impl<V: Trail> Ref<V> {
     /// The name and value.
     ///
     /// # Safety
     ///
     /// The entry must stay alive, and its value unchanged, for `'a`.
     pub unsafe fn get<'a>(self) -> (&'a [u8], &'a V) {
-        // SAFETY: `Entry::new` wrote the three parts at these places, and the
-        // caller says that they are still there.
+        // SAFETY: an `Entry` wrote the parts at these places, and the caller
+        // says that they are still there.
         unsafe {
+            let value = self.0.cast::<V>().as_ref();
             let len = self.0.add(length_at::<V>()).cast::<u32>().read() as usize;
-            let name = slice::from_raw_parts(self.0.add(name_at::<V>()).as_ptr(), len);
-            (name, self.0.cast::<V>().as_ref())
+            let name = self.0.add(name_at::<V>()).as_ptr();
+            (slice::from_raw_parts(name, len - value.trailing()), value)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pair_keeps_its_name_as_its_value_changes() {
+        let long = vec![b'x'; 300];
+        let mut entry = Entry::pair(b"name", b"first");
+
+        for value in [&b"other"[..], b"", &long, b"a", b"b"] {
+            entry.set_bytes(value);
+            assert_eq!((entry.name(), entry.bytes()), (&b"name"[..], value));
+        }
+
+        let copy = entry.clone();
+        let husk = entry.relocate();
+        drop(husk);
+        assert_eq!((entry.name(), entry.bytes()), (copy.name(), copy.bytes()));
+        assert_eq!((copy.name(), copy.bytes()), (&b"name"[..], &b"b"[..]));
+    }
+
+    #[test]
+    fn a_pair_may_have_no_name() {
+        let mut entry = Entry::pair(b"", b"");
+        entry.set_bytes(b"value");
+
+        assert_eq!((entry.name(), entry.bytes()), (&b""[..], &b"value"[..]));
     }
 }

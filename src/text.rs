@@ -8,10 +8,7 @@ use crate::entry::Entry;
 /// A string of a key. All integers fit without an allocation: the longest,
 /// `i64::MIN`, has 20 characters.
 pub type Str = Text<22>;
-/// A value in a large hash. Smaller, as many are kept.
-pub type Field = Text<14>;
-
-const _: () = assert!(size_of::<Str>() == 24 && size_of::<Field>() == 16);
+const _: () = assert!(size_of::<Str>() == 24);
 
 /// Bytes, of which up to `N` need no allocation.
 #[derive(Clone)]

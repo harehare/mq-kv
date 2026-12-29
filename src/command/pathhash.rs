@@ -5,8 +5,8 @@ use super::{
     Context, Error, ReplySize, Result, ScanArgs, bulks, parse_int, typed, typed_or_insert,
 };
 use crate::db::{Bytes, Hash};
+use crate::entry::Trailing;
 use crate::resp::Reply;
-use crate::text::Field;
 
 /// The paths one `PHPATHSCAN` or `PHPREFIXES` gives when not told.
 const SCAN_COUNT: usize = 10;
@@ -369,7 +369,7 @@ pub(super) fn execute(ctx: &mut Context, command: PathHashCmd, args: &[Bytes]) -
             }
 
             Ok(
-                ScanArgs::parse(cursor, options)?.run::<Field>(|cursor, count, visit| {
+                ScanArgs::parse(cursor, options)?.run::<Trailing>(|cursor, count, visit| {
                     hash.map_or(0, |h| h.scan(cursor, count, visit))
                 }),
             )

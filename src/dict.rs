@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::time::Instant;
 
-use crate::entry::{Entry, Husk};
+use crate::entry::{Entry, Husk, Trail, Trailing};
 use crate::prefetch::prefetch;
 
 /// Entries that fit a bucket itself.
@@ -62,15 +62,18 @@ impl<V> Default for Bucket<V> {
     }
 }
 
-impl<V> Bucket<V> {
+impl<V: Trail> Bucket<V> {
     fn chain(&self) -> impl Iterator<Item = &Self> {
         iter::successors(Some(self), |bucket| bucket.next.as_deref())
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
+    fn entries(&self) -> impl Iterator<Item = &Entry<V>> {
         self.chain()
             .flat_map(|bucket| bucket.entries.iter().flatten())
-            .map(|entry| (entry.name(), entry.value()))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
+        self.entries().map(|entry| (entry.name(), entry.value()))
     }
 
     fn is_empty(&self) -> bool {
@@ -184,13 +187,13 @@ fn limit(size: usize) -> usize {
     if size == 1 { WAYS } else { size * FILL }
 }
 
-impl<V> Default for Dict<V> {
+impl<V: Trail> Default for Dict<V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<V> Dict<V> {
+impl<V: Trail> Dict<V> {
     /// Bytes it holds on the heap, with what `held` says each value holds.
     pub fn heap_size(&self, samples: Samples, held: impl Fn(&V) -> usize) -> usize {
         let buckets: usize = self
@@ -211,7 +214,7 @@ impl<V> Dict<V> {
             .sum();
         let entries = self
             .iter()
-            .map(|(name, value)| Entry::<V>::size_for(name.len()) + held(value));
+            .map(|(name, value)| Entry::<V>::size_for(name.len() + value.trailing()) + held(value));
         buckets + samples.total(self.len(), entries)
     }
 
@@ -316,7 +319,13 @@ impl<V> Dict<V> {
 
     /// Like `random`, with each key as likely as any other, which takes more
     /// tries: for replies, where `random` is near enough to choose what to evict.
-    pub fn fair_random(&self, mut random: u64) -> Option<(&[u8], &V)> {
+    pub fn fair_random(&self, random: u64) -> Option<(&[u8], &V)> {
+        self.fair_random_entry(random)
+            .map(|entry| (entry.name(), entry.value()))
+    }
+
+    /// Like `fair_random`, for the entry.
+    pub fn fair_random_entry(&self, mut random: u64) -> Option<&Entry<V>> {
         // Places tried in a bucket, more than most hold.
         const PLACES: usize = 2 * WAYS;
 
@@ -337,9 +346,9 @@ impl<V> Dict<V> {
 
             // A place that holds nothing starts over: taking any entry of the
             // bucket would favor those in buckets that hold few.
-            let places = bucket.iter().count().max(PLACES) as u64;
+            let places = bucket.entries().count().max(PLACES) as u64;
 
-            if let Some(entry) = bucket.iter().nth((draw() % places) as usize) {
+            if let Some(entry) = bucket.entries().nth((draw() % places) as usize) {
                 return Some(entry);
             }
         }
@@ -373,6 +382,11 @@ impl<V> Dict<V> {
     /// Every entry exactly once.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
         self.tables().flatten().flat_map(Bucket::iter)
+    }
+
+    /// Every entry exactly once, as it is kept.
+    pub fn entries(&self) -> impl Iterator<Item = &Entry<V>> {
+        self.tables().flatten().flat_map(Bucket::entries)
     }
 
     /// The entry whose name hashes to `wanted`, if there is one.
@@ -465,6 +479,12 @@ impl<V> Dict<V> {
             return Some(std::mem::replace(old, value));
         }
 
+        self.add(hash, Entry::new(key, value));
+        None
+    }
+
+    /// Adds an entry whose name, which hashes to `hash`, is not there.
+    fn add(&mut self, hash: u64, entry: Entry<V>) {
         if !self.is_rehashing() && self.used >= limit(self.table.len()) {
             self.resize();
         }
@@ -474,9 +494,8 @@ impl<V> Dict<V> {
             Some(moving) => (&mut moving.to, &mut moving.used),
             None => (&mut self.table, &mut self.used),
         };
-        table[index(hash, table.len())].push(tag(hash), Entry::new(key, value));
+        table[index(hash, table.len())].push(tag(hash), entry);
         *used += 1;
-        None
     }
 
     /// Removes `key`, returning its value.
@@ -578,6 +597,11 @@ impl<V> Dict<V> {
     /// Every key present for the whole scan is visited at least once, even across
     /// resizes. Keys may be visited twice.
     pub fn scan(&self, cursor: u64, mut visit: impl FnMut(&[u8], &V)) -> u64 {
+        self.scan_entries(cursor, |entry| visit(entry.name(), entry.value()))
+    }
+
+    /// Like `scan`, for the entries.
+    pub fn scan_entries(&self, cursor: u64, mut visit: impl FnMut(&Entry<V>)) -> u64 {
         let mut v = cursor;
         let mask_of = |t: &[Bucket<V>]| t.len() as u64 - 1;
 
@@ -588,8 +612,8 @@ impl<V> Dict<V> {
         let Some(moving) = &self.moving else {
             let mask = mask_of(&self.table);
 
-            for (k, val) in self.table[(v & mask) as usize].iter() {
-                visit(k, val);
+            for entry in self.table[(v & mask) as usize].entries() {
+                visit(entry);
             }
 
             return next_cursor(v, mask);
@@ -603,14 +627,14 @@ impl<V> Dict<V> {
 
         let (m0, m1) = (mask_of(small), mask_of(large));
 
-        for (k, val) in small[(v & m0) as usize].iter() {
-            visit(k, val);
+        for entry in small[(v & m0) as usize].entries() {
+            visit(entry);
         }
 
         // Then every bucket of the larger table that expands the small one.
         loop {
-            for (k, val) in large[(v & m1) as usize].iter() {
-                visit(k, val);
+            for entry in large[(v & m1) as usize].entries() {
+                visit(entry);
             }
 
             v = next_cursor(v, m1);
@@ -622,8 +646,67 @@ impl<V> Dict<V> {
     }
 }
 
+impl Dict<Trailing> {
+    /// Stores `value` for `key`; true if the key is new.
+    pub fn set_bytes(&mut self, key: &[u8], value: &[u8]) -> bool {
+        self.rehash_step(1);
+        let hash = hash(key);
+
+        if let Some(entry) = self.find_mut(hash, key) {
+            entry.set_bytes(value);
+            return false;
+        }
+
+        self.add(hash, Entry::pair(key, value));
+        true
+    }
+}
+
 /// Increments the masked bits of `v` from the high end. Buckets that split or
 /// merge on resize stay adjacent in this order.
 fn next_cursor(v: u64, mask: u64) -> u64 {
     (v | !mask).reverse_bits().wrapping_add(1).reverse_bits()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairs_hold_through_changes_of_length_and_moves() {
+        let mut dict = Dict::<Trailing>::new();
+        let mut model = std::collections::HashMap::new();
+        let mut random = 1u64;
+
+        let (steps, every) = if cfg!(miri) { (200, 40) } else { (30_000, 500) };
+
+        for step in 0..steps {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let key = format!("field{}", random % 700).into_bytes();
+
+            if random.is_multiple_of(5) {
+                assert_eq!(dict.remove(&key).is_some(), model.remove(&key).is_some());
+            } else {
+                let value = vec![b'a' + (step % 26) as u8; (random >> 8) as usize % 90];
+                let new = model.insert(key.clone(), value.clone()).is_none();
+                assert_eq!(dict.set_bytes(&key, &value), new);
+            }
+
+            if step % every == 0 {
+                let copy = dict.clone();
+                let mut old = Leftovers::default();
+                dict.repack(|_| None, &mut old);
+                drop(old);
+
+                for table in [&dict, &copy] {
+                    let held = table
+                        .entries()
+                        .map(|e| (e.name().to_vec(), e.bytes().to_vec()));
+                    assert_eq!(held.collect::<std::collections::HashMap<_, _>>(), model);
+                }
+            }
+        }
+    }
 }
