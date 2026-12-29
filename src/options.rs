@@ -86,7 +86,7 @@ pub struct Options {
     /// The host of ADDR alone
     #[arg(long, value_name = "HOST")]
     bind: Option<String>,
-    /// The port of ADDR alone
+    /// The port of ADDR alone; with 0, a free one, told when listening
     #[arg(long)]
     port: Option<u16>,
 

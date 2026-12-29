@@ -110,7 +110,13 @@ fn run() -> io::Result<()> {
         );
     }
 
-    let addr = options.addr.clone();
+    // Before anything that tells others where this server is: with port 0, only
+    // now is that known.
+    let listener = mio::net::TcpListener::bind(options.addr.parse().map_err(io::Error::other)?)?;
+    let addr = match listener.local_addr()? {
+        bound if options.addr.ends_with(":0") => bound.to_string(),
+        _ => options.addr.clone(),
+    };
 
     if options.clustered() {
         let file = options
@@ -141,8 +147,6 @@ fn run() -> io::Result<()> {
     if !store.dbs.is_empty() {
         store.confirm_loaded_data();
     }
-
-    let listener = mio::net::TcpListener::bind(addr.parse().map_err(io::Error::other)?)?;
 
     if store.acl.anonymous().is_some() && !listener.local_addr()?.ip().is_loopback() {
         eprintln!(

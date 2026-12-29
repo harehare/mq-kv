@@ -2,9 +2,10 @@
 
 mod common;
 
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Output, Stdio};
 
-use common::{program, temp};
+use common::{Client, program, temp};
 
 #[test]
 fn the_file_sets_up_the_server_and_takes_what_changed() {
@@ -108,4 +109,32 @@ fn a_wrong_line_stops_the_start_and_is_pointed_at() {
     }
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn port_zero_takes_a_free_port_and_tells_which() {
+    let mut child = {
+        let _alone = common::starting();
+        Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+            .args(["--port", "0"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let said = lines.find_map(|line| {
+        let line = line.unwrap();
+        let addr = line.strip_prefix("mq-kv listening on ")?;
+        Some(addr.parse::<std::net::SocketAddr>().unwrap())
+    });
+    let addr = said.expect("it never listened");
+    assert_ne!(addr.port(), 0);
+
+    let mut client = Client::new(addr);
+    assert_eq!(client.run("PING"), "+PONG");
+    let port = format!("tcp_port:{}", addr.port());
+    let info = client.run("INFO server");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(info.contains(&port), "{info}");
 }

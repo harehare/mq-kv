@@ -4,6 +4,10 @@
 value follows it, as in `--port 7000` or `--port=7000`. `mq-kv --help` lists the options,
 and `--version` tells the version.
 
+With port 0, as in `--port 0` or `127.0.0.1:0`, the system picks a free port, and
+`mq-kv listening on 127.0.0.1:PORT` on standard error tells which. (Valkey takes `port 0`
+to mean no TCP at all.)
+
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--aof PATH` | Append-only file | off |
