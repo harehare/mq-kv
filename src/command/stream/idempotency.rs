@@ -106,7 +106,12 @@ fn within(value: &[u8], max: u32, error: Error) -> std::result::Result<u32, Erro
 
 /// `XCFGSET key [IDMP-DURATION seconds] [IDMP-MAXSIZE ids]`, which forgets the
 /// IDs seen. What is not named keeps its value.
-pub(super) fn configure(ctx: &mut Context, args: &[Bytes], key: &[u8], options: &[Bytes]) -> Result {
+pub(super) fn configure(
+    ctx: &mut Context,
+    args: &[Bytes],
+    key: &[u8],
+    options: &[Bytes],
+) -> Result {
     if let [word, producer, iid, id, at] = options
         && word.eq_ignore_ascii_case(RECORD)
     {
@@ -146,7 +151,10 @@ pub(super) fn configure(ctx: &mut Context, args: &[Bytes], key: &[u8], options: 
     let Some(stream) = typed!(ctx, key, Stream) else {
         return Err(Error::Other("ERR no such key"));
     };
-    let held = stream.dedup.as_ref().map_or_else(Default::default, |d| d.config());
+    let held = stream
+        .dedup
+        .as_ref()
+        .map_or_else(Default::default, |d| d.config());
     let config = DedupConfig {
         duration_s: duration_s.unwrap_or(held.duration_s),
         max_size: max_size.unwrap_or(held.max_size),

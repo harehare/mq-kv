@@ -39,10 +39,10 @@ use crate::resp::Reply;
 pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
 pub use databases::run_in;
 pub(crate) use keys::CopyArgs;
-pub(crate) use stream::{config_command, record_command};
 pub use list::Side;
 pub use log::{Log, Logged, Removal};
 pub(crate) use log::{claim_command, encode_in, entries_read};
+pub(crate) use stream::{config_command, record_command};
 use table::{Blocks, Command, Spec};
 
 /// What a command produces.

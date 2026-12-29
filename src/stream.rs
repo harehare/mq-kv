@@ -8,8 +8,8 @@ mod packed;
 
 pub use dedup::{Dedup, DedupConfig, DedupStats};
 pub use node::Fields;
-pub use packed::Packed;
 use node::Node;
+pub use packed::Packed;
 
 use crate::footprint::Samples;
 use std::collections::BTreeMap;

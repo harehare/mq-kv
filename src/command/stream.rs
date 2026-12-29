@@ -264,7 +264,9 @@ impl<'a> Add<'a> {
 fn add(ctx: &mut Context, key: &[u8], args: &[Bytes]) -> Result {
     let wanted = Add::parse(args)?;
     let now = ctx.now;
-    let producer = wanted.idempotent.map(|idempotent| idempotent.id(wanted.fields));
+    let producer = wanted
+        .idempotent
+        .map(|idempotent| idempotent.id(wanted.fields));
     // One seen before is answered with the entry it added, and nothing changes.
     if let Some((pid, iid)) = &producer
         && let Some(stream) = typed!(ctx, key, Stream)

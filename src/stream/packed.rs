@@ -74,7 +74,9 @@ impl<K: Ord + Copy, V> Packed<K, V> {
         let run = self.runs.entry(at).or_default();
         let index = match place(run, &key) {
             Ok(index) => {
-                return run.get_mut(index).map(|e| std::mem::replace(&mut e.1, value));
+                return run
+                    .get_mut(index)
+                    .map(|e| std::mem::replace(&mut e.1, value));
             }
             Err(index) => index,
         };
