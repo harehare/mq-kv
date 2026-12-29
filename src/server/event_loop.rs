@@ -27,7 +27,7 @@ const MAX_PENDING_OUTPUT: usize = 256 * 1024 * 1024;
 /// The same, for messages a subscriber did not ask for one by one.
 const MAX_PENDING_MESSAGES: usize = 32 * 1024 * 1024;
 /// Read from a socket at once.
-const CHUNK: usize = 16 * 1024;
+const CHUNK: usize = 64 * 1024;
 /// Input parsed ahead ends with the command that reaches this many bytes.
 const MAX_AHEAD: usize = 64 * 1024;
 const LARGE_REPLY: usize = 64 * 1024;
