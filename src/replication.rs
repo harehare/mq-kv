@@ -140,7 +140,17 @@ fn log_in(credentials: &Credentials, out: &mut Vec<u8>) {
 
 /// Connects to another server and logs in, for commands to be sent after.
 pub(crate) fn open(address: &Address, credentials: &Credentials) -> io::Result<Box<dyn Stream>> {
-    let mut stream = connect(address, credentials, QUESTION_TIMEOUT)?;
+    open_patiently(address, credentials, QUESTION_TIMEOUT)
+}
+
+/// As `open`, for one that may take longer to answer: up to `timeout` for each
+/// read and write.
+pub(crate) fn open_patiently(
+    address: &Address,
+    credentials: &Credentials,
+    timeout: Duration,
+) -> io::Result<Box<dyn Stream>> {
+    let mut stream = connect(address, credentials, timeout)?;
     let mut out = Vec::new();
     log_in(credentials, &mut out);
 

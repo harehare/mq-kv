@@ -25,7 +25,7 @@ use crate::command::{Logged, table};
 use crate::db::{Bytes, DbIndex};
 use crate::replication::{self, Credentials};
 use crate::resp::{self, Reply};
-use crate::server::copy::Copying;
+use crate::server::copy::{Copying, empties};
 use crate::server::{ClientId, Store};
 use crate::slot::{SLOTS, Slot};
 
@@ -189,7 +189,8 @@ fn send(
     reports: Sender<Result<(), Trouble>>,
     waker: Option<Arc<Waker>>,
 ) {
-    let mut stream = replication::open(&address, &credentials);
+    // It has much to take in at a time, and may be slow to make it durable.
+    let mut stream = replication::open_patiently(&address, &credentials, HOLD);
 
     for chunk in chunks {
         let result = match &mut stream {
@@ -424,6 +425,15 @@ impl Store {
         let Some(export) = &mut cluster.transfers.export else {
             return;
         };
+        let emptied = commands
+            .iter()
+            .any(|c| table::lookup(&c.args[0]).is_some_and(|s| empties(s.command)));
+
+        if emptied {
+            self.fail_export("the database was emptied meanwhile".into());
+            return;
+        }
+
         export
             .copying
             .follow(&self.dbs, commands, &mut export.pending);
@@ -759,12 +769,8 @@ impl Store {
 
     /// An emptied database holds none of what had come.
     pub(in crate::server) fn spoil_imports_on_flush(&mut self, spec: &table::Spec) {
-        use crate::command::table::{Command, KeyCmd};
-
-        if matches!(
-            spec.command,
-            Command::Keys(KeyCmd::Flushdb | KeyCmd::Flushall)
-        ) && let Some(cluster) = &mut self.cluster
+        if empties(spec.command)
+            && let Some(cluster) = &mut self.cluster
         {
             cluster
                 .transfers

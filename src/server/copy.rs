@@ -30,6 +30,14 @@ const FILE_AHEAD: usize = 16 * 1024 * 1024;
 /// For `write_entry`: only a `DEL` removes a key, as a replica's clock may differ.
 const KEEP_EXPIRED: u64 = 0;
 
+/// Whether `command` moves or empties whole databases.
+pub(super) fn empties(command: Command) -> bool {
+    matches!(
+        command,
+        Command::Keys(KeyCmd::Flushdb | KeyCmd::Flushall | KeyCmd::Swapdb)
+    )
+}
+
 /// The copies being written to files.
 #[derive(Default)]
 pub(super) struct FileCopies {
@@ -114,16 +122,23 @@ impl Copying {
 
             // It moves or empties whole databases: there is no telling what has
             // been sent after that, so the copy starts again.
-            if matches!(
-                spec.command,
-                Command::Keys(KeyCmd::Flushdb | KeyCmd::Flushall | KeyCmd::Swapdb)
-            ) {
-                Logged::first(vec![b"FLUSHALL".to_vec()]).encode(out);
-                *self = Self::default();
+            if empties(spec.command) {
+                // A copy of some slots must never empty the other server, which
+                // has its own: it is given up instead.
+                if self.only.is_none() {
+                    Logged::first(vec![b"FLUSHALL".to_vec()]).encode(out);
+                    *self = Self::default();
+                }
+
                 return;
             }
 
             let keys = command.keys(spec);
+
+            // What names no key is of no slot.
+            if self.only.is_some() && keys.is_empty() {
+                continue;
+            }
             let sent = keys.iter().filter(|&&(db, key)| self.has(db, key)).count();
 
             if sent == keys.len() {

@@ -780,3 +780,53 @@ fn slots_are_handed_over_in_one_step() {
     servers[1].1.until("DBSIZE", |n| n == ":0");
     assert_eq!(servers[2].1.run("DBSIZE"), ":2008");
 }
+
+#[test]
+fn emptying_a_server_does_not_empty_the_one_its_slots_go_to() {
+    let dir = temp("cluster-migrate-flush");
+    let at: Vec<String> = (0..2).map(|_| common::free_addr().to_string()).collect();
+    let mut servers: Vec<_> = (0..2).map(|n| member(&dir, n, Some(&at[n]))).collect();
+    let ranges = ["0 8191", "8192 16383"];
+
+    for (n, (_, client)) in servers.iter_mut().enumerate() {
+        let added = client.run(&format!("CLUSTER ADDSLOTSRANGE {}", ranges[n]));
+        assert_eq!(added, "+OK");
+        let epoch = format!("CLUSTER SET-CONFIG-EPOCH {}", n + 1);
+        assert_eq!(client.run(&epoch), "+OK");
+    }
+
+    let (ip, port) = at[1].rsplit_once(':').unwrap();
+    let met = servers[0].1.run(&format!("CLUSTER MEET {ip} {port}"));
+    assert_eq!(met, "+OK");
+
+    for (_, client) in &mut servers {
+        client.until("CLUSTER INFO", |info| info.contains("cluster_state:ok"));
+    }
+
+    // `{bar}` is in slot 5061, the first's. `{foo}` and `{a}` are in 12182 and
+    // 15495, the second's, and each is too much to be sent with the other: the
+    // sender still takes writes between the two.
+    assert_eq!(servers[0].1.run("SET {bar}:kept 1"), "+OK");
+    let big = "v".repeat(300_000);
+
+    for key in ["{foo}:moving", "{a}:moving"] {
+        assert_eq!(servers[1].1.run(&format!("SET {key} {big}")), "+OK");
+    }
+    let first = servers[0].1.run("CLUSTER MYID");
+
+    // What is sent waits there, so the move is under way when the sender empties.
+    assert_eq!(servers[0].1.run("CLIENT PAUSE 60000 WRITE"), "+OK");
+    let slots = "SLOTSRANGE 12182 12182 15495 15495";
+    let go = format!("CLUSTER MIGRATESLOTS {slots} NODE {first}");
+    assert_eq!(servers[1].1.run(&go), "+OK");
+    servers[0]
+        .1
+        .until("CLUSTER GETSLOTMIGRATIONS", |r| r.contains("receiving"));
+    assert_eq!(servers[1].1.run("FLUSHALL"), "+OK");
+    assert_eq!(servers[0].1.run("CLIENT UNPAUSE"), "+OK");
+    servers[1]
+        .1
+        .until("CLUSTER GETSLOTMIGRATIONS", |r| r.contains("emptied"));
+    servers[0].1.until("DBSIZE", |n| n == ":1");
+    assert_eq!(servers[0].1.run("GET {bar}:kept"), "1");
+}
