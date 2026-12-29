@@ -97,6 +97,11 @@ impl Aof {
     /// this is synced only for a term or a history that began without any.
     /// Otherwise a power cut may leave it ahead of the file.
     pub fn save_position(&mut self, position: Position) -> io::Result<()> {
+        // Nothing is to be said beside a file that is not there yet.
+        if self.is_starting() {
+            return Ok(());
+        }
+
         let file = match &mut self.position_file {
             Some(file) => file,
             none => none.insert(options().open(sibling(&self.path, ".position"))?),

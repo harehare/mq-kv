@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{self, Seek, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::disk::{options, sibling, sync_dir};
@@ -119,10 +120,16 @@ impl Aof {
         sum.add(&since);
         sum.seal(&mut since);
         let temp = sibling(&self.path, ".rewrite");
+        let before = self.starting.as_deref();
         let switched = written.and_then(|mut file| {
             file.write_all(&since)?;
             file.sync_all()?;
             let size = file.stream_position()?;
+
+            if let Some(before) = before {
+                set_aside(&self.path, before)?;
+            }
+
             std::fs::rename(&temp, &self.path)?;
             Ok((file, size))
         });
@@ -130,6 +137,10 @@ impl Aof {
         match switched {
             Ok((file, size)) => {
                 sync_dir(&self.path)?;
+
+                if self.starting.take().is_some() {
+                    let _ = std::fs::remove_file(sibling(&self.path, ".starting"));
+                }
                 // What the old file could not take is part of the new one, and
                 // is not to be written after it.
                 let pending = self.pending.len() as u64;
@@ -144,6 +155,10 @@ impl Aof {
             Err(e) => {
                 eprintln!("mq-kv: AOF rewrite failed: {e}");
                 let _ = std::fs::remove_file(temp);
+
+                if self.starting.is_some() {
+                    let _ = std::fs::remove_file(sibling(&self.path, ".starting"));
+                }
                 self.failed_at = Some(Instant::now());
             }
         }
@@ -164,4 +179,22 @@ impl Aof {
             since.extend_from_slice(&self.pending[from..]);
         }
     }
+}
+
+/// Keeps a log found at `path` as `before`, and takes away what was kept beside
+/// it, which says nothing about the one to come.
+fn set_aside(path: &Path, before: &Path) -> io::Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+        // Linked where that works, so that `path` is never without a file.
+        std::fs::hard_link(path, before).or_else(|_| std::fs::rename(path, before))?;
+    }
+
+    for beside in [".position", ".vote"] {
+        match std::fs::remove_file(sibling(path, beside)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+
+    Ok(())
 }

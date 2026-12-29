@@ -62,6 +62,8 @@ pub struct Aof {
     base_size: u64,
     rewriting: Option<Rewriting>,
     failed_at: Option<Instant>,
+    /// Set until the file is first in place: where to keep a log found there.
+    starting: Option<PathBuf>,
 }
 
 /// How often a file that could not be written is tried again.
@@ -84,10 +86,12 @@ impl Aof {
         // A rewrite renames over the file, not over a link to it.
         let path = path.canonicalize()?;
 
-        // Left by a rewrite that never finished.
-        match std::fs::remove_file(sibling(&path, ".rewrite")) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+        // Left by a rewrite or a start that never finished.
+        for left in [".rewrite", ".starting"] {
+            match std::fs::remove_file(sibling(&path, left)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
 
         let mut commands = Commands::new(&file);
@@ -110,10 +114,52 @@ impl Aof {
         file.seek(io::SeekFrom::Start(good))?;
         sync_dir(&path)?;
 
+        Ok(Self {
+            marked,
+            sum,
+            size: good,
+            base_size: good,
+            ..Self::over(path, file, lock, policy)
+        })
+    }
+
+    /// A log that is to be at `path` once the data there is now has been copied
+    /// to it, as a rewrite does. Until then what is appended goes to a scratch
+    /// file, and `path` is left as it is: a log found there is not of this data,
+    /// and is then kept beside it.
+    pub fn start(path: &Path, policy: Fsync, now: u64) -> io::Result<Self> {
+        let lock = options().open(sibling(path, ".lock"))?;
+        lock.try_lock()
+            .map_err(|e| io::Error::other(format!("cannot lock AOF: {e}")))?;
+        // A rewrite renames over the file, not over a link to it.
+        // It may not be there yet, and its directory is synced by name.
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(_) => std::path::absolute(path)?,
+        };
+        let file = options().truncate(true).open(sibling(&path, ".starting"))?;
+        let before = sibling(&path, &format!(".before-{now}"));
+        let mut aof = Self::over(path, file, lock, policy);
+        aof.starting = Some(before);
+        Ok(aof)
+    }
+
+    /// Whether the file is still being written for the first time.
+    pub fn is_starting(&self) -> bool {
+        self.starting.is_some()
+    }
+
+    /// Whether writing it for the first time failed, so that there is no log.
+    pub fn start_failed(&self) -> bool {
+        self.is_starting() && !self.is_rewriting() && self.failed_at.is_some()
+    }
+
+    /// Of an empty `file`.
+    fn over(path: PathBuf, file: File, lock: File, policy: Fsync) -> Self {
         let mut aof = Self {
             path,
             position_file: None,
-            marked,
+            marked: None,
             filed: None,
             disk: Disk::new(file),
             _lock: lock,
@@ -122,52 +168,17 @@ impl Aof {
             pending: Vec::new(),
             covered: 0,
             stalled: None,
-            sum,
+            sum: Checksum::default(),
             bare: false,
             sealed_at: Instant::now(),
-            size: good,
-            base_size: good,
+            size: 0,
+            base_size: 0,
             rewriting: None,
             failed_at: None,
+            starting: None,
         };
         aof.set_policy(policy);
-        Ok(aof)
-    }
-
-    /// Starts a log at `path` that holds `dbs` as they are, all at once. A log
-    /// already there is kept beside it: it is not of this data.
-    pub fn create(path: &Path, policy: Fsync, dbs: &Databases, now: u64) -> io::Result<Self> {
-        let lock = options().open(sibling(path, ".lock"))?;
-        lock.try_lock()
-            .map_err(|e| io::Error::other(format!("cannot lock AOF: {e}")))?;
-        let before = sibling(path, &format!(".before-{now}"));
-        let had = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
-
-        if had {
-            std::fs::rename(path, &before)?;
-        }
-
-        // What was kept beside an earlier log says nothing about this one.
-        for beside in [".position", ".vote"] {
-            match std::fs::remove_file(sibling(path, beside)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-
-        drop(lock);
-        let written = Self::open(path, policy, &mut Databases::default())
-            .and_then(|mut aof| aof.rewrite_now(dbs, now).map(|()| aof));
-
-        if written.is_err() {
-            let _ = std::fs::remove_file(path);
-
-            if had {
-                let _ = std::fs::rename(&before, path);
-            }
-        }
-
-        written
+        aof
     }
 
     /// The fsync policy in use.
@@ -338,6 +349,11 @@ impl Aof {
 
     /// The position up to which the log is on disk.
     pub fn synced(&self) -> LogPos {
+        // What is in the scratch file of a start is not yet kept.
+        if self.is_starting() {
+            return LogPos::default();
+        }
+
         self.disk.synced()
     }
 }

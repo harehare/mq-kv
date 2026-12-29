@@ -428,8 +428,8 @@ impl Store {
         self.aof = Some(aof);
     }
 
-    /// `CONFIG SET appendonly yes`: logs from now on, to a file that starts with
-    /// the data as it is. Nothing is served while it is written.
+    /// `CONFIG SET appendonly yes`: logs from now on. The data as it is gets
+    /// copied to the file between the commands, as for a rewrite.
     fn enable_aof(&mut self) -> Result<(), String> {
         if self.aof.is_some() {
             return Ok(());
@@ -446,8 +446,7 @@ impl Store {
         }
 
         let log = &self.config.log;
-        let mut aof =
-            Aof::create(&log.path, log.policy, &self.dbs, now_ms()).map_err(|e| e.to_string())?;
+        let mut aof = Aof::start(&log.path, log.policy, now_ms()).map_err(|e| e.to_string())?;
         aof.auto = log.auto;
 
         if let Some(waker) = &self.waker {
@@ -455,7 +454,39 @@ impl Store {
         }
 
         self.aof = Some(aof);
+        self.begin_rewrite();
         Ok(())
+    }
+
+    /// Switches to a rewritten log once it is there. A log that could not be
+    /// started is given up.
+    fn finish_rewrite(&mut self) -> io::Result<()> {
+        let Some(aof) = &mut self.aof else {
+            return Ok(());
+        };
+        aof.finish_rewrite()?;
+
+        if aof.start_failed() {
+            eprintln!("mq-kv: the AOF could not be started, so nothing is logged");
+            self.aof = None;
+            self.drop_failed_copies();
+        }
+
+        Ok(())
+    }
+
+    /// Waits for a log that is being started to be in place.
+    fn complete_log(&mut self) -> io::Result<()> {
+        while self.aof.as_ref().is_some_and(Aof::is_starting) {
+            self.copy_more_to_files();
+            self.finish_rewrite()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        match self.aof {
+            Some(_) => Ok(()),
+            None => Err(io::Error::other("the AOF could not be started")),
+        }
     }
 
     /// Fills an empty server from an RDB file of Valkey or Redis, and writes it
@@ -744,8 +775,9 @@ impl Store {
         self.defragment();
         self.commit()?;
 
+        self.finish_rewrite()?;
+
         if let Some(aof) = &mut self.aof {
-            aof.finish_rewrite()?;
             aof.seal_in_time()?;
         }
 

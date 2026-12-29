@@ -58,6 +58,14 @@ impl Store {
             }
         }
 
+        // Whoever turned the log on counts on having it.
+        if self.aof.as_ref().is_some_and(|a| a.is_starting())
+            && let Err(e) = self.complete_log()
+            && !force
+        {
+            return Some(error(format!("ERR {e}")));
+        }
+
         if let Some(aof) = &mut self.aof
             && let Err(e) = aof.sync()
             && !force

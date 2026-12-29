@@ -4,6 +4,7 @@ mod common;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use common::{Client, program, temp};
 
@@ -308,6 +309,10 @@ fn the_log_is_turned_on_while_running() {
     assert_eq!(policy, "[appendfsync always]");
     client.run("INCR after");
     assert!(client.run("CONFIG SET appendonly no").starts_with("-ERR"));
+    client.until("INFO persistence", |info| {
+        info.contains("aof_rewrite_in_progress:0")
+    });
+    assert!(!dir.join("appendonly.aof.starting").exists());
     child.kill().unwrap();
     child.wait().unwrap();
 
@@ -324,6 +329,37 @@ fn the_log_is_turned_on_while_running() {
             && std::fs::read_to_string(entry.path()).unwrap() == "not of this data"
     });
     assert!(kept);
+
+    // Stopped while the log is being started, it is completed first.
+    std::fs::remove_file(dir.join("appendonly.aof")).unwrap();
+    let (mut child, said, addr) = start_with(&dir, "port 0\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+
+    for n in 0..5000 {
+        client.run(&format!("SET key:{n} {n}"));
+    }
+
+    client.run("CONFIG SET appendonly yes");
+    client.send("SHUTDOWN");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("it did not stop");
+        }
+
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+    let (mut child, said, addr) = start_with(&dir, "port 0\nappendonly yes\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    assert_eq!(client.run("DBSIZE"), ":5000");
+    child.kill().unwrap();
+    child.wait().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
