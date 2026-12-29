@@ -3156,6 +3156,57 @@ CONFIG REWRITE
 # Protected mode is on until turned off.
 CONFIG INFO protected-mode
 CONFIG SET protected-mode maybe
+# A reversed range from the end, which only BITCOUNT takes to mean nothing.
+SET rev abc
+BITCOUNT rev -100 -200
+BITPOS rev 0 -100 -200
+BITPOS rev 1 -100 -200
+BITPOS rev 1 -2 -3
+# XREAD + is the last entry.
+XREAD STREAMS plus +
+XADD plus 1-1 a 1
+XADD plus 2-5 b 2
+XREAD STREAMS plus +
+XREAD COUNT 5 STREAMS plus +
+XREAD STREAMS rev +
+XREADGROUP GROUP g w STREAMS plus 1-1
+XREADGROUP GROUP g w STREAMS none >
+XSETID plus 5 ENTRIESADDED -1
+XSETID plus 5 ENTRIESADDED abc
+# Which of two wrong things is told of, and in what words.
+EXPIRE rev abc BAD
+EXPIRE rev abc NX XX
+EXPIRE rev 1 GT LT
+HEXPIRE h abc FIELDS 0 x
+HEXPIRE h -1 FIELDS 1 f
+HPEXPIRE h -1 FIELDS 1 f
+HEXPIRE h 10 GT LT FIELDS 1 f
+HEXPIRE h -1 LT FIELDS x f
+LPOP rev 1 2
+PING a b
+SETEX rev -100 v
+PSETEX rev 0 v
+ZPOPMIN z 1.5
+ZPOPMAX z abc
+SINTERCARD x a b
+SINTERCARD 1 a LIMIT 1.5
+ZINTERCARD x a b
+ZINTERCARD 1 a LIMIT abc
+ZUNION 0 a
+ZINTERSTORE d 0 a
+ZDIFF 0 a
+RPUSH l a b c
+LPOS l a RANK 0
+LPOS l a RANK -9223372036854775808
+LPOS l a COUNT x
+LPOS l a MAXLEN 1.5
+LSET none 1.5 v
+LSET rev abc v
+HINCRBYFLOAT h f inf
+HSET h s abc
+HINCRBYFLOAT h s 1
+INCRBYFLOAT l abc
+SETRANGE rev 536870912 x
 """.strip().splitlines()
 
 

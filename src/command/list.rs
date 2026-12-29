@@ -102,21 +102,34 @@ fn position(ctx: &mut Context, key: &Bytes, item: &[u8], options: &[Bytes]) -> R
         let [name, value] = option else {
             return Err(Error::Syntax);
         };
-        let value = parse_int(value)?;
+        // One that is no number is told of as a negative one is.
+        let size = |error| {
+            parse_int(value)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::Other(error))
+        };
 
         if name.eq_ignore_ascii_case(b"RANK") {
-            if value == 0 || value == i64::MIN {
-                return Err(Error::Other("ERR RANK can't be zero"));
+            rank = parse_int(value)?;
+
+            if rank == 0 {
+                return Err(Error::Other(
+                    "ERR RANK can't be zero: use 1 to start from the first match, 2 from the \
+                     second ... or use negative to start from the end of the list",
+                ));
             }
 
-            rank = value;
+            if rank == i64::MIN {
+                return Err(Error::Other(
+                    "ERR value is out of range, value must between -9223372036854775807 and \
+                     9223372036854775807",
+                ));
+            }
         } else if name.eq_ignore_ascii_case(b"COUNT") {
-            count = Some(
-                usize::try_from(value).map_err(|_| Error::Other("ERR COUNT can't be negative"))?,
-            );
+            count = Some(size("ERR COUNT can't be negative")?);
         } else if name.eq_ignore_ascii_case(b"MAXLEN") {
-            max =
-                usize::try_from(value).map_err(|_| Error::Other("ERR MAXLEN can't be negative"))?;
+            max = size("ERR MAXLEN can't be negative")?;
         } else {
             return Err(Error::Syntax);
         }
@@ -293,11 +306,10 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
             )
         }
         (C::Lset, [_, key, index, item]) => {
-            let index = parse_int(index)?;
-
             let Some(list) = typed!(ctx, key, List) else {
                 return Err(Error::Other("ERR no such key"));
             };
+            let index = parse_int(index)?;
 
             let i = if index < 0 {
                 index + list.len() as i64

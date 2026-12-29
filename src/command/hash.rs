@@ -38,19 +38,26 @@ fn expire(ctx: &mut Context, args: &[Bytes], unit: TimeUnit, base: TimeBase) -> 
     let [_, key, time, rest @ ..] = args else {
         return Err(Error::Arity);
     };
-    let at = parse_int(time)?;
-
-    if at < 0 {
-        return Err(Error::Other("ERR invalid expire time, must be >= 0"));
-    }
-
-    let at = UnixMillis::resolve(at, unit, base, ctx.now).ok_or(Error::NotInteger)?;
     let start = rest
         .iter()
         .position(|a| a.eq_ignore_ascii_case(b"FIELDS"))
         .ok_or(Error::Syntax)?;
     let condition = ExpireIf::parse(&rest[..start])?;
     let fields = field_list(&rest[start..])?;
+    let at = parse_int(time)?;
+    let at = Some(at)
+        .filter(|&at| at >= 0)
+        .and_then(|at| UnixMillis::resolve(at, unit, base, ctx.now))
+        .ok_or(Error::Other(match (unit, base) {
+            (TimeUnit::Seconds, TimeBase::Now) => "ERR invalid expire time in 'hexpire' command",
+            (TimeUnit::Millis, TimeBase::Now) => "ERR invalid expire time in 'hpexpire' command",
+            (TimeUnit::Seconds, TimeBase::Epoch) => {
+                "ERR invalid expire time in 'hexpireat' command"
+            }
+            (TimeUnit::Millis, TimeBase::Epoch) => {
+                "ERR invalid expire time in 'hpexpireat' command"
+            }
+        }))?;
     let now = ctx.now;
     let (mut set, mut gone) = (Vec::new(), Vec::new());
     let mut hash = typed!(ctx, key, Hash);
@@ -423,8 +430,15 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         }
         (C::Hincrbyfloat, [_, key, field, by]) => {
             let by = parse_float(by)?;
+
+            if by.is_infinite() {
+                return Err(Error::Other("ERR value is NaN or Infinity"));
+            }
+
             let current = match typed!(ctx, key, Hash).and_then(|h| h.get(field)) {
-                Some(v) => parse_float(v)?,
+                Some(v) => {
+                    parse_float(v).map_err(|_| Error::Other("ERR hash value is not a float"))?
+                }
                 None => 0.0,
             };
             let value = float_sum(current, by)?;

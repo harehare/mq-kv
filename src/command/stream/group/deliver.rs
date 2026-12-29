@@ -30,7 +30,7 @@ pub(in crate::command::stream) fn read(ctx: &mut Context, args: &[Bytes]) -> Res
             }
             id => Some(parse_id(id)?),
         });
-        with_group(ctx, key, group)?;
+        with_group(ctx, key, group).map_err(in_read)?;
     }
 
     let mut found = Vec::new();
@@ -80,7 +80,7 @@ fn deliver_new(
     wanted: &Read,
 ) -> std::result::Result<Option<Reply>, Error> {
     let now = ctx.now;
-    let stream = with_group(ctx, key, name)?;
+    let stream = with_group(ctx, key, name).map_err(in_read)?;
     let Some((log, group)) = stream.group_mut(name) else {
         return Err(no_group(key, name));
     };
@@ -163,7 +163,7 @@ fn history(
     count: usize,
 ) -> std::result::Result<Reply, Error> {
     let now = ctx.now;
-    let stream = with_group(ctx, key, name)?;
+    let stream = with_group(ctx, key, name).map_err(in_read)?;
     let Some((log, group)) = stream.group_mut(name) else {
         return Err(no_group(key, name));
     };
@@ -198,4 +198,14 @@ fn history(
     }
 
     Ok(Reply::Array(entries))
+}
+
+/// A missing group as `XREADGROUP` tells of it.
+fn in_read(error: Error) -> Error {
+    match error {
+        Error::Named(said) if said.starts_with("NOGROUP") => {
+            Error::Named(format!("{said} in XREADGROUP with GROUP option"))
+        }
+        other => other,
+    }
 }

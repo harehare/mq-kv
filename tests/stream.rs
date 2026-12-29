@@ -148,7 +148,7 @@ fn replaying_the_log_of_a_group_gives_the_same_group() {
 
     assert_eq!(
         text(&pair.run("XREADGROUP GROUP none a STREAMS s >")),
-        "NOGROUP No such key 's' or consumer group 'none'"
+        "NOGROUP No such key 's' or consumer group 'none' in XREADGROUP with GROUP option"
     );
 }
 

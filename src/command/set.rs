@@ -186,8 +186,9 @@ fn random_member(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
 
 /// `SINTERCARD numkeys key... [LIMIT n]`
 fn intersection_size(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Result {
-    let numkeys = usize::try_from(parse_int(numkeys)?)
+    let numkeys = parse_int(numkeys)
         .ok()
+        .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n > 0)
         .ok_or(Error::Other("ERR numkeys should be greater than 0"))?;
 
@@ -200,7 +201,10 @@ fn intersection_size(ctx: &mut Context, numkeys: &[u8], rest: &[Bytes]) -> Resul
     let (keys, options) = rest.split_at(numkeys);
     let limit = last_value(options, b"LIMIT")?
         .map(|n| {
-            usize::try_from(parse_int(n)?).map_err(|_| Error::Other("ERR LIMIT can't be negative"))
+            parse_int(n)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::Other("ERR LIMIT can't be negative"))
         })
         .transpose()?
         .unwrap_or(0);

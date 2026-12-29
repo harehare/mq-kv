@@ -108,7 +108,11 @@ pub(super) fn execute(ctx: &mut Context, command: StringCmd, args: &[Bytes]) -> 
 }
 
 fn set_for(ctx: &mut Context, key: &Bytes, value: &Bytes, time: &[u8], unit: TimeUnit) -> Result {
-    let at = expire_time(parse_int(time)?, unit, TimeBase::Now, ctx.now)?;
+    let invalid = Error::Other(match unit {
+        TimeUnit::Seconds => "ERR invalid expire time in 'setex' command",
+        TimeUnit::Millis => "ERR invalid expire time in 'psetex' command",
+    });
+    let at = expire_time(parse_int(time)?, unit, TimeBase::Now, ctx.now).map_err(|_| invalid)?;
     let options = SetOptions {
         condition: Condition::Always,
         expiry: Expiry::At(at),
@@ -129,7 +133,9 @@ fn setrange(ctx: &mut Context, args: &[Bytes], key: &Bytes, offset: &[u8], patch
     let end = offset
         .checked_add(patch.len())
         .filter(|&end| end <= crate::resp::MAX_BULK)
-        .ok_or(Error::Other("ERR string exceeds maximum allowed size"))?;
+        .ok_or(Error::Other(
+            "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
+        ))?;
     let value = typed_or_insert!(ctx, key, Str);
 
     value.edit(|bytes| {
@@ -234,6 +240,8 @@ fn delifeq(ctx: &mut Context, key: &Bytes, expected: &[u8]) -> Result {
 /// Keeps the key's expiry. Logged as the resulting value, so that replaying
 /// does not repeat the rounding.
 fn add_float(ctx: &mut Context, key: &Bytes, by: &[u8]) -> Result {
+    // The type of the key is told before what is wrong with the increment.
+    typed!(ctx, key, Str);
     let by = parse_float(by)?;
     let current = match typed!(ctx, key, Str) {
         Some(v) => parse_float(v)?,
@@ -505,7 +513,9 @@ fn append(ctx: &mut Context, args: &[Bytes], key: &Bytes, tail: &[u8]) -> Result
     let len = match typed!(ctx, key, Str) {
         Some(v) => {
             if v.len() + tail.len() > crate::resp::MAX_BULK {
-                return Err(Error::Other("ERR string exceeds maximum allowed size"));
+                return Err(Error::Other(
+                    "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
+                ));
             }
 
             v.edit(|bytes| bytes.extend_from_slice(tail));

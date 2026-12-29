@@ -604,7 +604,8 @@ fn set_id(ctx: &mut Context, args: &[Bytes], key: &[u8], last: &[u8], rest: &[By
         };
 
         if name.eq_ignore_ascii_case(b"ENTRIESADDED") {
-            added = Some(at_least_zero(value)?);
+            let count = u64::try_from(parse_int(value)?);
+            added = Some(count.map_err(|_| Error::Other("ERR entries_added must be positive"))?);
         } else if name.eq_ignore_ascii_case(b"MAXDELETEDID") {
             max_deleted = Some(parse_id(value)?);
         } else {

@@ -299,8 +299,10 @@ fn random_member(ctx: &mut Context, key: &[u8], options: &[Bytes]) -> Result {
 fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes], end: End) -> Result {
     let count = match count {
         [] => 1,
-        [n] => usize::try_from(parse_int(n)?)
-            .map_err(|_| Error::Other("ERR value is out of range, must be positive"))?,
+        [n] => parse_int(n)
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::Other("ERR value is out of range, must be positive"))?,
         _ => return Err(Error::Syntax),
     };
 

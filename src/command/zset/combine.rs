@@ -5,8 +5,9 @@ use super::*;
 /// `ZINTERCARD numkeys key... [LIMIT n]`
 pub(super) fn intersection_size(ctx: &mut Context, rest: &[Bytes]) -> Result {
     let (numkeys, rest) = rest.split_first().ok_or(Error::Arity)?;
-    let numkeys = usize::try_from(parse_int(numkeys)?)
+    let numkeys = parse_int(numkeys)
         .ok()
+        .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n > 0)
         .ok_or(Error::Other("ERR numkeys should be greater than 0"))?;
 
@@ -19,7 +20,10 @@ pub(super) fn intersection_size(ctx: &mut Context, rest: &[Bytes]) -> Result {
     let (keys, options) = rest.split_at(numkeys);
     let limit = last_value(options, b"LIMIT")?
         .map(|n| {
-            usize::try_from(parse_int(n)?).map_err(|_| Error::Other("ERR LIMIT can't be negative"))
+            parse_int(n)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::Other("ERR LIMIT can't be negative"))
         })
         .transpose()?
         .unwrap_or(0);
@@ -64,7 +68,17 @@ pub(super) fn combine_args(
     let numkeys = usize::try_from(parse_int(numkeys)?)
         .ok()
         .filter(|&n| n > 0)
-        .ok_or(Error::Other("ERR at least 1 input key is needed"))?;
+        .ok_or_else(|| {
+            let name = match operation {
+                Combine::Union => "zunion",
+                Combine::Inter => "zinter",
+                Combine::Diff => "zdiff",
+            };
+            let store = if storing { "store" } else { "" };
+            Error::Named(format!(
+                "ERR at least 1 input key is needed for '{name}{store}' command"
+            ))
+        })?;
 
     if numkeys > rest.len() {
         return Err(Error::Syntax);
