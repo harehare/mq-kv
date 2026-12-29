@@ -248,6 +248,8 @@ fn what_a_killed_backup_left_is_removed() {
     }
 
     assert!(other.exists());
+    // It goes on writing after that file is gone.
+    c.until("INFO persistence", |i| i.contains("rdb_bgsave_in_progress:0"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

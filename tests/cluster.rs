@@ -507,6 +507,14 @@ fn a_replica_takes_over_when_asked_and_no_write_is_lost() {
             i.contains(&follows) && i.contains("master_link_status:up")
         });
 
+        // One write is there however fast the two change places.
+        count += 1;
+        let written = servers[primary].1.run("INCR foo");
+
+        if mode.is_empty() {
+            assert_eq!(written, format!(":{count}"));
+        }
+
         // Without the primary's help, what it has not sent yet could be lost.
         if !mode.is_empty() {
             let waited = servers[primary].1.run("WAIT 1 5000");

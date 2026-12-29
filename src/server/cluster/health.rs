@@ -233,7 +233,10 @@ impl Store {
         }
 
         if election.epoch.is_some() {
-            // Not enough said yes: try again.
+            // Not enough said yes: try again. Asked for by hand, it is soon: those
+            // who said no may not have heard yet that this is a replica.
+            let patience = if forced { pause * 2 } else { patience };
+
             if now > election.at + patience {
                 cluster.health.election = None;
             }
