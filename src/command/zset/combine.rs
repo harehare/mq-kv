@@ -1,6 +1,7 @@
 //! Unions, intersections and differences.
 
 use super::*;
+use crate::db::Score;
 
 /// `ZINTERCARD numkeys key... [LIMIT n]`
 pub(super) fn intersection_size(ctx: &mut Context, rest: &[Bytes]) -> Result {
@@ -140,7 +141,7 @@ pub(super) fn combine(
     ctx: &mut Context,
     operation: Combine,
     wanted: &CombineArgs,
-) -> std::result::Result<SortedSet, Error> {
+) -> std::result::Result<HashMap<Bytes, f64>, Error> {
     let mut inputs = Vec::new();
 
     // Every input is read first, so that a wrong type is always reported.
@@ -177,21 +178,22 @@ pub(super) fn combine(
         }
     }
 
-    let mut sorted = SortedSet::default();
-
-    for (member, score) in result {
-        sorted.insert(&member, score);
-    }
-
-    Ok(sorted)
+    Ok(result)
 }
 
 pub(super) fn combined(ctx: &mut Context, operation: Combine, rest: &[Bytes]) -> Result {
     let wanted = combine_args(operation, rest, false)?;
-    let result = combine(ctx, operation, &wanted)?;
+    // Sorted where it is, in the order of a sorted set, which is not worth
+    // building for a reply.
+    let mut result: Vec<(Bytes, Score)> = combine(ctx, operation, &wanted)?
+        .into_iter()
+        // As a sorted set keeps it: -0.0 would sort apart from 0.0.
+        .map(|(member, score)| (member, Score(if score == 0.0 { 0.0 } else { score })))
+        .collect();
+    result.sort_unstable_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     let mut items = Vec::new();
 
-    for (member, score) in result.iter() {
+    for (member, Score(score)) in result {
         member_reply(&mut items, member, score, wanted.with_scores);
     }
 
@@ -206,7 +208,12 @@ pub(super) fn store(
     rest: &[Bytes],
 ) -> Result {
     let wanted = combine_args(operation, rest, true)?;
-    let result = combine(ctx, operation, &wanted)?;
+    let mut result = SortedSet::default();
+
+    for (member, score) in combine(ctx, operation, &wanted)? {
+        result.insert(&member, score);
+    }
+
     let size = result.len();
     let stored = (size > 0).then(|| Value::ZSet(result));
     let existed = ctx.db.store(to, stored, ctx.now);
