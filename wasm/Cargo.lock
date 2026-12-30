@@ -981,6 +981,7 @@ dependencies = [
  "aws-lc-rs",
  "clap",
  "crc32fast",
+ "libc",
  "memchr",
  "mio",
  "mq-lang",

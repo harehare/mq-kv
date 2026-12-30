@@ -312,6 +312,8 @@ pub struct Store {
     saving: Option<u64>,
     /// The log asked for while running could not be started.
     log_start_failed: bool,
+    /// Forty hex digits that tell this run of the server from any other.
+    run_id: String,
     /// Held replies will never be confirmed.
     abandoned: bool,
     primary: Option<Address>,
@@ -383,6 +385,10 @@ impl Store {
             unsynced: Default::default(),
             hold: None,
             saving: None,
+            run_id: {
+                let [a, b, c] = [(); 3].map(|()| backlog::new_id().get());
+                format!("{a:016x}{b:016x}{:08x}", c as u32)
+            },
             log_start_failed: false,
             abandoned: false,
             primary: None,
@@ -789,6 +795,8 @@ impl Store {
     fn cron(&mut self) -> io::Result<()> {
         let now = now_ms();
         self.stats.rate.look(now, self.stats.commands);
+        self.stats.input_rate.look(now, self.stats.net_input);
+        self.stats.output_rate.look(now, self.stats.net_output);
 
         if let Some(hot) = &mut self.hot_keys {
             hot.turn();

@@ -389,7 +389,9 @@ fn the_log_is_turned_off_while_running() {
     assert!(waiting.read().contains("appendonly was turned off"));
 
     assert_eq!(client.run("CONFIG GET appendonly"), "[appendonly no]");
-    assert!(client.run("INFO persistence").contains("aof_enabled:0"));
+    let info = client.run("INFO persistence");
+    assert!(info.contains("aof_enabled:0"), "{info}");
+    assert!(info.contains("aof_rewrite_in_progress:0"), "{info}");
     assert!(!dir.join("appendonly.aof.rewrite").exists());
     assert_eq!(client.run("SET after 1"), "+OK");
     child.kill().unwrap();

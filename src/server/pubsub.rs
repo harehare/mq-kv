@@ -76,6 +76,11 @@ impl Publisher for PubSub {
 }
 
 impl PubSub {
+    /// How many channels, patterns and shard channels someone subscribes to.
+    pub fn subscribed(&self) -> [usize; 3] {
+        [&self.channels, &self.patterns, &self.shards].map(|s| s.len())
+    }
+
     fn has_subscribers(&self) -> bool {
         !self.channels.is_empty() || !self.patterns.is_empty() || !self.shards.is_empty()
     }

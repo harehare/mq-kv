@@ -132,6 +132,14 @@ pub struct Stats {
     pub peak_memory: usize,
     /// Commands run per second, lately.
     pub rate: Rate,
+    /// Bytes read from clients and replicas.
+    pub net_input: u64,
+    /// Bytes written to them.
+    pub net_output: u64,
+    /// The same per second, lately.
+    pub input_rate: Rate,
+    /// Bytes written per second, lately.
+    pub output_rate: Rate,
     /// Errors replied.
     pub errors: u64,
     /// The same, by the code that they start with.
@@ -307,6 +315,8 @@ impl Stats {
         self.connections = 0;
         self.rejected = 0;
         self.commands = 0;
+        self.net_input = 0;
+        self.net_output = 0;
         self.evicted = 0;
         self.errors = 0;
         self.errors_by_code.clear();

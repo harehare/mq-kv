@@ -101,6 +101,11 @@ impl Backlog {
         self.last().start + self.last().len
     }
 
+    /// How many bytes of the stream it holds.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub fn size(&self) -> usize {
         self.bytes.capacity()
     }

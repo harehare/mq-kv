@@ -61,6 +61,8 @@ struct Connection {
     output: Vec<u8>,
     /// Bytes of `output` already written.
     sent: usize,
+    /// Bytes written that the statistics have not been told of.
+    wrote: usize,
     /// Where in `output` sending must stop, until replicas reach an offset.
     holds: VecDeque<Hold>,
     /// Where else sending must stop, until the node file has been written.
@@ -86,6 +88,7 @@ impl Connection {
             partial: resp::Partial::default(),
             output: Vec::new(),
             sent: 0,
+            wrote: 0,
             holds: VecDeque::new(),
             saving: None,
             limit: MAX_PENDING_OUTPUT,
@@ -155,6 +158,7 @@ impl Connection {
                     // of the stream too, is a new event.
                     more = n == chunk.len() || self.ended || self.stream.is_tls();
                     self.input.extend_from_slice(&chunk[..n]);
+                    store.stats.net_input += n as u64;
                     self.account(store);
                     self.process(store, until)?;
                     self.unfinished |= more && Instant::now() >= until;
@@ -183,6 +187,7 @@ impl Connection {
         let now = self.input.capacity() + self.output.capacity();
         store.client_bytes = store.client_bytes + now - self.counted;
         self.counted = now;
+        store.stats.net_output += std::mem::take(&mut self.wrote) as u64;
     }
 
     /// Runs the whole commands in the input, stopping after the first to end past
@@ -313,7 +318,10 @@ impl Connection {
         while self.sent < end {
             match self.stream.write(&self.output[self.sent..end]) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(n) => self.sent += n,
+                Ok(n) => {
+                    self.sent += n;
+                    self.wrote += n;
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -477,6 +485,7 @@ impl Server {
         // Dropping the stream also deregisters it.
         if let Some(connection) = self.connections.remove(&id.token()) {
             self.store.client_bytes -= connection.counted;
+            self.store.stats.net_output += connection.wrote as u64;
         }
 
         self.store.disconnect(id);

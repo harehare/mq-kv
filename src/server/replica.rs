@@ -380,6 +380,19 @@ impl Store {
         };
 
         info += &format!("master_failover_state:{}\r\n", self.failover_state());
+        let backlog = self.backlog.as_ref();
+
+        // There is a history only once there is something to go on from.
+        if let Some(backlog) = backlog {
+            info += &format!("master_replid:{:040x}\r\n", backlog.id().get());
+        }
+
+        info += &format!(
+            "repl_backlog_active:{}\r\nrepl_backlog_size:{}\r\nrepl_backlog_histlen:{}\r\n",
+            u8::from(backlog.is_some()),
+            backlog.map_or(0, |b| b.limit),
+            backlog.map_or(0, |b| b.len()),
+        );
 
         if let Some(group) = &self.group {
             info += &format!(

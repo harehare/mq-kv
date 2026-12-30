@@ -1,6 +1,7 @@
 //! `INFO`.
 
 use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::Store;
 use crate::aof::Aof;
@@ -30,27 +31,74 @@ fn human(bytes: usize) -> String {
     }
 }
 
+/// Whose time on the processor.
+#[derive(Clone, Copy)]
+enum Of {
+    Itself,
+    Children,
+}
+
+/// In seconds.
+#[derive(Default)]
+struct CpuTime {
+    system: f64,
+    user: f64,
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn cpu_seconds(of: Of) -> CpuTime {
+    let who = match of {
+        Of::Itself => libc::RUSAGE_SELF,
+        Of::Children => libc::RUSAGE_CHILDREN,
+    };
+    // SAFETY: all zeros is a `rusage`, which the call then fills in.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a `rusage` that may be written to.
+    if unsafe { libc::getrusage(who, &raw mut usage) } != 0 {
+        return CpuTime::default();
+    }
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    CpuTime {
+        system: seconds(usage.ru_stime),
+        user: seconds(usage.ru_utime),
+    }
+}
+
+#[cfg(not(unix))]
+fn cpu_seconds(_: Of) -> CpuTime {
+    CpuTime::default()
+}
+
 impl Store {
     fn server_info(&self) -> String {
         let uptime = now_ms().saturating_sub(self.stats.started) / 1000;
         format!(
             "redis_version:7.2.0\r\nmq_kv_version:{}\r\nredis_mode:standalone\r\n\
              os:{} {}\r\narch_bits:{}\r\nprocess_id:{}\r\ntcp_port:{}\r\n\
-             uptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\n",
+             uptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\nrun_id:{}\r\n\
+             server_time_usec:{}\r\nexecutable:{}\r\nconfig_file:{}\r\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             usize::BITS,
             std::process::id(),
             self.port.unwrap_or(0),
-            uptime / 86_400
+            uptime / 86_400,
+            self.run_id,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |t| t.as_micros()),
+            std::env::current_exe().map_or(String::new(), |p| p.display().to_string()),
+            self.config_file_path()
         )
     }
 
     fn clients_info(&self) -> String {
         format!(
             "connected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{}\r\n\
-             tracking_clients:{}\r\n",
+             tracking_clients:{}\r\npubsub_clients:{}\r\nwatching_clients:{}\r\n\
+             total_blocking_keys:{}\r\n",
             self.sessions.len() - self.replicas.len(),
             self.config.max_clients,
             self.sessions
@@ -58,6 +106,15 @@ impl Store {
                 .filter(|s| s.blocked.is_some())
                 .count(),
             self.tracking.clients(),
+            self.sessions
+                .values()
+                .filter(|s| s.subscriptions.count() + s.subscriptions.shards.len() > 0)
+                .count(),
+            self.sessions
+                .values()
+                .filter(|s| !s.watch.keys.is_empty())
+                .count(),
+            self.blocking.keys(),
         )
     }
 
@@ -75,14 +132,19 @@ impl Store {
              mem_fragmentation_ratio:{ratio:.2}\r\nactive_defrag_running:{}\r\n\
              active_defrag_key_hits:{}\r\nused_memory_peak:{peak}\r\n\
              used_memory_peak_human:{}\r\nmaxmemory:{max}\r\nmaxmemory_human:{}\r\n\
-             maxmemory_policy:{}\r\n",
+             maxmemory_policy:{}\r\nused_memory_peak_perc:{:.2}%\r\nmem_clients_normal:{}\r\n\
+             mem_aof_buffer:{}\r\nmem_replication_backlog:{}\r\n",
             human(used),
             human(resident),
             u8::from(self.defrag.is_running()),
             self.defrag.moved,
             human(peak),
             human(max),
-            self.config.policy.name()
+            self.config.policy.name(),
+            used as f64 * 100.0 / peak.max(1) as f64,
+            self.client_bytes + self.pubsub.pending_bytes(),
+            self.aof.as_ref().map_or(0, Aof::buffered),
+            self.backlog.as_ref().map_or(0, |b| b.size()),
         )
     }
 
@@ -214,19 +276,25 @@ impl Store {
             }
         );
 
-        if let Some(aof) = &self.aof {
+        // Told with no log too, as what watches a server looks for them.
+        let aof = self.aof.as_ref();
+        let _ = write!(
+            out,
+            "aof_rewrite_in_progress:{}\r\naof_last_write_status:{}\r\n",
+            u8::from(aof.is_some_and(Aof::is_rewriting)),
+            if aof.is_some_and(|a| a.write_error().is_some()) {
+                "err"
+            } else {
+                "ok"
+            }
+        );
+
+        if let Some(aof) = aof {
             let _ = write!(
                 out,
-                "aof_rewrite_in_progress:{}\r\naof_current_size:{}\r\naof_base_size:{}\r\n\
-                 aof_last_write_status:{}\r\n",
-                u8::from(aof.is_rewriting()),
+                "aof_current_size:{}\r\naof_base_size:{}\r\n",
                 aof.size(),
-                aof.base_size(),
-                if aof.write_error().is_some() {
-                    "err"
-                } else {
-                    "ok"
-                }
+                aof.base_size()
             );
         }
 
@@ -234,11 +302,16 @@ impl Store {
     }
 
     fn stats_info(&self) -> String {
+        let [channels, patterns, shards] = self.pubsub.subscribed();
         format!(
             "total_connections_received:{}\r\nrejected_connections:{}\r\n\
              total_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\ntotal_error_replies:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
              keyspace_hits:{}\r\nkeyspace_misses:{}\r\n\
-             sync_full:{}\r\nsync_partial_ok:{}\r\ntracking_total_keys:{}\r\n",
+             sync_full:{}\r\nsync_partial_ok:{}\r\ntracking_total_keys:{}\r\n\
+             total_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
+             instantaneous_input_kbps:{:.2}\r\ninstantaneous_output_kbps:{:.2}\r\n\
+             pubsub_channels:{channels}\r\npubsub_patterns:{patterns}\r\n\
+             pubsubshard_channels:{shards}\r\ntotal_watched_keys:{}\r\n",
             self.stats.connections,
             self.stats.rejected,
             self.stats.commands,
@@ -253,7 +326,25 @@ impl Store {
                 .sum::<u64>(),
             self.stats.sync_full,
             self.stats.sync_partial,
-            self.tracking.keys()
+            self.tracking.keys(),
+            self.stats.net_input,
+            self.stats.net_output,
+            self.stats.input_rate.per_second as f64 / 1024.0,
+            self.stats.output_rate.per_second as f64 / 1024.0,
+            self.sessions
+                .values()
+                .map(|s| s.watch.keys.len())
+                .sum::<usize>()
+        )
+    }
+
+    fn cpu_info(&self) -> String {
+        let own = cpu_seconds(Of::Itself);
+        let children = cpu_seconds(Of::Children);
+        format!(
+            "used_cpu_sys:{:.6}\r\nused_cpu_user:{:.6}\r\n\
+             used_cpu_sys_children:{:.6}\r\nused_cpu_user_children:{:.6}\r\n",
+            own.system, own.user, children.system, children.user
         )
     }
 
@@ -303,13 +394,14 @@ impl Store {
     pub(super) fn info(&self, sections: &[String]) -> String {
         const ON_REQUEST: [&str; 2] = ["Commandstats", "Latencystats"];
         type Section = (&'static str, fn(&Store) -> String);
-        const SECTIONS: [Section; 11] = [
+        const SECTIONS: [Section; 12] = [
             ("Server", Store::server_info),
             ("Clients", Store::clients_info),
             ("Memory", Store::memory_info),
             ("Persistence", Store::persistence_info),
             ("Stats", Store::stats_info),
             ("Replication", Store::replication_info),
+            ("CPU", Store::cpu_info),
             ("Cluster", Store::cluster_section),
             ("Errorstats", Store::error_info),
             ("Commandstats", Store::command_info),

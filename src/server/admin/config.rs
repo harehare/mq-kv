@@ -210,6 +210,12 @@ impl Store {
         self.config_file = Some(ConfigFile { path, written });
     }
 
+    /// The file `CONFIG REWRITE` writes, or nothing.
+    pub(super) fn config_file_path(&self) -> String {
+        let file = self.config_file.as_ref();
+        file.map_or(String::new(), |f| f.path.display().to_string())
+    }
+
     /// What `CONFIG REWRITE` keeps track of.
     fn settings(&self) -> Vec<Setting> {
         let mut out: Vec<Setting> = self

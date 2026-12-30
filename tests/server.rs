@@ -280,3 +280,31 @@ fn an_http_request_runs_nothing() {
 
     assert_eq!(client.run("GET kept"), "1");
 }
+
+/// What tools that watch a server read, counted as it happens.
+#[test]
+fn info_counts_traffic_subscribers_and_watched_keys() {
+    let addr = start();
+    let (mut client, mut listener) = (common::Client::new(addr), common::Client::new(addr));
+    listener.run("SUBSCRIBE news");
+    client.run("WATCH a b");
+    let info = client.run("INFO");
+    let field = |name: &str| {
+        let line = info
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'));
+        line.unwrap_or_else(|| panic!("no {name} in {info}"))
+            .to_string()
+    };
+
+    assert_eq!(field("pubsub_channels"), "1");
+    assert_eq!(field("pubsub_clients"), "1");
+    assert_eq!(field("watching_clients"), "1");
+    assert_eq!(field("total_watched_keys"), "2");
+    assert!(field("total_net_input_bytes").parse::<u64>().unwrap() > 30);
+    assert!(field("total_net_output_bytes").parse::<u64>().unwrap() > 10);
+    assert!(field("used_cpu_user").parse::<f64>().unwrap() >= 0.0);
+    assert_eq!(field("run_id").len(), 40);
+    assert_eq!(field("repl_backlog_active"), "0");
+    assert_eq!(field("aof_rewrite_in_progress"), "0");
+}

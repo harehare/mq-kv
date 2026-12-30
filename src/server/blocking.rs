@@ -38,6 +38,11 @@ pub(super) struct Blocking {
 }
 
 impl Blocking {
+    /// How many keys someone waits for.
+    pub fn keys(&self) -> usize {
+        self.waiting.len()
+    }
+
     /// Whether no client is waiting.
     pub fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.acks.is_empty()
