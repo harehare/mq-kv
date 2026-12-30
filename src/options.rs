@@ -230,6 +230,7 @@ pub struct Options {
     /// The user to log in to the primary as
     #[arg(
         long,
+        alias = "masteruser",
         value_name = "NAME",
         allow_hyphen_values = true,
         help_heading = "Replication"
@@ -238,6 +239,7 @@ pub struct Options {
     /// The password of the primary
     #[arg(
         long,
+        alias = "masterauth",
         value_name = "PASSWORD",
         env = "MQKV_PRIMARY_PASSWORD",
         hide_env_values = true,

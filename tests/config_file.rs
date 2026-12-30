@@ -574,3 +574,30 @@ fn port_zero_takes_a_free_port_and_tells_which() {
     child.wait().unwrap();
     assert!(info.contains(&port), "{info}");
 }
+
+#[test]
+fn what_is_often_set_for_valkey_or_redis_does_not_stop_the_start() {
+    let dir = common::temp("valkey-conf-more");
+    let conf = "port 0\nsave \"\"\nio-threads 1\nio-threads-do-reads no\nlfu-log-factor 10\n\
+                hash-max-ziplist-entries 512\nserver-cpulist 0-3\nmaxmemory-clients 0\n\
+                tls-port 0\nunixsocket \"\"\nslave-read-only yes\nmasteruser someone\n\
+                masterauth secret\n";
+    let (mut child, said, addr) = start_with(&dir, conf);
+    child.kill().ok();
+    child.wait().unwrap();
+    assert!(addr.is_some(), "{said:?}");
+
+    // What would be wanted and is not there still stops it.
+    for line in [
+        "tls-port 6390",
+        "unixsocket /tmp/s",
+        "maxmemory-clients 1gb",
+    ] {
+        let (mut child, said, addr) = start_with(&dir, &format!("port 0\n{line}\n"));
+        child.kill().ok();
+        child.wait().unwrap();
+        assert!(addr.is_none(), "{line}: {said:?}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
