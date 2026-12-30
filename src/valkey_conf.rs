@@ -30,7 +30,7 @@ const AS_HERE: [(&str, &[&str]); 11] = [
 ];
 
 /// Ignored whatever the value: none changes what is kept or what is replied.
-const TUNING: [&str; 55] = [
+const TUNING: [&str; 54] = [
     "acllog-max-len",
     "activerehashing",
     "always-show-logo",
@@ -83,7 +83,6 @@ const TUNING: [&str; 55] = [
     "syslog-facility",
     "syslog-ident",
     "tcp-backlog",
-    "tcp-keepalive",
     "zset-max-listpack-entries",
     "zset-max-listpack-value",
 ];

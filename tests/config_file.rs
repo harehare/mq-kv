@@ -447,6 +447,9 @@ fn settings_that_are_as_they_are_can_be_read() {
     let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
     let get = |client: &mut Client, name: &str| client.run(&format!("CONFIG GET {name}"));
 
+    assert_eq!(get(&mut client, "tcp-keepalive"), "[tcp-keepalive 300]");
+    assert_eq!(client.run("CONFIG SET tcp-keepalive 60"), "+OK");
+    assert_eq!(get(&mut client, "tcp-keepalive"), "[tcp-keepalive 60]");
     assert_eq!(get(&mut client, "cluster-enabled"), "[cluster-enabled no]");
     assert_eq!(
         get(&mut client, "replica-read-only"),

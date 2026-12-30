@@ -327,6 +327,11 @@ impl Store {
             ),
             ("timeout", ANY, seconds(c.idle_timeout)),
             (
+                "tcp-keepalive",
+                Kind::Number(0, i32::MAX.into()),
+                seconds(c.tcp_keepalive),
+            ),
+            (
                 "slowlog-log-slower-than",
                 Kind::Number(-1, MOST),
                 micros(c.slower_than),
@@ -497,7 +502,6 @@ impl Store {
             ("replicaof", replica_of),
             ("supervised", "no".into()),
             ("syslog-enabled", "no".into()),
-            ("tcp-keepalive", "0".into()),
         ];
         let mut out = told.to_vec();
         out.extend(self.cluster_parameters());
@@ -604,6 +608,12 @@ impl Store {
             "timeout" => {
                 let n = time(number()?, Duration::from_secs);
                 Box::new(move |s| s.config.idle_timeout = n)
+            }
+            // Of connections from now on, as in Valkey.
+            "tcp-keepalive" => {
+                let n = number().filter(|&n| n <= i32::MAX as u64)?;
+                let n = time(n, Duration::from_secs);
+                Box::new(move |s| s.config.tcp_keepalive = n)
             }
             "slowlog-log-slower-than" | "commandlog-execution-slower-than" => {
                 let n = limit(value)?.map(Duration::from_micros);

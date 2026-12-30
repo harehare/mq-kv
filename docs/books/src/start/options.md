@@ -28,6 +28,7 @@ to mean no TCP at all.)
 | `--activedefrag yes\|no` | Pack data together when much memory lies free between it | `no` |
 | `--maxclients N` | Connections at once | 10000 |
 | `--timeout SECONDS` | Close idle connections | off |
+| `--tcp-keepalive SECONDS` | Ask a quiet connection whether its other end is still there, and close it if not; 0 never asks | 300 |
 | `--slowlog-log-slower-than MICROS` | Slow log threshold; -1 disables | 10000 |
 | `--min-replicas-to-write N` | Refuse writes with fewer replicas answering | 0 |
 | `--min-replicas-max-lag SECONDS` | Silence after which a replica does not count | 10 |

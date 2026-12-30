@@ -7,6 +7,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use super::keepalive::keep_alive;
 use mio::event::Event;
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -452,6 +453,13 @@ impl Server {
                 }
 
                 continue;
+            }
+
+            // Without it the client is served all the same.
+            if let Some(idle) = store.config.tcp_keepalive
+                && let Err(e) = keep_alive(&socket, idle)
+            {
+                eprintln!("mq-kv: cannot keep a connection alive: {e}");
             }
 
             if store.config.protected_mode

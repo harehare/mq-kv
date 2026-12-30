@@ -17,6 +17,7 @@ mod election;
 mod event_loop;
 mod failover;
 pub mod hotkeys;
+mod keepalive;
 mod notify;
 mod pause;
 mod pubsub;
@@ -124,6 +125,9 @@ pub struct Config {
     /// Most keys for which it is remembered who read them, for `CLIENT TRACKING`;
     /// `None` for no limit.
     pub tracked_keys: Option<NonZeroUsize>,
+    /// How long a connection may be quiet before its other end is asked whether
+    /// it is there; `None` never asks.
+    pub tcp_keepalive: Option<Duration>,
     /// How long a client may be idle before it is closed; `None` for ever.
     pub idle_timeout: Option<Duration>,
     /// Keys from which on commands sent together have theirs loaded at once.
@@ -201,6 +205,7 @@ impl Default for Config {
             max_clients: 10_000,
             tracked_keys: NonZeroUsize::new(1_000_000),
             idle_timeout: None,
+            tcp_keepalive: Some(Duration::from_secs(300)),
             prefetch_from: 200_000,
             slower_than: Some(Duration::from_millis(10)),
             slowlog_max: 128,
