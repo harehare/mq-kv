@@ -14,7 +14,7 @@ use crate::db::{Bytes, Lookups};
 use crate::eviction::{self, LFU_LOG_FACTOR, Policy};
 use crate::glob::matches;
 use crate::resp::{self, Reply};
-use crate::server::event_loop::query_limit;
+use crate::server::connection::query_limit;
 use crate::server::hotkeys::Settings;
 use crate::server::notify;
 use crate::stats::LogKind;

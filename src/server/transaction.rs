@@ -4,8 +4,8 @@
 
 use std::io;
 
+use super::connection::query_limit;
 use super::denials::Origin;
-use super::event_loop::query_limit;
 use super::session::Transaction;
 use super::{ClientId, Store};
 use crate::acl::{Denial, NO_DATABASE, Reason};

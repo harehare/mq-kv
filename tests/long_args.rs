@@ -41,7 +41,11 @@ fn long_arguments_arrive_whole_wherever_they_are() {
 
     for (key, want) in [("a", &a), ("b", &b), ("c", &a)] {
         client.send(&format!("GET {key}"));
-        assert_eq!(client.read_bytes().as_deref(), Some(want.as_bytes()), "{key}");
+        assert_eq!(
+            client.read_bytes().as_deref(),
+            Some(want.as_bytes()),
+            "{key}"
+        );
     }
 }
 
@@ -91,7 +95,10 @@ fn a_long_argument_not_ended_as_it_should_be_is_refused() {
     let mut bytes = b"*2\r\n$4\r\nECHO\r\n$70000\r\n".to_vec();
     bytes.extend(value(70_002, 5).into_bytes());
     client.write(&bytes);
-    assert_eq!(client.read(), "-ERR Protocol error: bulk string not terminated");
+    assert_eq!(
+        client.read(),
+        "-ERR Protocol error: bulk string not terminated"
+    );
     assert!(client.closed());
 }
 
@@ -103,6 +110,8 @@ fn a_client_that_leaves_in_a_long_argument_is_forgotten() {
     client.write(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1000000\r\n");
     client.write(value(100_000, 6).as_bytes());
     drop(client);
-    admin.until("INFO clients", |info| info.contains("connected_clients:1\r"));
+    admin.until("INFO clients", |info| {
+        info.contains("connected_clients:1\r")
+    });
     assert_eq!(admin.run("EXISTS k"), ":0");
 }

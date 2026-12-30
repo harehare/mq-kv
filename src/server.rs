@@ -9,6 +9,7 @@ mod backlog;
 mod blocking;
 mod clock;
 mod cluster;
+mod connection;
 mod copy;
 pub mod defrag;
 mod denials;
