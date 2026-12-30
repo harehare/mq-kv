@@ -50,6 +50,8 @@ impl OutputLimit {
 }
 /// Read from a socket at once.
 const CHUNK: usize = 64 * 1024;
+/// Read of a long argument at once, before the time of the turn is looked at.
+const AT_ONCE: usize = 1024 * 1024;
 /// Input parsed ahead ends with the command that reaches this many bytes.
 const MAX_AHEAD: usize = 64 * 1024;
 const LARGE_REPLY: usize = 64 * 1024;
@@ -88,6 +90,8 @@ struct Connection {
     used: usize,
     /// The command after them, if only part of it is there.
     partial: resp::Partial,
+    /// A command with a long argument, which is read apart from `input`.
+    gather: Option<resp::Gather>,
     output: Vec<u8>,
     /// Bytes of `output` already written.
     sent: usize,
@@ -116,6 +120,7 @@ impl Connection {
             input: Vec::new(),
             used: 0,
             partial: resp::Partial::default(),
+            gather: None,
             output: Vec::new(),
             sent: 0,
             wrote: 0,
@@ -181,18 +186,44 @@ impl Connection {
         }
 
         while more && !self.closing && !self.unfinished {
-            match self.stream.read(chunk) {
-                Ok(0) => self.closing = true,
-                Ok(n) => {
-                    // A short read emptied the socket. What comes later, the end
-                    // of the stream too, is a new event.
-                    more = n == chunk.len() || self.ended || self.stream.is_tls();
-                    self.input.extend_from_slice(&chunk[..n]);
-                    store.stats.net_input += n as u64;
-                    self.account(store);
-                    self.process(store, until)?;
-                    self.unfinished |= more && Instant::now() >= until;
+            // A long argument is read into the memory it stays in, once what
+            // came before it has been taken from the input.
+            let waits = self.used == self.input.len();
+
+            let (read, result) = match self.gather.as_mut().filter(|g| waits && g.wants_read()) {
+                Some(gather) => {
+                    let before = gather.len();
+                    let result = gather.read_from(&mut self.stream, AT_ONCE);
+                    // It stops early only for an error, such as nothing being
+                    // there, or at the end of the stream, which the next read
+                    // tells of.
+                    more = true;
+                    (gather.len() - before, result)
                 }
+                None => {
+                    let result = self.stream.read(chunk);
+
+                    if let Ok(n) = result {
+                        // A short read emptied the socket. What comes later, the
+                        // end of the stream too, is a new event.
+                        more = n == chunk.len() || self.ended || self.stream.is_tls();
+                        self.input.extend_from_slice(&chunk[..n]);
+                    }
+
+                    (*result.as_ref().unwrap_or(&0), result)
+                }
+            };
+
+            if read > 0 {
+                store.stats.net_input += read as u64;
+                self.account(store);
+                self.process(store, until)?;
+                self.unfinished |= more && Instant::now() >= until;
+            }
+
+            match result {
+                Ok(0) => self.closing = true,
+                Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => return Ok(false),
@@ -214,7 +245,9 @@ impl Connection {
     }
 
     fn account(&mut self, store: &mut Store) {
-        let now = self.input.capacity() + self.output.capacity();
+        // What has come of a long argument, not what it claims to be.
+        let gathered = self.gather.as_ref().map_or(0, resp::Gather::len);
+        let now = self.input.capacity() + self.output.capacity() + gathered;
         store.client_bytes = store.client_bytes + now - self.counted;
         self.counted = now;
         store.stats.net_output += std::mem::take(&mut self.wrote) as u64;
@@ -232,13 +265,29 @@ impl Connection {
         let longest = store.config.max_bulk;
 
         while !self.closing && !store.is_blocked(self.id) && !store.is_postponed(self.id) {
-            if batch > 1 && ahead.is_empty() && !self.partial.is_open() {
+            if let Some(gather) = self.gather.as_mut().filter(|g| !g.is_whole()) {
+                match gather.take(&self.input[self.used..], longest) {
+                    Ok(n) => self.used += n,
+                    Err(error) => {
+                        self.refuse(store, error);
+                        break;
+                    }
+                }
+
+                if !gather.is_whole() {
+                    break;
+                }
+            }
+
+            if batch > 1 && ahead.is_empty() && !self.partial.is_open() && self.gather.is_none() {
                 ahead.reserve(batch);
                 parse_ahead(&self.input[self.used..], batch, longest, &mut ahead);
                 store.prefetch(self.id, &ahead);
             }
 
-            let next = ahead.pop_front().map_or_else(
+            // Nothing of the input belongs to one that was gathered.
+            let gathered = self.gather.take().map(|g| (g.into_args(), 0));
+            let next = gathered.or_else(|| ahead.pop_front()).map_or_else(
                 // Cut short or wrong.
                 || self.partial.parse(&self.input[self.used..], longest),
                 |command| Ok(Some(command)),
@@ -260,8 +309,11 @@ impl Connection {
                         eprintln!("mq-kv: closing a connection that sends HTTP");
                         self.closing = true;
                     } else if store.postpone(self.id, &args) {
-                        // Left in the input.
-                        self.used -= n;
+                        // Left in the input, or kept whole.
+                        match n {
+                            0 => self.gather = Some(resp::Gather::whole(args)),
+                            n => self.used -= n,
+                        }
                         break;
                     } else {
                         self.answer(store, args)?;
@@ -277,12 +329,12 @@ impl Connection {
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(resp::ProtocolError(message)) => {
-                    let error = Reply::Error(format!("ERR Protocol error: {message}"));
-                    error.encode(&mut self.output, store.protocol(self.id));
-                    self.closing = true;
-                }
+                Ok(None) => match self.start_gather(store, longest) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => self.refuse(store, error),
+                },
+                Err(error) => self.refuse(store, error),
             }
         }
 
@@ -302,11 +354,46 @@ impl Connection {
             MAX_UNAUTHENTICATED_BUFFER
         };
 
-        if self.input.len() - self.used > limit {
+        let gathered = self.gather.as_ref().map_or(0, resp::Gather::len);
+
+        if self.input.len() - self.used + gathered > limit {
             self.closing = true;
         }
 
         Ok(())
+    }
+
+    /// Reads the command that is in the input in part by itself from here on, if
+    /// it waits for a long argument. Only for one who has said who they are.
+    fn start_gather(
+        &mut self,
+        store: &Store,
+        longest: BulkLimit,
+    ) -> Result<bool, resp::ProtocolError> {
+        let known = store
+            .sessions
+            .get(&self.id)
+            .is_some_and(|s| s.user.is_some());
+
+        if !known || store.replicas.contains_key(&self.id) {
+            return Ok(false);
+        }
+
+        let rest = &self.input[self.used..];
+        self.gather = resp::Gather::start(&mut self.partial, rest, longest)?;
+
+        if self.gather.is_some() {
+            self.used = self.input.len();
+        }
+
+        Ok(self.gather.is_some())
+    }
+
+    /// Tells of a request that is not valid, and closes.
+    fn refuse(&mut self, store: &mut Store, error: resp::ProtocolError) {
+        let error = Reply::Error(format!("ERR Protocol error: {}", error.0));
+        error.encode(&mut self.output, store.protocol(self.id));
+        self.closing = true;
     }
 
     /// Runs a command and adds its reply, if it has one yet.

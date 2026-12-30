@@ -1,6 +1,10 @@
 //! Request parsing and reply encoding, in RESP2 and RESP3.
 
+mod gather;
+
 use crate::intset::Digits;
+
+pub use gather::Gather;
 
 const MAX_LINE: usize = 64 * 1024;
 const MAX_ARGS: usize = 1024 * 1024;
@@ -105,9 +109,13 @@ fn array(buf: &[u8]) -> Result<Option<(usize, usize)>, ProtocolError> {
     Ok(Some((count.max(0) as usize, pos)))
 }
 
-/// Reads the argument at `pos`, and where the next one starts. `None` means more
-/// input is needed.
-fn bulk(buf: &[u8], pos: usize, limit: BulkLimit) -> Result<Option<(&[u8], usize)>, ProtocolError> {
+/// Reads the length of the argument at `pos`, and where its bytes start. `None`
+/// means more input is needed.
+fn header(
+    buf: &[u8],
+    pos: usize,
+    limit: BulkLimit,
+) -> Result<Option<(usize, usize)>, ProtocolError> {
     let Some((head, start)) = line(buf, pos)? else {
         return Ok(None);
     };
@@ -117,6 +125,16 @@ fn bulk(buf: &[u8], pos: usize, limit: BulkLimit) -> Result<Option<(&[u8], usize
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n <= limit.get())
         .ok_or(ProtocolError("invalid bulk length"))?;
+
+    Ok(Some((len, start)))
+}
+
+/// Reads the argument at `pos`, and where the next one starts. `None` means more
+/// input is needed.
+fn bulk(buf: &[u8], pos: usize, limit: BulkLimit) -> Result<Option<(&[u8], usize)>, ProtocolError> {
+    let Some((len, start)) = header(buf, pos, limit)? else {
+        return Ok(None);
+    };
     let end = start + len;
 
     match buf.get(end..end + 2) {
