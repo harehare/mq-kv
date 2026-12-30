@@ -14,6 +14,12 @@ playground: build-wasm install-playground
 build-playground: build-wasm install-playground
     cd playground && pnpm build
 
+# Builds what is served: the page in docs, the book and the playground beside it.
+build-site: build-playground
+    mdbook build docs/books
+    rm -rf docs/playground
+    cp -R playground/dist docs/playground
+
 # Type-checks and tests the page. Needs `build-wasm` to have run.
 test-playground: install-playground
     cd playground && pnpm exec tsc --noEmit && pnpm test

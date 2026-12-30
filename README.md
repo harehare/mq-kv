@@ -73,7 +73,8 @@ just playground   # builds with wasm-pack, then serves http://127.0.0.1:8765
 
 It needs [wasm-pack](https://github.com/drager/wasm-pack) and [pnpm](https://pnpm.io), which
 fetches the Node it names. `playground/` is React and TypeScript, built by Vite.
-`just build-playground` makes static files in `playground/dist`, and `just test-playground`
+`just build-playground` makes static files in `playground/dist`,
+`just build-site` puts them and the book beside the page in `docs`, and `just test-playground`
 checks the types and runs the tests.
 
 What needs a server, such as pub/sub, transactions, persistence, replication and access
