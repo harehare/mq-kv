@@ -367,13 +367,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
 
     match (command, args) {
         (C::Hset, [_, key, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
-            let hash = typed_or_insert!(ctx, key, Hash);
-            let added = pairs
-                .chunks(2)
-                .filter(|p| hash.insert(&p[0], &p[1]))
-                .count();
-            ctx.record(args);
-            Ok(Reply::count(added))
+            set(ctx, args, key, pairs)
         }
         (C::Hget, [_, key, field]) => Ok(typed!(ctx, key, Hash)
             .and_then(|h| h.get(field))
@@ -383,19 +377,7 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
                 .is_some_and(|h| h.contains_key(field))
                 .into(),
         )),
-        (C::Hdel, [_, key, fields @ ..]) if !fields.is_empty() => {
-            let removed = match typed!(ctx, key, Hash) {
-                Some(h) => fields.iter().filter(|f| h.remove(f)).count(),
-                None => 0,
-            };
-
-            if removed > 0 {
-                ctx.remove_if_empty(key);
-                ctx.record(args);
-            }
-
-            Ok(Reply::count(removed))
-        }
+        (C::Hdel, [_, key, fields @ ..]) if !fields.is_empty() => delete(ctx, args, key, fields),
         (C::Hlen, [_, key]) => Ok(Reply::count(typed!(ctx, key, Hash).map_or(0, |h| h.len()))),
         (C::Hgetall, [_, key]) => Ok(typed!(ctx, key, Hash)
             .map_or(Reply::Array(Vec::new()), |h| {
@@ -411,49 +393,8 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
                 bulks(h.iter().map(|(_, v)| v))
             }),
         ),
-        (C::Hincrby, [_, key, field, by]) => {
-            let by = parse_int(by)?;
-
-            let current = match typed!(ctx, key, Hash).and_then(|h| h.get(field)) {
-                Some(v) => {
-                    parse_int(v).map_err(|_| Error::Other("ERR hash value is not an integer"))?
-                }
-                None => 0,
-            };
-
-            let next = current
-                .checked_add(by)
-                .ok_or(Error::Other("ERR increment or decrement would overflow"))?;
-            typed_or_insert!(ctx, key, Hash).update(field, next.to_string().as_bytes());
-            ctx.record(args);
-            Ok(Reply::Int(next))
-        }
-        (C::Hincrbyfloat, [_, key, field, by]) => {
-            let by = parse_float(by)?;
-
-            if by.is_infinite() {
-                return Err(Error::Other("ERR value is NaN or Infinity"));
-            }
-
-            let current = match typed!(ctx, key, Hash).and_then(|h| h.get(field)) {
-                Some(v) => {
-                    parse_float(v).map_err(|_| Error::Other("ERR hash value is not a float"))?
-                }
-                None => 0.0,
-            };
-            let value = float_sum(current, by)?;
-            let hash = typed_or_insert!(ctx, key, Hash);
-            hash.update(field, &value);
-            let expiry = hash.expiry(field);
-            ctx.log.hset(key, field, &value);
-
-            // `HSET` drops the expiry on replay, so it is set again.
-            if let Some(at) = expiry {
-                ctx.log.hexpire_at(key, at, std::slice::from_ref(field));
-            }
-
-            Ok(Reply::Bulk(value))
-        }
+        (C::Hincrby, [_, key, field, by]) => increment(ctx, args, key, field, by),
+        (C::Hincrbyfloat, [_, key, field, by]) => increment_float(ctx, key, field, by),
         (C::Hexpire, _) => expire(ctx, args, TimeUnit::Seconds, TimeBase::Now),
         (C::Hpexpire, _) => expire(ctx, args, TimeUnit::Millis, TimeBase::Now),
         (C::Hexpireat, _) => expire(ctx, args, TimeUnit::Seconds, TimeBase::Epoch),
@@ -470,76 +411,154 @@ pub(super) fn execute(ctx: &mut Context, command: HashCmd, args: &[Bytes]) -> Re
         (C::Hsetex, [_, key, rest @ ..]) => set_with_expiry(ctx, key, rest),
         (C::Hgetex, [_, key, rest @ ..]) => get_with_expiry(ctx, key, rest),
         (C::Hrandfield, [_, key, options @ ..]) => random_field(ctx, key, options),
-        (C::Hmset, [_, key, pairs @ ..]) if pairs.len() % 2 == 0 => {
-            let hash = typed_or_insert!(ctx, key, Hash);
-
-            for pair in pairs.chunks(2) {
-                hash.insert(&pair[0], &pair[1]);
-            }
-
-            ctx.record(args);
-            Ok(Reply::ok())
-        }
-        (C::Hgetdel, [_, key, rest @ ..]) => {
-            let fields = field_list(rest)?;
-            let mut hash = typed!(ctx, key, Hash);
-            let mut gone = Vec::new();
-            let reply = fields
-                .iter()
-                .map(|field| {
-                    let Some(hash) = hash.as_deref_mut() else {
-                        return Reply::Null;
-                    };
-                    let Some(value) = hash.get(field).map(<[u8]>::to_vec) else {
-                        return Reply::Null;
-                    };
-                    hash.remove(field);
-                    gone.push(field.clone());
-                    Reply::Bulk(value)
-                })
-                .collect();
-
-            if !gone.is_empty() {
-                ctx.remove_if_empty(key);
-                ctx.log.hdel(key, gone);
-            }
-
-            Ok(Reply::Array(reply))
-        }
-        (C::Hsetnx, [_, key, field, value]) => {
-            let hash = typed_or_insert!(ctx, key, Hash);
-            let absent = !hash.contains_key(field);
-
-            if absent {
-                hash.insert(field, value);
-                ctx.record(args);
-            }
-
-            Ok(Reply::Int(absent.into()))
-        }
-        (C::Hmget, [_, key, fields @ ..]) => {
-            let hash = typed!(ctx, key, Hash);
-            let values = fields.iter().map(|f| {
-                hash.as_ref()
-                    .and_then(|h| h.get(f))
-                    .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec()))
-            });
-            Ok(Reply::Array(ReplySize::default().gather(values)?))
-        }
+        (C::Hmset, [_, key, pairs @ ..]) if pairs.len() % 2 == 0 => set_all(ctx, args, key, pairs),
+        (C::Hgetdel, [_, key, rest @ ..]) => get_delete(ctx, key, rest),
+        (C::Hsetnx, [_, key, field, value]) => set_if_absent(ctx, args, key, field, value),
+        (C::Hmget, [_, key, fields @ ..]) => get_all_of(ctx, key, fields),
         (C::Hstrlen, [_, key, field]) => Ok(Reply::Int(
             typed!(ctx, key, Hash)
                 .and_then(|h| h.get(field))
                 .map_or(0, |v| v.len() as i64),
         )),
-        (C::Hscan, [_, key, cursor, options @ ..]) => {
-            let hash = typed!(ctx, key, Hash);
-            let options = ScanArgs::wanted(options, hash.is_some());
-            Ok(
-                ScanArgs::parse_with(cursor, options, Some(b"NOVALUES"))?.run::<Trailing>(
-                    |cursor, count, visit| hash.map_or(0, |h| h.scan(cursor, count, visit)),
-                ),
-            )
-        }
+        (C::Hscan, [_, key, cursor, options @ ..]) => scan(ctx, key, cursor, options),
         _ => Err(Error::Arity),
     }
+}
+
+fn set(ctx: &mut Context, args: &[Bytes], key: &Bytes, pairs: &[Bytes]) -> Result {
+    let hash = typed_or_insert!(ctx, key, Hash);
+    let added = pairs
+        .chunks(2)
+        .filter(|p| hash.insert(&p[0], &p[1]))
+        .count();
+    ctx.record(args);
+    Ok(Reply::count(added))
+}
+
+fn delete(ctx: &mut Context, args: &[Bytes], key: &Bytes, fields: &[Bytes]) -> Result {
+    let removed = match typed!(ctx, key, Hash) {
+        Some(h) => fields.iter().filter(|f| h.remove(f)).count(),
+        None => 0,
+    };
+
+    if removed > 0 {
+        ctx.remove_if_empty(key);
+        ctx.record(args);
+    }
+
+    Ok(Reply::count(removed))
+}
+
+fn increment(ctx: &mut Context, args: &[Bytes], key: &Bytes, field: &Bytes, by: &[u8]) -> Result {
+    let by = parse_int(by)?;
+
+    let current = match typed!(ctx, key, Hash).and_then(|h| h.get(field)) {
+        Some(v) => parse_int(v).map_err(|_| Error::Other("ERR hash value is not an integer"))?,
+        None => 0,
+    };
+
+    let next = current
+        .checked_add(by)
+        .ok_or(Error::Other("ERR increment or decrement would overflow"))?;
+    typed_or_insert!(ctx, key, Hash).update(field, next.to_string().as_bytes());
+    ctx.record(args);
+    Ok(Reply::Int(next))
+}
+
+fn increment_float(ctx: &mut Context, key: &Bytes, field: &Bytes, by: &[u8]) -> Result {
+    let by = parse_float(by)?;
+
+    if by.is_infinite() {
+        return Err(Error::Other("ERR value is NaN or Infinity"));
+    }
+
+    let current = match typed!(ctx, key, Hash).and_then(|h| h.get(field)) {
+        Some(v) => parse_float(v).map_err(|_| Error::Other("ERR hash value is not a float"))?,
+        None => 0.0,
+    };
+    let value = float_sum(current, by)?;
+    let hash = typed_or_insert!(ctx, key, Hash);
+    hash.update(field, &value);
+    let expiry = hash.expiry(field);
+    ctx.log.hset(key, field, &value);
+
+    // `HSET` drops the expiry on replay, so it is set again.
+    if let Some(at) = expiry {
+        ctx.log.hexpire_at(key, at, std::slice::from_ref(field));
+    }
+
+    Ok(Reply::Bulk(value))
+}
+
+fn set_all(ctx: &mut Context, args: &[Bytes], key: &Bytes, pairs: &[Bytes]) -> Result {
+    let hash = typed_or_insert!(ctx, key, Hash);
+
+    for pair in pairs.chunks(2) {
+        hash.insert(&pair[0], &pair[1]);
+    }
+
+    ctx.record(args);
+    Ok(Reply::ok())
+}
+
+fn get_delete(ctx: &mut Context, key: &Bytes, rest: &[Bytes]) -> Result {
+    let fields = field_list(rest)?;
+    let mut hash = typed!(ctx, key, Hash);
+    let mut gone = Vec::new();
+    let reply = fields
+        .iter()
+        .map(|field| {
+            let Some(hash) = hash.as_deref_mut() else {
+                return Reply::Null;
+            };
+            let Some(value) = hash.get(field).map(<[u8]>::to_vec) else {
+                return Reply::Null;
+            };
+            hash.remove(field);
+            gone.push(field.clone());
+            Reply::Bulk(value)
+        })
+        .collect();
+
+    if !gone.is_empty() {
+        ctx.remove_if_empty(key);
+        ctx.log.hdel(key, gone);
+    }
+
+    Ok(Reply::Array(reply))
+}
+
+fn set_if_absent(
+    ctx: &mut Context,
+    args: &[Bytes],
+    key: &Bytes,
+    field: &Bytes,
+    value: &Bytes,
+) -> Result {
+    let hash = typed_or_insert!(ctx, key, Hash);
+    let absent = !hash.contains_key(field);
+
+    if absent {
+        hash.insert(field, value);
+        ctx.record(args);
+    }
+
+    Ok(Reply::Int(absent.into()))
+}
+
+fn get_all_of(ctx: &mut Context, key: &Bytes, fields: &[Bytes]) -> Result {
+    let hash = typed!(ctx, key, Hash);
+    let values = fields.iter().map(|f| {
+        hash.as_ref()
+            .and_then(|h| h.get(f))
+            .map_or(Reply::Null, |v| Reply::Bulk(v.to_vec()))
+    });
+    Ok(Reply::Array(ReplySize::default().gather(values)?))
+}
+
+fn scan(ctx: &mut Context, key: &Bytes, cursor: &Bytes, options: &[Bytes]) -> Result {
+    let hash = typed!(ctx, key, Hash);
+    let options = ScanArgs::wanted(options, hash.is_some());
+    Ok(ScanArgs::parse_with(cursor, options, Some(b"NOVALUES"))?
+        .run::<Trailing>(|cursor, count, visit| hash.map_or(0, |h| h.scan(cursor, count, visit))))
 }

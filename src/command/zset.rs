@@ -365,19 +365,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
 
     match (command, args) {
         (C::Zadd, [_, key, rest @ ..]) => add(ctx, args, key, rest),
-        (C::Zrem, [_, key, members @ ..]) => {
-            let removed = match typed!(ctx, key, ZSet) {
-                Some(z) => members.iter().filter(|m| z.remove(m)).count(),
-                None => 0,
-            };
-
-            if removed > 0 {
-                ctx.remove_if_empty(key);
-                ctx.record(args);
-            }
-
-            Ok(Reply::count(removed))
-        }
+        (C::Zrem, [_, key, members @ ..]) => remove(ctx, args, key, members),
         (C::Zscore, [_, key, member]) => Ok(typed!(ctx, key, ZSet)
             .and_then(|z| z.score(member))
             .map_or(Reply::Null, score_reply)),
@@ -407,18 +395,7 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         (C::Zinterstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Inter, to, rest),
         (C::Zdiffstore, [_, to, rest @ ..]) => store(ctx, args, Combine::Diff, to, rest),
         (C::Zrevrange, [_, key, start, stop, options @ ..]) => {
-            if_there(ctx, key, options, |ctx, options| {
-                if !options
-                    .iter()
-                    .all(|o| o.eq_ignore_ascii_case(b"WITHSCORES"))
-                {
-                    return Err(Error::Syntax);
-                }
-
-                let mut all = vec![b"REV".to_vec()];
-                all.extend_from_slice(options);
-                ranged(ctx, key, start, stop, &all)
-            })
+            reversed(ctx, key, start, stop, options)
         }
         (C::Zrevrank, [_, key, member, option @ ..]) if option.len() <= 1 => {
             let with_score = with_score(option)?;
@@ -426,21 +403,8 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
                 .and_then(|z| Some((z.len() - 1 - z.rank(member)?, z.score(member)?)));
             Ok(rank_reply(found, with_score))
         }
-        (C::Zremrangebyrank, [_, key, start, stop]) => {
-            let (start, stop) = (parse_int(start)?, parse_int(stop)?);
-            let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
-                let (skip, take) = range(start, stop, z.len());
-                z.range(skip, take).map(|(m, _)| m.to_vec()).collect()
-            });
-            remove_members(ctx, key, gone, args)
-        }
-        (C::Zremrangebyscore, [_, key, min, max]) => {
-            let (min, max) = (bound(min)?, bound(max)?);
-            let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
-                z.by_score(min, max).map(|(m, _)| m.to_vec()).collect()
-            });
-            remove_members(ctx, key, gone, args)
-        }
+        (C::Zremrangebyrank, [_, key, start, stop]) => remove_by_rank(ctx, args, key, start, stop),
+        (C::Zremrangebyscore, [_, key, min, max]) => remove_by_score(ctx, args, key, min, max),
         (C::Zmpop, [_, rest @ ..]) => pop_many(ctx, MultiPop::parse(rest, ["MIN", "MAX"])?),
         (C::Bzmpop, [_, _, rest @ ..]) => {
             block_timeout(Blocks::First, args)?;
@@ -476,36 +440,8 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
             block_timeout(Blocks::Last, args)?;
             pop_first(ctx, keys, End::Highest)
         }
-        (C::Zincrby, [_, key, by, member]) => {
-            let by = parse_float(by)?;
-            let current = typed!(ctx, key, ZSet).and_then(|z| z.score(member));
-            let next = current.unwrap_or(0.0) + by;
-
-            if next.is_nan() {
-                return Err(Error::Other("ERR resulting score is not a number (NaN)"));
-            }
-
-            // As with `ZADD`, a score that stays is no change.
-            if current != Some(next) {
-                typed_or_insert!(ctx, key, ZSet).insert(member, next);
-                ctx.record(args);
-            }
-
-            Ok(score_reply(next))
-        }
-        (C::Zmscore, [_, key, members @ ..]) => {
-            let set = typed!(ctx, key, ZSet);
-            Ok(Reply::Array(
-                members
-                    .iter()
-                    .map(|m| {
-                        set.as_ref()
-                            .and_then(|z| z.score(m))
-                            .map_or(Reply::Null, score_reply)
-                    })
-                    .collect(),
-            ))
-        }
+        (C::Zincrby, [_, key, by, member]) => increment(ctx, args, key, by, member),
+        (C::Zmscore, [_, key, members @ ..]) => scores(ctx, key, members),
         (C::Zcount, [_, key, min, max]) => {
             let (min, max) = (bound(min)?, bound(max)?);
             let count = typed!(ctx, key, ZSet).map_or(0, |z| z.between(min, max).1);
@@ -518,32 +454,130 @@ pub(super) fn execute(ctx: &mut Context, command: ZSetCmd, args: &[Bytes]) -> Re
         }
         (C::Zpopmin, [_, key, count @ ..]) => pop(ctx, key, count, End::Lowest),
         (C::Zpopmax, [_, key, count @ ..]) => pop(ctx, key, count, End::Highest),
-        (C::Zscan, [_, key, cursor, options @ ..]) => {
-            let set = typed!(ctx, key, ZSet);
-            let options = ScanArgs::wanted(options, set.is_some());
-            let scan = ScanArgs::parse_with(cursor, options, Some(b"NOSCORES"))?;
-
-            match set {
-                // A small set replies whole, in score order, as Valkey does.
-                Some(z) if z.len() <= SMALL => {
-                    let mut found = Vec::new();
-
-                    for (member, score) in z.iter().filter(|(m, _)| scan.matches(m)) {
-                        member_reply(&mut found, member, score, !scan.names_only);
-                    }
-
-                    Ok(scan_page(0, found))
-                }
-                None => Ok(scan_page(0, Vec::new())),
-                Some(z) => Ok(scan.page(|cursor, count, found| {
-                    z.scan(cursor, count, |member, score| {
-                        if scan.matches(member) {
-                            member_reply(found, member, score, !scan.names_only);
-                        }
-                    })
-                })),
-            }
-        }
+        (C::Zscan, [_, key, cursor, options @ ..]) => scan(ctx, key, cursor, options),
         _ => Err(Error::Arity),
+    }
+}
+
+fn remove(ctx: &mut Context, args: &[Bytes], key: &Bytes, members: &[Bytes]) -> Result {
+    let removed = match typed!(ctx, key, ZSet) {
+        Some(z) => members.iter().filter(|m| z.remove(m)).count(),
+        None => 0,
+    };
+
+    if removed > 0 {
+        ctx.remove_if_empty(key);
+        ctx.record(args);
+    }
+
+    Ok(Reply::count(removed))
+}
+
+fn reversed(
+    ctx: &mut Context,
+    key: &Bytes,
+    start: &Bytes,
+    stop: &Bytes,
+    options: &[Bytes],
+) -> Result {
+    if_there(ctx, key, options, |ctx, options| {
+        if !options
+            .iter()
+            .all(|o| o.eq_ignore_ascii_case(b"WITHSCORES"))
+        {
+            return Err(Error::Syntax);
+        }
+
+        let mut all = vec![b"REV".to_vec()];
+        all.extend_from_slice(options);
+        ranged(ctx, key, start, stop, &all)
+    })
+}
+
+fn remove_by_rank(
+    ctx: &mut Context,
+    args: &[Bytes],
+    key: &Bytes,
+    start: &[u8],
+    stop: &[u8],
+) -> Result {
+    let (start, stop) = (parse_int(start)?, parse_int(stop)?);
+    let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
+        let (skip, take) = range(start, stop, z.len());
+        z.range(skip, take).map(|(m, _)| m.to_vec()).collect()
+    });
+    remove_members(ctx, key, gone, args)
+}
+
+fn remove_by_score(
+    ctx: &mut Context,
+    args: &[Bytes],
+    key: &Bytes,
+    min: &[u8],
+    max: &[u8],
+) -> Result {
+    let (min, max) = (bound(min)?, bound(max)?);
+    let gone = typed!(ctx, key, ZSet).map_or(Vec::new(), |z| {
+        z.by_score(min, max).map(|(m, _)| m.to_vec()).collect()
+    });
+    remove_members(ctx, key, gone, args)
+}
+
+fn increment(ctx: &mut Context, args: &[Bytes], key: &Bytes, by: &[u8], member: &Bytes) -> Result {
+    let by = parse_float(by)?;
+    let current = typed!(ctx, key, ZSet).and_then(|z| z.score(member));
+    let next = current.unwrap_or(0.0) + by;
+
+    if next.is_nan() {
+        return Err(Error::Other("ERR resulting score is not a number (NaN)"));
+    }
+
+    // As with `ZADD`, a score that stays is no change.
+    if current != Some(next) {
+        typed_or_insert!(ctx, key, ZSet).insert(member, next);
+        ctx.record(args);
+    }
+
+    Ok(score_reply(next))
+}
+
+fn scores(ctx: &mut Context, key: &Bytes, members: &[Bytes]) -> Result {
+    let set = typed!(ctx, key, ZSet);
+    Ok(Reply::Array(
+        members
+            .iter()
+            .map(|m| {
+                set.as_ref()
+                    .and_then(|z| z.score(m))
+                    .map_or(Reply::Null, score_reply)
+            })
+            .collect(),
+    ))
+}
+
+fn scan(ctx: &mut Context, key: &Bytes, cursor: &Bytes, options: &[Bytes]) -> Result {
+    let set = typed!(ctx, key, ZSet);
+    let options = ScanArgs::wanted(options, set.is_some());
+    let scan = ScanArgs::parse_with(cursor, options, Some(b"NOSCORES"))?;
+
+    match set {
+        // A small set replies whole, in score order, as Valkey does.
+        Some(z) if z.len() <= SMALL => {
+            let mut found = Vec::new();
+
+            for (member, score) in z.iter().filter(|(m, _)| scan.matches(m)) {
+                member_reply(&mut found, member, score, !scan.names_only);
+            }
+
+            Ok(scan_page(0, found))
+        }
+        None => Ok(scan_page(0, Vec::new())),
+        Some(z) => Ok(scan.page(|cursor, count, found| {
+            z.scan(cursor, count, |member, score| {
+                if scan.matches(member) {
+                    member_reply(found, member, score, !scan.names_only);
+                }
+            })
+        })),
     }
 }

@@ -175,86 +175,15 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
 
     match (command, args) {
         (C::Lpush | C::Rpush, [_, key, items @ ..]) => {
-            let side = Side::of(command);
-            let list = typed_or_insert!(ctx, key, List);
-
-            for item in items {
-                list.push(side, item);
-            }
-
-            let len = list.len();
-            ctx.record(args);
-            Ok(Reply::count(len))
+            push(ctx, args, key, items, Side::of(command))
         }
         (C::Lpop | C::Rpop, [_, key, count @ ..]) if count.len() <= 1 => {
-            let side = Side::of(command);
-
-            let count = match count.first() {
-                Some(c) => Some(
-                    parse_int(c)
-                        .ok()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or(Error::Other("ERR value is out of range, must be positive"))?,
-                ),
-                None => None,
-            };
-
-            let Some(list) = typed!(ctx, key, List) else {
-                return Ok(if count.is_some() {
-                    Reply::NullArray
-                } else {
-                    Reply::Null
-                });
-            };
-
-            let popped: Vec<Bytes> = std::iter::from_fn(|| list.pop(side))
-                .take(count.unwrap_or(1))
-                .collect();
-            if !popped.is_empty() {
-                ctx.remove_if_empty(key);
-                ctx.record(args);
-            }
-
-            Ok(match count {
-                Some(_) => bulks(&popped),
-                None => popped.into_iter().next().map_or(Reply::Null, Reply::Bulk),
-            })
+            pop(ctx, args, key, count.first(), Side::of(command))
         }
         (C::Lpushx | C::Rpushx, [_, key, items @ ..]) => {
-            let side = Side::of(command);
-
-            let Some(list) = typed!(ctx, key, List) else {
-                return Ok(Reply::Int(0));
-            };
-
-            for item in items {
-                list.push(side, item);
-            }
-
-            let len = list.len();
-            ctx.record(args);
-            Ok(Reply::count(len))
+            push_existing(ctx, args, key, items, Side::of(command))
         }
-        (C::Linsert, [_, key, place, pivot, item]) => {
-            let after = match place.to_ascii_uppercase().as_slice() {
-                b"BEFORE" => 0,
-                b"AFTER" => 1,
-                _ => return Err(Error::Syntax),
-            };
-
-            let Some(list) = typed!(ctx, key, List) else {
-                return Ok(Reply::Int(0));
-            };
-
-            let Some(at) = list.iter().position(|v| v == pivot) else {
-                return Ok(Reply::Int(-1));
-            };
-
-            list.insert(at + after, item);
-            let len = list.len();
-            ctx.record(args);
-            Ok(Reply::count(len))
-        }
+        (C::Linsert, [_, key, place, pivot, item]) => insert(ctx, args, key, place, pivot, item),
         (C::Lmove, [_, from, to, take, put]) => {
             let (take, put) = (Side::parse(take)?, Side::parse(put)?);
             move_item(ctx, from, to, take, put)
@@ -280,107 +209,217 @@ pub(super) fn execute(ctx: &mut Context, command: ListCmd, args: &[Bytes]) -> Re
         }
         (C::Lpos, [_, key, item, options @ ..]) => position(ctx, key, item, options),
         (C::Llen, [_, key]) => Ok(Reply::count(typed!(ctx, key, List).map_or(0, |l| l.len()))),
-        (C::Lindex, [_, key, index]) => {
-            // Without a list, the index is not looked at.
-            let Some(list) = typed!(ctx, key, List) else {
-                return Ok(Reply::Null);
-            };
-            let index = parse_int(index)?;
-            let index = if index < 0 {
-                index + list.len() as i64
-            } else {
-                index
-            };
-            let item = usize::try_from(index).ok().and_then(|i| list.get(i));
-            Ok(item.map_or(Reply::Null, |v| Reply::Bulk(v.to_vec())))
-        }
-        (C::Lrange, [_, key, start, stop]) => {
-            let (start, stop) = (parse_int(start)?, parse_int(stop)?);
-            Ok(
-                typed!(ctx, key, List).map_or(Reply::Array(Vec::new()), |l| {
-                    let (skip, take) = range(start, stop, l.len());
-                    let mut items = Vec::with_capacity(take);
-                    items.extend(l.range(skip, take).map(|item| Reply::Bulk(item.to_vec())));
-                    Reply::Array(items)
-                }),
-            )
-        }
-        (C::Lset, [_, key, index, item]) => {
-            let Some(list) = typed!(ctx, key, List) else {
-                return Err(Error::Other("ERR no such key"));
-            };
-            let index = parse_int(index)?;
-
-            let i = if index < 0 {
-                index + list.len() as i64
-            } else {
-                index
-            };
-
-            if !usize::try_from(i).is_ok_and(|i| list.set(i, item)) {
-                return Err(Error::Other("ERR index out of range"));
-            }
-
-            ctx.record(args);
-            Ok(Reply::ok())
-        }
-        // A positive count removes from the head, a negative one from the tail,
-        // and 0 removes all.
-        (C::Lrem, [_, key, count, item]) => {
-            let count = parse_int(count)?;
-
-            // Has no positive counterpart. An older log may hold it.
-            if count == i64::MIN && !ctx.is_replaying() {
-                return Err(Error::Other(
-                    "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807",
-                ));
-            }
-
-            let Some(list) = typed!(ctx, key, List) else {
-                return Ok(Reply::Int(0));
-            };
-
-            let limit = match count {
-                0 => usize::MAX,
-                n => n.unsigned_abs() as usize,
-            };
-
-            let mut found: Vec<usize> = list
-                .iter()
-                .enumerate()
-                .filter_map(|(i, held)| (held == item).then_some(i))
-                .collect();
-
-            if count < 0 {
-                found.reverse();
-            }
-
-            found.truncate(limit);
-            found.sort_unstable();
-
-            if !found.is_empty() {
-                let mut next = found.iter().peekable();
-                let kept = list.iter().enumerate();
-                let kept = kept.filter(|(i, _)| next.next_if_eq(&i).is_none());
-                *list = kept.map(|(_, held)| held).collect();
-                ctx.remove_if_empty(key);
-                ctx.record(args);
-            }
-
-            Ok(Reply::count(found.len()))
-        }
-        (C::Ltrim, [_, key, start, stop]) => {
-            let (start, stop) = (parse_int(start)?, parse_int(stop)?);
-
-            if let Some(list) = typed!(ctx, key, List) {
-                let (skip, take) = range(start, stop, list.len());
-                list.trim(skip, take);
-                ctx.remove_if_empty(key);
-                ctx.record(args);
-            }
-
-            Ok(Reply::ok())
-        }
+        (C::Lindex, [_, key, index]) => item_at(ctx, key, index),
+        (C::Lrange, [_, key, start, stop]) => slice(ctx, key, start, stop),
+        (C::Lset, [_, key, index, item]) => set_at(ctx, args, key, index, item),
+        (C::Lrem, [_, key, count, item]) => remove(ctx, args, key, count, item),
+        (C::Ltrim, [_, key, start, stop]) => trim(ctx, args, key, start, stop),
         _ => Err(Error::Arity),
     }
+}
+
+fn push(ctx: &mut Context, args: &[Bytes], key: &Bytes, items: &[Bytes], side: Side) -> Result {
+    let list = typed_or_insert!(ctx, key, List);
+
+    for item in items {
+        list.push(side, item);
+    }
+
+    let len = list.len();
+    ctx.record(args);
+    Ok(Reply::count(len))
+}
+
+fn pop(
+    ctx: &mut Context,
+    args: &[Bytes],
+    key: &Bytes,
+    count: Option<&Bytes>,
+    side: Side,
+) -> Result {
+    let count = match count {
+        Some(c) => Some(
+            parse_int(c)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::Other("ERR value is out of range, must be positive"))?,
+        ),
+        None => None,
+    };
+
+    let Some(list) = typed!(ctx, key, List) else {
+        return Ok(if count.is_some() {
+            Reply::NullArray
+        } else {
+            Reply::Null
+        });
+    };
+
+    let popped: Vec<Bytes> = std::iter::from_fn(|| list.pop(side))
+        .take(count.unwrap_or(1))
+        .collect();
+    if !popped.is_empty() {
+        ctx.remove_if_empty(key);
+        ctx.record(args);
+    }
+
+    Ok(match count {
+        Some(_) => bulks(&popped),
+        None => popped.into_iter().next().map_or(Reply::Null, Reply::Bulk),
+    })
+}
+
+/// Adds only to a list there is.
+fn push_existing(
+    ctx: &mut Context,
+    args: &[Bytes],
+    key: &Bytes,
+    items: &[Bytes],
+    side: Side,
+) -> Result {
+    let Some(list) = typed!(ctx, key, List) else {
+        return Ok(Reply::Int(0));
+    };
+
+    for item in items {
+        list.push(side, item);
+    }
+
+    let len = list.len();
+    ctx.record(args);
+    Ok(Reply::count(len))
+}
+
+fn insert(
+    ctx: &mut Context,
+    args: &[Bytes],
+    key: &Bytes,
+    place: &[u8],
+    pivot: &Bytes,
+    item: &Bytes,
+) -> Result {
+    let after = match place.to_ascii_uppercase().as_slice() {
+        b"BEFORE" => 0,
+        b"AFTER" => 1,
+        _ => return Err(Error::Syntax),
+    };
+
+    let Some(list) = typed!(ctx, key, List) else {
+        return Ok(Reply::Int(0));
+    };
+
+    let Some(at) = list.iter().position(|v| v == pivot) else {
+        return Ok(Reply::Int(-1));
+    };
+
+    list.insert(at + after, item);
+    let len = list.len();
+    ctx.record(args);
+    Ok(Reply::count(len))
+}
+
+fn item_at(ctx: &mut Context, key: &Bytes, index: &[u8]) -> Result {
+    // Without a list, the index is not looked at.
+    let Some(list) = typed!(ctx, key, List) else {
+        return Ok(Reply::Null);
+    };
+    let index = parse_int(index)?;
+    let index = if index < 0 {
+        index + list.len() as i64
+    } else {
+        index
+    };
+    let item = usize::try_from(index).ok().and_then(|i| list.get(i));
+    Ok(item.map_or(Reply::Null, |v| Reply::Bulk(v.to_vec())))
+}
+
+fn slice(ctx: &mut Context, key: &Bytes, start: &[u8], stop: &[u8]) -> Result {
+    let (start, stop) = (parse_int(start)?, parse_int(stop)?);
+    Ok(
+        typed!(ctx, key, List).map_or(Reply::Array(Vec::new()), |l| {
+            let (skip, take) = range(start, stop, l.len());
+            let mut items = Vec::with_capacity(take);
+            items.extend(l.range(skip, take).map(|item| Reply::Bulk(item.to_vec())));
+            Reply::Array(items)
+        }),
+    )
+}
+
+fn set_at(ctx: &mut Context, args: &[Bytes], key: &Bytes, index: &[u8], item: &Bytes) -> Result {
+    let Some(list) = typed!(ctx, key, List) else {
+        return Err(Error::Other("ERR no such key"));
+    };
+    let index = parse_int(index)?;
+
+    let i = if index < 0 {
+        index + list.len() as i64
+    } else {
+        index
+    };
+
+    if !usize::try_from(i).is_ok_and(|i| list.set(i, item)) {
+        return Err(Error::Other("ERR index out of range"));
+    }
+
+    ctx.record(args);
+    Ok(Reply::ok())
+}
+
+/// A positive count removes from the head, a negative one from the tail, and 0
+/// removes all.
+fn remove(ctx: &mut Context, args: &[Bytes], key: &Bytes, count: &[u8], item: &Bytes) -> Result {
+    let count = parse_int(count)?;
+
+    // Has no positive counterpart. An older log may hold it.
+    if count == i64::MIN && !ctx.is_replaying() {
+        return Err(Error::Other(
+            "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807",
+        ));
+    }
+
+    let Some(list) = typed!(ctx, key, List) else {
+        return Ok(Reply::Int(0));
+    };
+
+    let limit = match count {
+        0 => usize::MAX,
+        n => n.unsigned_abs() as usize,
+    };
+
+    let mut found: Vec<usize> = list
+        .iter()
+        .enumerate()
+        .filter_map(|(i, held)| (held == item).then_some(i))
+        .collect();
+
+    if count < 0 {
+        found.reverse();
+    }
+
+    found.truncate(limit);
+    found.sort_unstable();
+
+    if !found.is_empty() {
+        let mut next = found.iter().peekable();
+        let kept = list.iter().enumerate();
+        let kept = kept.filter(|(i, _)| next.next_if_eq(&i).is_none());
+        *list = kept.map(|(_, held)| held).collect();
+        ctx.remove_if_empty(key);
+        ctx.record(args);
+    }
+
+    Ok(Reply::count(found.len()))
+}
+
+fn trim(ctx: &mut Context, args: &[Bytes], key: &Bytes, start: &[u8], stop: &[u8]) -> Result {
+    let (start, stop) = (parse_int(start)?, parse_int(stop)?);
+
+    if let Some(list) = typed!(ctx, key, List) {
+        let (skip, take) = range(start, stop, list.len());
+        list.trim(skip, take);
+        ctx.remove_if_empty(key);
+        ctx.record(args);
+    }
+
+    Ok(Reply::ok())
 }
