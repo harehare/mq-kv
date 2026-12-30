@@ -31,7 +31,7 @@ const CHUNK: usize = 64 * 1024;
 /// Input parsed ahead ends with the command that reaches this many bytes.
 const MAX_AHEAD: usize = 64 * 1024;
 const LARGE_REPLY: usize = 64 * 1024;
-const MAX_QUERY_BUFFER: usize = 2 * resp::MAX_BULK;
+pub(super) const MAX_QUERY_BUFFER: usize = 2 * resp::MAX_BULK;
 /// Input a client may buffer before authenticating.
 const MAX_UNAUTHENTICATED_BUFFER: usize = 64 * 1024;
 

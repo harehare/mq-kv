@@ -19,7 +19,8 @@ const POOL: usize = 16;
 const MAX_KEPT_NAME: usize = 256;
 /// New keys start here, so they are not the first to go.
 const LFU_START: u8 = 5;
-const LFU_LOG_FACTOR: u64 = 10;
+/// How much harder each further step of the use count is to reach.
+pub const LFU_LOG_FACTOR: u64 = 10;
 
 /// What to delete when `maxmemory` is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use super::{Store, bulk, error, subcommand, text};
 use crate::db::{Bytes, Lookups};
-use crate::eviction::{self, Policy};
+use crate::eviction::{self, LFU_LOG_FACTOR, Policy};
 use crate::glob::matches;
-use crate::resp::Reply;
+use crate::resp::{self, Reply};
+use crate::server::event_loop::MAX_QUERY_BUFFER;
 use crate::server::hotkeys::Settings;
 use crate::server::notify;
 use crate::stats::LogKind;
@@ -30,6 +31,8 @@ enum Kind {
     Fsync,
     /// Text with a form of its own.
     Special,
+    /// Told of, but not to be changed by `CONFIG SET` or `CONFIG REWRITE`.
+    Fixed,
 }
 
 /// Most that a number which may also be -1 goes up to.
@@ -39,12 +42,14 @@ const ANY: Kind = Kind::Number(0, u64::MAX as i128);
 const DATABASES: i128 = DbIndex::COUNT as i128;
 
 /// Names that stand for one setting, the older of each pair first.
-const ALIASES: [(&str, &str); 2] = [
+const ALIASES: [(&str, &str); 4] = [
     (
         "slowlog-log-slower-than",
         "commandlog-execution-slower-than",
     ),
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
+    ("min-replicas-to-write", "min-slaves-to-write"),
+    ("min-replicas-max-lag", "min-slaves-max-lag"),
 ];
 
 /// Settings that cannot change, so that `CONFIG REWRITE` leaves their lines be.
@@ -52,9 +57,11 @@ const OF_THE_START: [&str; 4] = ["appendfilename", "bind", "dir", "port"];
 
 /// Each pair names one setting in the file, the one `CONFIG REWRITE` writes
 /// first.
-const SAME_IN_FILE: [(&str, &str); 5] = [
+const SAME_IN_FILE: [(&str, &str); 7] = [
     ALIASES[0],
     ALIASES[1],
+    ALIASES[2],
+    ALIASES[3],
     ("auto-aof-rewrite-min-size", "aof-rewrite-min-size"),
     ("auto-aof-rewrite-percentage", "aof-rewrite-percentage"),
     ("replicaof", "slaveof"),
@@ -96,7 +103,7 @@ fn describe(name: &str, kind: Kind, fixed: bool) -> Reply {
     let words = |words: &[&str]| Reply::Array(words.iter().map(|w| bulk(*w)).collect());
     let (type_name, takes) = match kind {
         Kind::Bool => ("bool", None),
-        Kind::Special => ("special", None),
+        Kind::Special | Kind::Fixed => ("special", None),
         Kind::Number(from, to) => {
             let range = words(&[&from.to_string(), &to.to_string()]);
             ("numeric", Some(("range", range)))
@@ -111,7 +118,7 @@ fn describe(name: &str, kind: Kind, fixed: bool) -> Reply {
     let newer = ALIASES.iter().find(|(_, new)| *new == name);
     let mut flags = Vec::new();
 
-    if fixed {
+    if fixed || matches!(kind, Kind::Fixed) {
         flags.push("immutable");
     }
 
@@ -223,6 +230,7 @@ impl Store {
             .into_iter()
             // Those of the start only: what the file says of them stands.
             .filter(|(name, ..)| !OF_THE_START.contains(name))
+            .filter(|(_, kind, _)| !matches!(kind, Kind::Fixed))
             // The same settings under their other names.
             .filter(|(name, ..)| ALIASES.iter().all(|(_, other)| other != name))
             .map(|(name, _, value)| (name, vec![value]))
@@ -403,6 +411,8 @@ impl Store {
             ("cluster-databases", Kind::Number(1, 1), "1".into()),
             ("min-replicas-to-write", ANY, c.min_replicas.to_string()),
             ("min-replicas-max-lag", ANY, seconds(c.min_replicas_max_lag)),
+            ("min-slaves-to-write", ANY, c.min_replicas.to_string()),
+            ("min-slaves-max-lag", ANY, seconds(c.min_replicas_max_lag)),
             ("sync-replicas", ANY, c.sync_replicas.to_string()),
             ("repl-backlog-size", ANY, c.backlog_size.to_string()),
             (
@@ -451,7 +461,46 @@ impl Store {
                 auto.percentage.to_string(),
             ),
         ]);
+        out.extend(
+            self.fixed_parameters()
+                .into_iter()
+                .map(|(name, value)| (name, Kind::Fixed, value)),
+        );
 
+        out
+    }
+
+    /// What clients and tools ask after that is as it is: how this server
+    /// behaves, under the names Valkey has for it.
+    fn fixed_parameters(&self) -> Vec<(&'static str, String)> {
+        let replica_of = self.primary.as_ref();
+        let replica_of = replica_of.map_or(String::new(), |p| format!("{} {}", p.host, p.port));
+        let acl_file = self.config.acl_file.as_ref();
+        let told = [
+            (
+                "aclfile",
+                acl_file.map_or(String::new(), |f| f.display().to_string()),
+            ),
+            ("aof-load-truncated", "yes".into()),
+            ("client-query-buffer-limit", MAX_QUERY_BUFFER.to_string()),
+            ("daemonize", "no".into()),
+            ("io-threads", "1".into()),
+            ("lfu-log-factor", LFU_LOG_FACTOR.to_string()),
+            ("logfile", String::new()),
+            ("maxmemory-clients", "0".into()),
+            ("proto-max-bulk-len", resp::MAX_BULK.to_string()),
+            ("replica-ignore-maxmemory", "yes".into()),
+            ("replica-priority", "100".into()),
+            ("slave-priority", "100".into()),
+            ("replica-read-only", "yes".into()),
+            ("slave-read-only", "yes".into()),
+            ("replicaof", replica_of),
+            ("supervised", "no".into()),
+            ("syslog-enabled", "no".into()),
+            ("tcp-keepalive", "0".into()),
+        ];
+        let mut out = told.to_vec();
+        out.extend(self.cluster_parameters());
         out
     }
 
@@ -463,11 +512,11 @@ impl Store {
                 let flags = notify::parse(value)?;
                 Box::new(move |s| s.config.notify = flags)
             }
-            "min-replicas-to-write" => {
+            "min-replicas-to-write" | "min-slaves-to-write" => {
                 let n = usize::try_from(number()?).ok()?;
                 Box::new(move |s| s.config.min_replicas = n)
             }
-            "min-replicas-max-lag" => {
+            "min-replicas-max-lag" | "min-slaves-max-lag" => {
                 let n = time(number()?, Duration::from_secs);
                 Box::new(move |s| s.config.min_replicas_max_lag = n)
             }

@@ -438,6 +438,51 @@ fn a_log_that_cannot_be_started_is_given_up() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// What only tells how the server behaves is not changed, nor written.
+#[test]
+fn settings_that_are_as_they_are_can_be_read() {
+    let dir = common::temp("config-fixed");
+    let conf = "port 0\nmin-slaves-max-lag 7\nreplica-read-only yes\n";
+    let (mut child, said, addr) = start_with(&dir, conf);
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    let get = |client: &mut Client, name: &str| client.run(&format!("CONFIG GET {name}"));
+
+    assert_eq!(get(&mut client, "cluster-enabled"), "[cluster-enabled no]");
+    assert_eq!(
+        get(&mut client, "replica-read-only"),
+        "[replica-read-only yes]"
+    );
+    let limit = get(&mut client, "proto-max-bulk-len");
+    assert_eq!(limit, "[proto-max-bulk-len 67108864]");
+    assert_eq!(
+        get(&mut client, "min-replicas-max-lag"),
+        "[min-replicas-max-lag 7]"
+    );
+    assert!(
+        client
+            .run("CONFIG SET replica-read-only no")
+            .starts_with("-ERR")
+    );
+    assert_eq!(client.run("CONFIG SET min-slaves-to-write 1"), "+OK");
+    assert_eq!(
+        get(&mut client, "min-replicas-to-write"),
+        "[min-replicas-to-write 1]"
+    );
+
+    assert_eq!(client.run("CONFIG REWRITE"), "+OK");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let written = std::fs::read_to_string(dir.join("server.conf")).unwrap();
+    assert!(written.contains("min-replicas-to-write 1"), "{written}");
+    assert!(!written.contains("min-slaves-to-write"), "{written}");
+    assert!(!written.contains("proto-max-bulk-len"), "{written}");
+    let (mut child, said, addr) = start_with(&dir, &written);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(addr.is_some(), "{said:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn port_zero_takes_a_free_port_and_tells_which() {
     let mut child = {

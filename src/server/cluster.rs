@@ -269,6 +269,36 @@ impl Store {
         done
     }
 
+    /// The settings of a cluster, as they were at the start.
+    pub(super) fn cluster_parameters(&self) -> Vec<(&'static str, String)> {
+        let Some(cluster) = &self.cluster else {
+            return vec![("cluster-enabled", "no".into())];
+        };
+        let file = cluster.file.path().file_name();
+        let allowed = cluster.spare_beyond;
+        vec![
+            ("cluster-enabled", "yes".into()),
+            (
+                "cluster-config-file",
+                file.map_or(String::new(), |f| f.to_string_lossy().into_owned()),
+            ),
+            (
+                "cluster-node-timeout",
+                cluster.timeout.as_millis().to_string(),
+            ),
+            (
+                "cluster-allow-replica-migration",
+                if allowed.is_some() { "yes" } else { "no" }.into(),
+            ),
+            (
+                "cluster-migration-barrier",
+                allowed.unwrap_or(1).to_string(),
+            ),
+            ("cluster-require-full-coverage", "yes".into()),
+            ("cluster-allow-reads-when-down", "no".into()),
+        ]
+    }
+
     /// The `Cluster` section of `INFO`.
     pub(super) fn cluster_section(&self) -> String {
         format!("cluster_enabled:{}\r\n", u8::from(self.cluster.is_some()))
