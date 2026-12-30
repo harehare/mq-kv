@@ -15,6 +15,7 @@ to mean no TCP at all.)
 | `--aof PATH` | Append-only file | off |
 | `--appendonly yes\|no` | As in `valkey.conf`: `yes` logs to `--aof`, or else to `--appendfilename`; `no` logs nowhere | |
 | `--appendfilename NAME` | The log of `--appendonly yes` | `appendonly.aof` |
+| `--appenddirname NAME` | Where Valkey kept its log: with one there, `--appendonly yes` does not start a new one | `appendonlydir` |
 | `--appendfsync always\|everysec\|no` | When writes reach the disk | `everysec` |
 | `--aof-rewrite-min-size BYTES[kb\|mb\|gb]` | No automatic rewrite below this | 64 MiB |
 | `--aof-rewrite-percentage N` | Growth that triggers a rewrite; 0 disables | 100 |
@@ -27,6 +28,7 @@ to mean no TCP at all.)
 | `--maxmemory-samples N` | Keys looked at for each one evicted, up to 64 | 5 |
 | `--activedefrag yes\|no` | Pack data together when much memory lies free between it | `no` |
 | `--maxclients N` | Connections at once | 10000 |
+| `--io-threads N` | Threads that write replies, up to 64. Experimental, and only in a build with `--features io-threads` | 1 |
 | `--timeout SECONDS` | Close idle connections | off |
 | `--tcp-keepalive SECONDS` | Ask a quiet connection whether its other end is still there, and close it if not; 0 never asks | 300 |
 | `--slowlog-log-slower-than MICROS` | Slow log threshold; -1 disables | 10000 |
@@ -42,7 +44,7 @@ to mean no TCP at all.)
 | `--tls-cert FILE`, `--tls-key FILE` | Serve TLS only | off |
 | `--tls-ca-cert FILE` | Require client certificates | off |
 | `--replicaof HOST PORT` | Copy a primary, of `mq-kv`, Valkey or Redis | |
-| `--primaryuser NAME`, `--primaryauth PASSWORD` | Log in to the primary | |
+| `--primaryuser NAME`, `--primaryauth PASSWORD` | Log in to the primary. Also `--masteruser` and `--masterauth` | |
 | `--repl-tls-ca FILE` | Verify the primary over TLS | |
 | `--group HOST:PORT,...` | [Servers that choose their primary](../guide/replication.md#automatic-failover) | off |
 | `--group-me HOST:PORT` | Which of the group this server is | `ADDR` |
@@ -88,6 +90,8 @@ name:
 
 - What tunes something `mq-kv` has not got, such as `hz` or `hash-max-listpack-entries`, is
   ignored, and named in a warning at the start.
+- What turns off something `mq-kv` has not got, such as `tls-port 0`, `unixsocket ""` or
+  `maxmemory-clients 0`, is taken. With it turned on the server does not start.
 - What would change what the server does is taken only with the value that means what
   `mq-kv` does: `daemonize no`, `databases 16`, `logfile ""`, `save ""`,
   `replica-read-only yes`, `replica-serve-stale-data yes`, `replica-priority 100` and
