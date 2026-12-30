@@ -43,6 +43,10 @@ pub(super) enum Request<'a> {
     Slots,
     Shards,
     Replicas(NodeId),
+    /// How many say the server has failed.
+    FailureReports(NodeId),
+    /// The keys of a slot are to go.
+    FlushSlot(Slot),
     Replicate(NodeId),
     SetSlot(Slot, SlotState),
     AskVote {
@@ -146,6 +150,23 @@ impl<'a> Request<'a> {
                 }
             }
             ("COUNTKEYSINSLOT", [slot]) => Self::CountKeys(slot_of(slot)?),
+            ("COUNT-FAILURE-REPORTS", [id]) => {
+                Self::FailureReports(known_id(id, "ERR Unknown node")?)
+            }
+            ("FLUSHSLOT", [slot, how @ ..]) => {
+                // Both are done at once here.
+                let known = |how: &Bytes| {
+                    how.eq_ignore_ascii_case(b"ASYNC") || how.eq_ignore_ascii_case(b"SYNC")
+                };
+
+                match how {
+                    [] => {}
+                    [how] if known(how) => {}
+                    _ => return Err(error("ERR syntax error")),
+                }
+
+                Self::FlushSlot(slot_of(slot)?)
+            }
             ("GETKEYSINSLOT", [slot, count]) => {
                 let slot = slot_of(slot)?;
                 let count =

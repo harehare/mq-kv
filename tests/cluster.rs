@@ -99,6 +99,34 @@ fn slots_outlast_a_restart() {
 }
 
 #[test]
+fn a_slot_is_flushed_and_reports_of_failure_are_counted() {
+    let (mut server, mut client) = start("cluster-flushslot");
+    assert_eq!(client.run("CLUSTER ADDSLOTSRANGE 0 16383"), "+OK");
+    let slot = Slot::of(b"{t}").get();
+    assert_eq!(client.run("MSET {t}a 1 {t}b 2"), "+OK");
+    assert_eq!(client.run("SET other 1"), "+OK");
+
+    let flush = format!("CLUSTER FLUSHSLOT {slot}");
+    assert_eq!(client.run(&format!("{flush} NOW")), "-ERR syntax error");
+    assert!(
+        client
+            .run("CLUSTER FLUSHSLOT 16384")
+            .starts_with("-ERR Invalid")
+    );
+    assert_eq!(client.run(&format!("{flush} ASYNC")), "+OK");
+    assert_eq!(client.run("DBSIZE"), ":1");
+    assert_eq!(client.run("GET other"), "1");
+
+    let me = client.run("CLUSTER MYID");
+    let reports = format!("CLUSTER COUNT-FAILURE-REPORTS {me}");
+    assert_eq!(client.run(&reports), ":0");
+    let unknown = client.run("CLUSTER COUNT-FAILURE-REPORTS nobody");
+    assert!(unknown.starts_with("-ERR Unknown node"), "{unknown}");
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
+#[test]
 fn without_cluster_mode_there_is_no_cluster() {
     let (mut server, mut client) = program(&[]);
     assert_eq!(client.run("CLUSTER KEYSLOT foo"), ":12182");

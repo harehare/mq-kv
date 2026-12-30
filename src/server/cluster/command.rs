@@ -275,6 +275,27 @@ impl Store {
                 let line = |m: &Member| bulk(node_line(cluster, m).trim_end());
                 Reply::Array(cluster.view.replicas(id).map(line).collect())
             }
+            Request::FailureReports(id) => {
+                if view.member(id).is_none() {
+                    return Err(error(format!("ERR Unknown node {id}")));
+                }
+
+                let voters = view.voters().collect();
+                let reports = cluster.health.reports_of(id, &voters, cluster.timeout);
+                int(reports)
+            }
+            Request::FlushSlot(slot) => {
+                if view.me.is_replica() {
+                    return Err(error(
+                        "READONLY You can't write against a read only replica.",
+                    ));
+                }
+
+                let mut slots = Slots::default();
+                slots.set(slot, true);
+                self.drop_slots(&slots);
+                return Ok(Reply::ok());
+            }
             Request::Replicate(id) => cluster.replicate(id, keys)?,
             Request::CountKeys(slot) => int(self.dbs[DbIndex::FIRST].dict.slot_len(slot)),
             Request::GetKeys(slot, count) => {

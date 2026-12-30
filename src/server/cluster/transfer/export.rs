@@ -324,7 +324,7 @@ impl Store {
     }
 
     /// Removes what is kept of `slots`, which are not this server's.
-    pub(super) fn drop_slots(&mut self, slots: &Slots) {
+    pub(in crate::server::cluster) fn drop_slots(&mut self, slots: &Slots) {
         let db = DbIndex::FIRST;
 
         for slot in slots.iter() {

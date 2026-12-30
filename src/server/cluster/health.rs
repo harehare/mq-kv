@@ -123,6 +123,14 @@ impl Health {
             .is_some_and(|since| since.elapsed() > timeout)
     }
 
+    /// How many of the voters have lately said that they cannot reach `id`.
+    pub fn reports_of(&self, id: NodeId, voters: &HashSet<NodeId>, timeout: Duration) -> usize {
+        let others = self.reports.get(&id).into_iter().flatten();
+        others
+            .filter(|(by, at)| voters.contains(by) && at.elapsed() <= timeout * 2)
+            .count()
+    }
+
     /// Works out who has failed, and whether keys can be served.
     pub fn assess(&mut self, view: &View, timeout: Duration) {
         let now = Instant::now();
@@ -139,11 +147,8 @@ impl Health {
             .others
             .keys()
             .filter(|&&id| self.suspects(id, timeout))
-            .filter(|id| {
-                let others = self.reports.get(id).into_iter().flatten();
-                let agreeing = others
-                    .filter(|(by, at)| voters.contains(by) && at.elapsed() <= timeout * 2)
-                    .count();
+            .filter(|&&id| {
+                let agreeing = self.reports_of(id, &voters, timeout);
                 let mine = usize::from(voters.contains(&view.me.id));
                 agreeing + mine >= needed
             })

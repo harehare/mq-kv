@@ -29,8 +29,10 @@ CLUSTER ADDSLOTS slot:integer... # Takes slots to serve.
 CLUSTER ADDSLOTSRANGE (start-slot:integer end-slot:integer)... # Takes ranges of slots to serve.
 CLUSTER BUMPEPOCH # Raises this server's claim over its slots.
 CLUSTER COUNTKEYSINSLOT slot:integer # Counts the keys of a slot.
+CLUSTER COUNT-FAILURE-REPORTS node-id:string # Counts the servers that say one is out of reach.
 CLUSTER DELSLOTS slot:integer... # Gives up slots.
 CLUSTER DELSLOTSRANGE (start-slot:integer end-slot:integer)... # Gives up ranges of slots.
+CLUSTER FLUSHSLOT slot:integer [ASYNC | SYNC] # Deletes the keys of a slot.
 CLUSTER FLUSHSLOTS # Gives up every slot, of an empty server.
 CLUSTER FORGET node-id:string # Drops a server from what this one knows.
 CLUSTER GOSSIP word:string your-ip:string record:string... # What servers of a cluster tell each other.
@@ -126,6 +128,7 @@ COMMANDLOG LEN <SLOW | LARGE-REQUEST | LARGE-REPLY> # Counts the commands in a l
 COMMANDLOG RESET <SLOW | LARGE-REQUEST | LARGE-REPLY> # Empties a log.
 LATENCY # Tells what held up the server.
 LATENCY DOCTOR # Sums up what held up the server, and what to do about it.
+LATENCY GRAPH event:string # Draws the latest delays of one kind.
 LATENCY HELP # Lists the subcommands.
 LATENCY HISTOGRAM [command]... # Tells how many calls of commands took how long.
 LATENCY HISTORY event # Tells the latest delays of one kind.

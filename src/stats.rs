@@ -78,6 +78,73 @@ pub struct Latency {
     pub count: u64,
 }
 
+impl Latency {
+    /// `LATENCY GRAPH`: the samples as columns, oldest first, each with how long
+    /// ago it was written downwards under it. `now` is in seconds.
+    pub fn graph(&self, event: &str, now: u64) -> String {
+        const COLUMNS: usize = 80;
+        const ROWS: u64 = 4;
+        // From the bottom of a row to its top.
+        const SHADES: [char; 3] = ['_', 'o', '#'];
+        const STEPS: u64 = ROWS * SHADES.len() as u64;
+
+        let values = || self.samples.iter().map(|&(_, ms)| ms);
+        let (low, high) = (values().min().unwrap_or(0), values().max().unwrap_or(0));
+        let range = (high - low).max(1);
+        let mut out = format!(
+            "{event} - high {high} ms, low {low} ms (all time high {} ms)\n{}\n",
+            self.max,
+            "-".repeat(COLUMNS)
+        );
+        let samples: Vec<(u64, u64)> = self.samples.iter().copied().collect();
+
+        for (n, chunk) in samples.chunks(COLUMNS).enumerate() {
+            if n > 0 {
+                out.push('\n');
+            }
+
+            for row in 0..ROWS {
+                // Shades below this row.
+                let below = (ROWS - row - 1) * SHADES.len() as u64;
+                out.extend(chunk.iter().map(|&(_, ms)| {
+                    let step = ((ms - low) * STEPS / range).min(STEPS - 1);
+
+                    match step.checked_sub(below) {
+                        None => ' ',
+                        Some(at) => SHADES.get(at as usize).copied().unwrap_or('|'),
+                    }
+                }));
+                out.push('\n');
+            }
+
+            let ages: Vec<Vec<char>> = chunk
+                .iter()
+                .map(|&(at, _)| age(now.saturating_sub(at)).chars().collect())
+                .collect();
+            // Under a blank row.
+            out.push_str(&" ".repeat(chunk.len()));
+            out.push('\n');
+
+            for row in 0..ages.iter().map(Vec::len).max().unwrap_or(0) {
+                out.extend(ages.iter().map(|a| a.get(row).copied().unwrap_or(' ')));
+                out.push('\n');
+            }
+        }
+
+        out
+    }
+}
+
+/// A time gone by, in the largest unit there is one of.
+fn age(seconds: u64) -> String {
+    match seconds {
+        ..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
 /// How fast a counter goes up.
 #[derive(Default)]
 pub struct Rate {
@@ -321,5 +388,25 @@ impl Stats {
         self.errors = 0;
         self.errors_by_code.clear();
         self.per_command.fill_with(Calls::default);
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+
+    /// The drawing is what Valkey 9.2.2 made of the same delays.
+    #[test]
+    fn a_graph_is_drawn_as_valkey_draws_it() {
+        let latency = Latency {
+            samples: [(993, 110), (995, 760), (997, 1310), (999, 410)].into(),
+            max: 1310,
+            ..Default::default()
+        };
+        let rule = "-".repeat(80);
+        let expected = format!(
+            "command - high 1310 ms, low 110 ms (all time high 1310 ms)\n{rule}\n  # \n _| \n ||_\n_|||\n    \n7531\nssss\n"
+        );
+        assert_eq!(latency.graph("command", 1000), expected);
     }
 }

@@ -989,6 +989,7 @@ impl Spec {
                     "DELSLOTS",
                     "DELSLOTSRANGE",
                     "FAILOVER",
+                    "FLUSHSLOT",
                     "FLUSHSLOTS",
                     "FORGET",
                     "GOSSIP",
@@ -1053,9 +1054,11 @@ impl Command {
                 "ADDSLOTSRANGE",
                 "BUMPEPOCH",
                 "COUNTKEYSINSLOT",
+                "COUNT-FAILURE-REPORTS",
                 "DELSLOTS",
                 "DELSLOTSRANGE",
                 "FAILOVER",
+                "FLUSHSLOT",
                 "FLUSHSLOTS",
                 "FORGET",
                 "GETKEYSINSLOT",
@@ -1117,9 +1120,15 @@ impl Command {
                 &["GET", "HELP", "LEN", "RESET"]
             }
             Self::Server(ServerCmd::Hotkeys) => &["GET", "HELP", "RESET"],
-            Self::Server(ServerCmd::Latency) => {
-                &["DOCTOR", "HELP", "HISTOGRAM", "HISTORY", "LATEST", "RESET"]
-            }
+            Self::Server(ServerCmd::Latency) => &[
+                "DOCTOR",
+                "GRAPH",
+                "HELP",
+                "HISTOGRAM",
+                "HISTORY",
+                "LATEST",
+                "RESET",
+            ],
             Self::Server(ServerCmd::Module) => &["HELP", "LIST"],
             Self::PubSub(PubSubCmd::Pubsub) => &[
                 "CHANNELS",

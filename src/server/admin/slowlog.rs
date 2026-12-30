@@ -1,7 +1,7 @@
 //! `SLOWLOG`, `COMMANDLOG` and `LATENCY`.
 
 use super::{Store, bulk, error, subcommand, text};
-use crate::db::Bytes;
+use crate::db::{Bytes, now_ms};
 use crate::resp::Reply;
 use crate::stats::{Entry, LogKind};
 
@@ -134,7 +134,7 @@ impl Store {
         Reply::Map(out)
     }
 
-    /// `LATENCY LATEST | HISTORY event | HISTOGRAM [command...] | DOCTOR | RESET [event...]`
+    /// `LATENCY LATEST | HISTORY event | GRAPH event | HISTOGRAM [command...] | DOCTOR | RESET [event...]`
     pub(super) fn latency(&mut self, args: &[Bytes]) -> Reply {
         let (sub, rest) = subcommand(args);
         let latency = &mut self.stats.latency;
@@ -164,6 +164,14 @@ impl Store {
                 let pair = |&(at, ms)| Reply::Array(vec![Reply::count(at), Reply::count(ms)]);
                 Reply::Array(samples.map(pair).collect())
             }
+            (b"GRAPH", [event]) => {
+                let name = text(event);
+
+                match latency.get(name.as_str()) {
+                    Some(series) => bulk(series.graph(&name, now_ms() / 1000)),
+                    None => error(format!("ERR No samples available for event '{name}'")),
+                }
+            }
             (b"RESET", events) => {
                 let before = latency.len();
 
@@ -179,7 +187,7 @@ impl Store {
 
                 Reply::count(before - latency.len())
             }
-            _ => error("ERR LATENCY takes LATEST, HISTORY, HISTOGRAM, DOCTOR or RESET"),
+            _ => error("ERR LATENCY takes LATEST, HISTORY, GRAPH, HISTOGRAM, DOCTOR or RESET"),
         }
     }
 }
