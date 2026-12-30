@@ -114,11 +114,23 @@ impl Backlog {
     pub fn append(&mut self, commands: &[u8], quiet: bool) {
         let added = commands.len() as u64;
         self.quiet = if quiet { self.quiet + added } else { 0 };
-        self.bytes.extend(commands);
         let last = self.segments.len() - 1;
         self.segments[last].len += added;
+        let excess = (self.bytes.len() + commands.len()).saturating_sub(self.limit);
+        self.cut(excess as u64);
 
-        while self.bytes.len() > self.limit {
+        // What is too old goes before the new comes in, so that there is never
+        // more than the limit to hold.
+        let old = excess.min(self.bytes.len());
+        self.bytes.drain(..old);
+        let commands = &commands[excess - old..];
+        self.make_room(commands.len());
+        self.bytes.extend(commands);
+    }
+
+    /// Takes `excess` bytes off the start of the segments.
+    fn cut(&mut self, mut excess: u64) {
+        while excess > 0 {
             // An emptied one still serves a replica that was at its very end, until
             // the next is cut too.
             if self.segments[0].len == 0 {
@@ -126,12 +138,24 @@ impl Backlog {
                 continue;
             }
 
-            let excess = (self.bytes.len() - self.limit) as u64;
             let oldest = &mut self.segments[0];
             let cut = excess.min(oldest.len);
             oldest.start += cut;
             oldest.len -= cut;
-            self.bytes.drain(..cut as usize);
+            excess -= cut;
+        }
+    }
+
+    /// Grows by doubling, as a `VecDeque` does, but not past the limit.
+    fn make_room(&mut self, more: usize) {
+        let needed = self.bytes.len() + more;
+
+        if needed > self.bytes.capacity() {
+            let doubled = needed.max(2 * self.bytes.capacity()).min(self.limit);
+            self.bytes.reserve_exact(doubled - self.bytes.len());
+        } else if self.bytes.capacity() / 2 > self.limit {
+            // The limit has been lowered.
+            self.bytes.shrink_to(self.limit);
         }
     }
 
@@ -206,6 +230,19 @@ mod tests {
             let out = out.strip_prefix(CONTINUE).unwrap().to_vec();
             (String::from_utf8(out).unwrap(), counted)
         })
+    }
+
+    #[test]
+    fn takes_no_more_memory_than_its_limit() {
+        let mut log = backlog(1, 1, 0, 1000);
+
+        for len in [300, 300, 300, 700, 5, 999, 2500, 1, 640] {
+            log.append(&vec![b'x'; len], false);
+            assert!(log.size() <= 1000, "{}", log.size());
+        }
+
+        assert_eq!(log.len(), 1000);
+        assert_eq!(log.end(), at(5745));
     }
 
     #[test]
