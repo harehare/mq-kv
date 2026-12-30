@@ -308,7 +308,6 @@ fn the_log_is_turned_on_while_running() {
     let policy = client.run("CONFIG GET appendfsync");
     assert_eq!(policy, "[appendfsync always]");
     client.run("INCR after");
-    assert!(client.run("CONFIG SET appendonly no").starts_with("-ERR"));
     client.until("INFO persistence", |info| {
         info.contains("aof_rewrite_in_progress:0")
     });
@@ -358,6 +357,61 @@ fn the_log_is_turned_on_while_running() {
     let (mut child, said, addr) = start_with(&dir, "port 0\nappendonly yes\n");
     let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
     assert_eq!(client.run("DBSIZE"), ":5000");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_log_is_turned_off_while_running() {
+    let dir = common::temp("log-off");
+    let (mut child, said, addr) = start_with(&dir, "port 0\nappendonly yes\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+
+    for n in 0..5000 {
+        client.run(&format!("SET key:{n} {n}"));
+    }
+
+    // With a rewrite going on, which is dropped.
+    client.run("BGREWRITEAOF");
+    client.run("MULTI");
+    client.run("CONFIG SET appendonly no");
+    let refused = client.run("EXEC");
+    assert!(refused.contains("not in a transaction"), "{refused}");
+    assert_eq!(client.run("SET kept 1"), "+OK");
+
+    // Waiting for more replicas than there are, and for the disk.
+    let mut waiting = Client::new(addr.unwrap());
+    waiting.run("SET waited 1");
+    waiting.send("WAITAOF 1 1 0");
+    client.until("INFO clients", |info| info.contains("blocked_clients:1"));
+    assert_eq!(client.run("CONFIG SET appendonly no"), "+OK");
+    assert!(waiting.read().contains("appendonly was turned off"));
+
+    assert_eq!(client.run("CONFIG GET appendonly"), "[appendonly no]");
+    assert!(client.run("INFO persistence").contains("aof_enabled:0"));
+    assert!(!dir.join("appendonly.aof.rewrite").exists());
+    assert_eq!(client.run("SET after 1"), "+OK");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let (mut child, said, addr) = start_with(&dir, "port 0\nappendonly yes\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    assert_eq!(client.run("DBSIZE"), ":5002");
+    assert_eq!(client.run("MGET kept waited after"), "[1 1 $-1]");
+
+    // And on again: what is waited for is in the new log.
+    client.run("CONFIG SET appendonly no");
+    client.run("SET between 1");
+    assert_eq!(client.run("CONFIG SET appendonly yes"), "+OK");
+    assert_eq!(client.run("SET again 1"), "+OK");
+    assert_eq!(client.run("WAITAOF 1 0 0"), "[:1 :0]");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let (mut child, said, addr) = start_with(&dir, "port 0\nappendonly yes\n");
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    assert_eq!(client.run("MGET between again"), "[1 1]");
     child.kill().unwrap();
     child.wait().unwrap();
     std::fs::remove_dir_all(dir).unwrap();

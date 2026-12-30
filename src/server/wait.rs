@@ -301,6 +301,28 @@ impl Store {
         }
     }
 
+    /// There is no log any more: positions in it mean nothing to a later one,
+    /// and whoever waits for it to be on disk would wait for ever.
+    pub(super) fn forget_logged(&mut self) {
+        let mut waiting = Vec::new();
+
+        for (&id, session) in &mut self.sessions {
+            session.written.aof = LogPos::default();
+            let wait = session.blocked.as_ref().and_then(|b| b.wait);
+
+            if wait.is_some_and(|w| w.aof == Some(true)) {
+                waiting.push(id);
+            }
+        }
+
+        for id in waiting {
+            if self.unblock(id).is_some() {
+                let reply = error("ERR WAITAOF cannot wait: appendonly was turned off.");
+                self.blocking.replies.push((id, reply));
+            }
+        }
+    }
+
     /// A server that is no longer the primary has no replicas to wait for, and no
     /// writes that would end a `BLPOP`.
     pub(super) fn abort_waits(&mut self) {

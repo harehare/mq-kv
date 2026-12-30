@@ -382,7 +382,9 @@ fn what_setslot_changed_is_in_the_file_when_it_is_answered() {
     assert_eq!(from.run("CLUSTER ADDSLOTSRANGE 0 16383"), "+OK");
     let (ip, port) = at[1].rsplit_once(':').unwrap();
     assert_eq!(from.run(&format!("CLUSTER MEET {ip} {port}")), "+OK");
-    from.until("CLUSTER INFO", |info| info.contains("cluster_known_nodes:2"));
+    from.until("CLUSTER INFO", |info| {
+        info.contains("cluster_known_nodes:2")
+    });
     let target = to.run("CLUSTER MYID");
     let file = || std::fs::read_to_string(dir.join("0.conf")).unwrap();
 

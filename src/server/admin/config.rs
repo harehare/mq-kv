@@ -688,7 +688,7 @@ impl Store {
             }
             (b"SET", pairs) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
                 let mut changes = Vec::new();
-                let mut log_on = false;
+                let mut log_on = None;
 
                 // All or nothing.
                 for pair in pairs.chunks(2) {
@@ -696,11 +696,11 @@ impl Store {
 
                     // Apart from the rest, as it can fail.
                     if name == "appendonly" {
-                        match text(&pair[1]).to_ascii_lowercase().as_str() {
-                            "yes" => log_on = true,
-                            "no" if self.aof.is_none() => {}
+                        log_on = match text(&pair[1]).to_ascii_lowercase().as_str() {
+                            "yes" => Some(true),
+                            "no" => Some(false),
                             _ => return error("ERR CONFIG SET failed for 'appendonly'"),
-                        }
+                        };
 
                         continue;
                     }
@@ -711,7 +711,13 @@ impl Store {
                     }
                 }
 
-                if log_on && let Err(why) = self.enable_aof() {
+                let switched = match log_on {
+                    Some(true) => self.enable_aof(),
+                    Some(false) => self.disable_aof(),
+                    None => Ok(()),
+                };
+
+                if let Err(why) = switched {
                     return error(format!("ERR CONFIG SET failed for 'appendonly': {why}"));
                 }
 

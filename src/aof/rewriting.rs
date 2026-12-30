@@ -29,6 +29,23 @@ impl Aof {
         self.rewriting.is_some()
     }
 
+    /// Ends the log, whole and on disk, and drops a rewrite that is going on.
+    /// One that was still being started is given up, and what was at its path
+    /// stays as it was.
+    pub fn close(mut self) -> io::Result<()> {
+        let synced = match self.is_starting() {
+            true => Ok(()),
+            false => self.sync(),
+        };
+
+        // Never to be finished, so only in the way.
+        for left in [".rewrite", ".starting"] {
+            let _ = std::fs::remove_file(sibling(&self.path, left));
+        }
+
+        synced
+    }
+
     /// Whether the file has grown enough to be rewritten.
     pub fn wants_rewrite(&self) -> bool {
         let AutoRewrite {

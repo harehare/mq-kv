@@ -102,7 +102,11 @@ between the commands, as for `BGREWRITEAOF`, and the log is there once
 `INFO persistence` says `aof_rewrite_in_progress:0`; until then `WAITAOF` counts nothing as
 on disk, and `SHUTDOWN` waits for it. A file already there is left alone until the new one
 takes its place, and is then kept as `NAME.before-TIME`. It is refused in a transaction, on
-a replica and in a group, and the log cannot be turned off again without a restart.
+a replica and in a group.
+
+`CONFIG SET appendonly no` stops logging. The file keeps what was written until then, a
+rewrite that is going on is dropped, and a `WAITAOF` waiting for the disk gets an error. A
+log that is still being started is given up, leaving what was at its path.
 
 `mq-kv` saves no snapshots, which `valkey-server` does unless told `save ""`. A file that
 neither turns on the log or backups nor says `save ""` starts with a warning that a restart

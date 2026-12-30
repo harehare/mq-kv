@@ -461,6 +461,35 @@ impl Store {
         Ok(())
     }
 
+    /// `CONFIG SET appendonly no`: logs no more. What is logged stays.
+    fn disable_aof(&mut self) -> Result<(), String> {
+        if self.aof.is_none() {
+            return Ok(());
+        }
+
+        if self.in_exec {
+            return Err("not in a transaction".into());
+        }
+
+        if self.group.is_some() || self.is_replica() {
+            return Err("a replica and a group member go on with it".into());
+        }
+
+        // A log that cannot be written is a reason to turn it off, not to go on.
+        self.drain_log();
+        let written = self.commit();
+        let Some(aof) = self.aof.take() else {
+            return Ok(());
+        };
+        if let Err(e) = written.and(aof.close()) {
+            eprintln!("mq-kv: the AOF was turned off with writes not on disk: {e}");
+        }
+
+        self.drop_failed_copies();
+        self.forget_logged();
+        Ok(())
+    }
+
     /// Switches to a rewritten log once it is there. A log that could not be
     /// started is given up.
     fn finish_rewrite(&mut self) -> io::Result<()> {
