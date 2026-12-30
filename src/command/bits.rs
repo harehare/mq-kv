@@ -126,10 +126,12 @@ const SKIP: usize = 64;
 /// How many bits of `bytes` are 1. Counted a word at a time, which the compiler
 /// turns into vector instructions.
 fn all_ones(bytes: &[u8]) -> u64 {
-    let (words, rest) = bytes.as_chunks::<8>();
-    let words = words.iter().map(|w| u64::from_ne_bytes(*w).count_ones());
-    let rest = rest.iter().map(|b| b.count_ones());
-    words.chain(rest).map(u64::from).sum()
+    // Blocks of a fixed size, counted byte by byte, are what the compiler makes
+    // vector instructions of.
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    let in_block = |block: &[u8; 64]| block.iter().map(|b| b.count_ones()).sum::<u32>();
+    let whole: u64 = blocks.iter().map(|b| u64::from(in_block(b))).sum();
+    whole + rest.iter().map(|b| u64::from(b.count_ones())).sum::<u64>()
 }
 
 /// How many bits from `from` up to `to` are 1.
