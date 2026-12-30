@@ -426,6 +426,8 @@ fn a_log_that_cannot_be_started_is_given_up() {
     let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
     assert_eq!(client.run("CONFIG SET appendonly yes"), "+OK");
     client.until("CONFIG GET appendonly", |reply| reply == "[appendonly no]");
+    let info = client.run("INFO persistence");
+    assert!(info.contains("aof_last_bgrewrite_status:err"), "{info}");
     assert_eq!(client.run("SET k 1"), "+OK");
     assert!(!dir.join("appendonly.aof").exists());
     assert!(!dir.join("appendonly.aof.starting").exists());

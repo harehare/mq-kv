@@ -197,11 +197,17 @@ impl Store {
     fn persistence_info(&self) -> String {
         let mut out = format!(
             "loading:0\r\naof_enabled:{}\r\nrdb_last_save_time:{}\r\nrdb_bgsave_in_progress:{}\r\n\
-             rdb_last_bgsave_status:{}\r\n",
+             rdb_last_bgsave_status:{}\r\naof_last_bgrewrite_status:{}\r\n",
             u8::from(self.aof.is_some()),
             self.last_saved() / 1000,
             u8::from(self.backups.is_running()),
             if self.backups.last_failed() {
+                "err"
+            } else {
+                "ok"
+            },
+            // Of the log there is, or of the one that could not be started.
+            if self.log_start_failed || self.aof.as_ref().is_some_and(|a| a.rewrite_failed()) {
                 "err"
             } else {
                 "ok"

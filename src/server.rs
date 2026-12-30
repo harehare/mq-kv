@@ -310,6 +310,8 @@ pub struct Store {
     hold: Option<Offset>,
     /// The write of the node file the reply being made must wait for.
     saving: Option<u64>,
+    /// The log asked for while running could not be started.
+    log_start_failed: bool,
     /// Held replies will never be confirmed.
     abandoned: bool,
     primary: Option<Address>,
@@ -381,6 +383,7 @@ impl Store {
             unsynced: Default::default(),
             hold: None,
             saving: None,
+            log_start_failed: false,
             abandoned: false,
             primary: None,
             upstream: None,
@@ -457,6 +460,7 @@ impl Store {
         }
 
         self.aof = Some(aof);
+        self.log_start_failed = false;
         self.begin_rewrite();
         Ok(())
     }
@@ -501,6 +505,7 @@ impl Store {
         if aof.start_failed() {
             eprintln!("mq-kv: the AOF could not be started, so nothing is logged");
             self.aof = None;
+            self.log_start_failed = true;
             self.drop_failed_copies();
         }
 

@@ -46,6 +46,11 @@ impl Aof {
         synced
     }
 
+    /// Whether the last rewrite could not be finished.
+    pub fn rewrite_failed(&self) -> bool {
+        self.failed_at.is_some()
+    }
+
     /// Whether the file has grown enough to be rewritten.
     pub fn wants_rewrite(&self) -> bool {
         let AutoRewrite {
