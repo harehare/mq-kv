@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mq_kv::command::table::{self, Category, Command, ConnectionCmd, Spec};
 use mq_kv::command::{Log, catalog, run_in, unknown, wrong_arity};
+use mq_kv::resp::BulkLimit;
 use mq_kv::db::{Databases, DbIndex, now_ms};
 use mq_kv::resp::{Args, Reply};
 
@@ -107,6 +108,10 @@ impl Shell {
         // The server does this between commands.
         let now = now_ms();
         self.dbs[self.at].expire_cycle(now, Duration::from_millis(5));
+        // A tab has less to spare than a server.
+        if let Some(longest) = BulkLimit::new(64 * 1024 * 1024) {
+            self.dbs[self.at].max_bulk = longest;
+        }
         let reply = run_in(
             &mut self.dbs,
             self.at,

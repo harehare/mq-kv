@@ -15,6 +15,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use super::copy::COPY_AHEAD;
 use super::{ClientId, Session, Store};
 use crate::db::now_ms;
+use crate::resp::BulkLimit;
 use crate::resp::{self, Args, Reply};
 use crate::transport::Transport;
 
@@ -27,12 +28,40 @@ const TURN: Duration = Duration::from_millis(1);
 const MAX_PENDING_OUTPUT: usize = 256 * 1024 * 1024;
 /// The same, for messages a subscriber did not ask for one by one.
 const MAX_PENDING_MESSAGES: usize = 32 * 1024 * 1024;
+
+/// How far behind a connection may fall on reading before it is dropped.
+#[derive(Debug, Clone, Copy)]
+enum OutputLimit {
+    /// Replies it asked for, or the stream of a replica.
+    Replies,
+    /// Messages of what it subscribed to.
+    Messages,
+}
+
+impl OutputLimit {
+    /// In bytes. A reply or a command in a stream may be as long as an argument,
+    /// which is room it needs on top.
+    fn bytes(self, longest: BulkLimit) -> usize {
+        match self {
+            Self::Replies => MAX_PENDING_OUTPUT + longest.get(),
+            Self::Messages => MAX_PENDING_MESSAGES,
+        }
+    }
+}
 /// Read from a socket at once.
 const CHUNK: usize = 64 * 1024;
 /// Input parsed ahead ends with the command that reaches this many bytes.
 const MAX_AHEAD: usize = 64 * 1024;
 const LARGE_REPLY: usize = 64 * 1024;
-pub(super) const MAX_QUERY_BUFFER: usize = 2 * resp::MAX_BULK;
+/// Input a client may buffer, however low `proto-max-bulk-len` is: commands of
+/// many arguments need it.
+const LEAST_QUERY_BUFFER: usize = 128 * 1024 * 1024;
+
+/// Input a client may buffer, room for a command with an argument as long as
+/// one may be.
+pub(super) fn query_limit(longest: BulkLimit) -> usize {
+    (2 * longest.get()).max(LEAST_QUERY_BUFFER)
+}
 /// Input a client may buffer before authenticating.
 const MAX_UNAUTHENTICATED_BUFFER: usize = 64 * 1024;
 
@@ -69,7 +98,7 @@ struct Connection {
     /// Where else sending must stop, until the node file has been written.
     saving: Option<Saving>,
     /// Unsent output past which the client is dropped.
-    limit: usize,
+    limit: OutputLimit,
     /// Its turn ended before all that it sent was read and run, which no event
     /// tells of again.
     unfinished: bool,
@@ -92,7 +121,7 @@ impl Connection {
             wrote: 0,
             holds: VecDeque::new(),
             saving: None,
-            limit: MAX_PENDING_OUTPUT,
+            limit: OutputLimit::Replies,
             unfinished: false,
             ended: false,
             closing: false,
@@ -175,8 +204,8 @@ impl Connection {
 
     /// Sends what it can of the output. Returns `false` once the connection should
     /// be dropped.
-    fn send(&mut self) -> bool {
-        if self.flush().is_err() || self.unsent() > self.limit {
+    fn send(&mut self, longest: BulkLimit) -> bool {
+        if self.flush().is_err() || self.unsent() > self.limit.bytes(longest) {
             return false;
         }
 
@@ -200,17 +229,18 @@ impl Connection {
         // still in the input.
         let mut ahead = VecDeque::new();
         let batch = store.batch(self.id);
+        let longest = store.config.max_bulk;
 
         while !self.closing && !store.is_blocked(self.id) && !store.is_postponed(self.id) {
             if batch > 1 && ahead.is_empty() && !self.partial.is_open() {
                 ahead.reserve(batch);
-                parse_ahead(&self.input[self.used..], batch, &mut ahead);
+                parse_ahead(&self.input[self.used..], batch, longest, &mut ahead);
                 store.prefetch(self.id, &ahead);
             }
 
             let next = ahead.pop_front().map_or_else(
                 // Cut short or wrong.
-                || self.partial.parse(&self.input[self.used..]),
+                || self.partial.parse(&self.input[self.used..], longest),
                 |command| Ok(Some(command)),
             );
 
@@ -237,7 +267,7 @@ impl Connection {
                         self.answer(store, args)?;
                     }
 
-                    if self.unsent() > self.limit {
+                    if self.unsent() > self.limit.bytes(longest) {
                         self.unfinished = true;
                         break;
                     }
@@ -267,7 +297,7 @@ impl Connection {
             .get(&self.id)
             .is_some_and(|s| s.user.is_some());
         let limit = if authenticated {
-            MAX_QUERY_BUFFER
+            query_limit(store.config.max_bulk)
         } else {
             MAX_UNAUTHENTICATED_BUFFER
         };
@@ -360,11 +390,11 @@ fn is_http(name: &[u8]) -> bool {
 
 /// Parses the next whole commands in `input`, up to `batch`, with the length of
 /// each.
-fn parse_ahead(input: &[u8], batch: usize, ahead: &mut VecDeque<(Args, usize)>) {
+fn parse_ahead(input: &[u8], batch: usize, limit: BulkLimit, ahead: &mut VecDeque<(Args, usize)>) {
     let mut used = 0;
 
     while ahead.len() < batch && used < MAX_AHEAD {
-        let Ok(Some((args, n))) = resp::parse(&input[used..]) else {
+        let Ok(Some((args, n))) = resp::parse_within(&input[used..], limit) else {
             return;
         };
 
@@ -548,7 +578,7 @@ impl Server {
                 continue;
             };
 
-            let keep = connection.send();
+            let keep = connection.send(self.store.config.max_bulk);
             connection.account(&mut self.store);
 
             if !keep {
@@ -570,7 +600,8 @@ impl Server {
     }
 
     /// Adds `data` to a connection's output, dropping it if too far behind.
-    fn push(&mut self, id: ClientId, data: &mut Vec<u8>, limit: Option<usize>) {
+    fn push(&mut self, id: ClientId, data: &mut Vec<u8>, limit: Option<OutputLimit>) {
+        let longest = self.store.config.max_bulk;
         let Some(connection) = self.connections.get_mut(&id.token()) else {
             return;
         };
@@ -580,7 +611,8 @@ impl Server {
         }
 
         connection.output.append(data);
-        let failed = connection.flush().is_err() || connection.unsent() > connection.limit;
+        let failed =
+            connection.flush().is_err() || connection.unsent() > connection.limit.bytes(longest);
         connection.account(&mut self.store);
 
         if failed {
@@ -693,7 +725,7 @@ impl Server {
 
         for (id, mut messages) in self.store.pubsub.take_all() {
             // One that tracks keys also gets replies, which may be larger.
-            let limit = (!self.store.tracking.is_on(id)).then_some(MAX_PENDING_MESSAGES);
+            let limit = (!self.store.tracking.is_on(id)).then_some(OutputLimit::Messages);
             self.push(id, &mut messages, limit);
         }
     }

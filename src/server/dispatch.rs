@@ -617,10 +617,16 @@ impl Store {
             DbIndex::all().for_each(|db| self.dbs[db].due = due);
         }
 
+        // Not of what a primary sends, which was taken once already.
+        if self.running.is_some() {
+            self.dbs[db].max_bulk = self.config.max_bulk;
+        }
+
         self.dbs[db].lookups.counting = spec.counts_lookups(args);
         let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, spec.command, args);
         // What a replica is told to run does not count.
         self.dbs[db].lookups.counting = false;
+        self.dbs[db].max_bulk = Default::default();
 
         if !sends_slots {
             self.spoil_imports_on_flush(spec);

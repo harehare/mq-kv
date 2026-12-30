@@ -23,5 +23,8 @@ times cannot take all the memory. This covers `MGET`, `HMGET`, the random picks,
 1 KiB past the limit are replaced by the error. A transaction holds at most 1 GiB
 of commands.
 
+`proto-max-bulk-len` is 512 MB by default, as in Valkey, and goes from 1 MB to 1 GB.
+A client may buffer twice as much in a command, and no less than 128 MB.
+
 A [cluster](../guide/cluster.md) redirects clients as Valkey does. It has replicas,
 automatic and manual failover, and moving of slots by key or in one step.

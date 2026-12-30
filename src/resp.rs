@@ -4,8 +4,40 @@ use crate::intset::Digits;
 
 const MAX_LINE: usize = 64 * 1024;
 const MAX_ARGS: usize = 1024 * 1024;
-/// Largest argument accepted, in bytes.
-pub const MAX_BULK: usize = 64 * 1024 * 1024;
+/// The longest argument taken, and the longest that a command may make a string.
+///
+/// Clients are held to `proto-max-bulk-len`. What has been taken once, as the
+/// log and the stream of a primary have it, is held to `MAX` alone, so that
+/// lowering the setting loses nothing. That is what `default` gives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BulkLimit(usize);
+
+impl BulkLimit {
+    /// The least the setting goes down to, as in Valkey.
+    pub const MIN: Self = Self(1024 * 1024);
+    /// What clients are held to unless told otherwise, as in Valkey.
+    pub const CLIENT: Self = Self(512 * 1024 * 1024);
+    /// The most there is.
+    pub const MAX: Self = Self(1024 * 1024 * 1024);
+
+    /// A limit of `bytes`, if it is in range.
+    pub fn new(bytes: usize) -> Option<Self> {
+        (Self::MIN.0..=Self::MAX.0)
+            .contains(&bytes)
+            .then_some(Self(bytes))
+    }
+
+    /// In bytes.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for BulkLimit {
+    fn default() -> Self {
+        Self::MAX
+    }
+}
 
 /// A command: its name and arguments.
 pub type Args = Vec<Vec<u8>>;
@@ -75,7 +107,7 @@ fn array(buf: &[u8]) -> Result<Option<(usize, usize)>, ProtocolError> {
 
 /// Reads the argument at `pos`, and where the next one starts. `None` means more
 /// input is needed.
-fn bulk(buf: &[u8], pos: usize) -> Result<Option<(&[u8], usize)>, ProtocolError> {
+fn bulk(buf: &[u8], pos: usize, limit: BulkLimit) -> Result<Option<(&[u8], usize)>, ProtocolError> {
     let Some((head, start)) = line(buf, pos)? else {
         return Ok(None);
     };
@@ -83,7 +115,7 @@ fn bulk(buf: &[u8], pos: usize) -> Result<Option<(&[u8], usize)>, ProtocolError>
         .strip_prefix(b"$")
         .and_then(number)
         .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n <= MAX_BULK)
+        .filter(|&n| n <= limit.get())
         .ok_or(ProtocolError("invalid bulk length"))?;
     let end = start + len;
 
@@ -97,6 +129,11 @@ fn bulk(buf: &[u8], pos: usize) -> Result<Option<(&[u8], usize)>, ProtocolError>
 /// Parses one command from the front of `buf`, returning it and the bytes used.
 /// `None` means more input is needed. An empty command is to be ignored.
 pub fn parse(buf: &[u8]) -> Result<Option<(Args, usize)>, ProtocolError> {
+    parse_within(buf, BulkLimit::MAX)
+}
+
+/// Like `parse`, of what a client sends, with no argument longer than `limit`.
+pub fn parse_within(buf: &[u8], limit: BulkLimit) -> Result<Option<(Args, usize)>, ProtocolError> {
     let Some((count, mut pos)) = array(buf)? else {
         // Inline command, as typed into `nc` or telnet.
         return Ok(line(buf, 0)?.map(|(head, pos)| {
@@ -113,7 +150,7 @@ pub fn parse(buf: &[u8]) -> Result<Option<(Args, usize)>, ProtocolError> {
     let mut args = Vec::with_capacity(count.min(16));
 
     for _ in 0..count {
-        let Some((arg, next)) = bulk(buf, pos)? else {
+        let Some((arg, next)) = bulk(buf, pos, limit)? else {
             return Ok(None);
         };
 
@@ -144,24 +181,28 @@ impl Partial {
 
     /// Like the function `parse`. Until it returns a command, `buf` must be what
     /// it was the last time with more at its end.
-    pub fn parse(&mut self, buf: &[u8]) -> Result<Option<(Args, usize)>, ProtocolError> {
-        if self.is_open() && !self.advance(buf)? {
+    pub fn parse(
+        &mut self,
+        buf: &[u8],
+        limit: BulkLimit,
+    ) -> Result<Option<(Args, usize)>, ProtocolError> {
+        if self.is_open() && !self.advance(buf, limit)? {
             return Ok(None);
         }
 
-        let parsed = parse(buf)?;
+        let parsed = parse_within(buf, limit)?;
 
         if parsed.is_some() {
             *self = Self::default();
         } else {
-            self.advance(buf)?;
+            self.advance(buf, limit)?;
         }
 
         Ok(parsed)
     }
 
     /// Passes over the arguments that are whole. Returns whether all are.
-    fn advance(&mut self, buf: &[u8]) -> Result<bool, ProtocolError> {
+    fn advance(&mut self, buf: &[u8], limit: BulkLimit) -> Result<bool, ProtocolError> {
         if !self.is_open() {
             let Some((count, pos)) = array(buf)? else {
                 return Ok(false);
@@ -170,7 +211,7 @@ impl Partial {
         }
 
         while self.left > 0 {
-            let Some((_, pos)) = bulk(buf, self.pos)? else {
+            let Some((_, pos)) = bulk(buf, self.pos, limit)? else {
                 return Ok(false);
             };
             self.pos = pos;
@@ -370,7 +411,11 @@ mod tests {
 
                 for end in (step..=input.len()).step_by(step) {
                     let expected = parse(&input[..end]);
-                    assert_eq!(partial.parse(&input[..end]), expected, "{end} by {step}");
+                    assert_eq!(
+                        partial.parse(&input[..end], BulkLimit::MAX),
+                        expected,
+                        "{end} by {step}"
+                    );
 
                     if expected != Ok(None) {
                         assert!(expected.is_err() || !partial.is_open());

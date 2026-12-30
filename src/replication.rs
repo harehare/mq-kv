@@ -370,7 +370,7 @@ fn follow(
             }
 
             let Some((args, n)) = partial
-                .parse(&input[used..])
+                .parse(&input[used..], resp::BulkLimit::MAX)
                 .map_err(|e| io::Error::other(e.0))?
             else {
                 break;
@@ -548,7 +548,7 @@ impl Foreign {
             }
 
             let Some((mut args, n)) = partial
-                .parse(&self.input[used..])
+                .parse(&self.input[used..], resp::BulkLimit::MAX)
                 .map_err(|e| io::Error::other(e.0))?
             else {
                 break;

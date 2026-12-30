@@ -14,7 +14,7 @@ use crate::db::{Bytes, Lookups};
 use crate::eviction::{self, LFU_LOG_FACTOR, Policy};
 use crate::glob::matches;
 use crate::resp::{self, Reply};
-use crate::server::event_loop::MAX_QUERY_BUFFER;
+use crate::server::event_loop::query_limit;
 use crate::server::hotkeys::Settings;
 use crate::server::notify;
 use crate::stats::LogKind;
@@ -327,6 +327,14 @@ impl Store {
             ),
             ("timeout", ANY, seconds(c.idle_timeout)),
             (
+                "proto-max-bulk-len",
+                Kind::Number(
+                    resp::BulkLimit::MIN.get() as i128,
+                    resp::BulkLimit::MAX.get() as i128,
+                ),
+                c.max_bulk.get().to_string(),
+            ),
+            (
                 "tcp-keepalive",
                 Kind::Number(0, i32::MAX.into()),
                 seconds(c.tcp_keepalive),
@@ -487,13 +495,15 @@ impl Store {
                 acl_file.map_or(String::new(), |f| f.display().to_string()),
             ),
             ("aof-load-truncated", "yes".into()),
-            ("client-query-buffer-limit", MAX_QUERY_BUFFER.to_string()),
+            (
+                "client-query-buffer-limit",
+                query_limit(self.config.max_bulk).to_string(),
+            ),
             ("daemonize", "no".into()),
             ("io-threads", "1".into()),
             ("lfu-log-factor", LFU_LOG_FACTOR.to_string()),
             ("logfile", String::new()),
             ("maxmemory-clients", "0".into()),
-            ("proto-max-bulk-len", resp::MAX_BULK.to_string()),
             ("replica-ignore-maxmemory", "yes".into()),
             ("replica-priority", "100".into()),
             ("slave-priority", "100".into()),
@@ -608,6 +618,10 @@ impl Store {
             "timeout" => {
                 let n = time(number()?, Duration::from_secs);
                 Box::new(move |s| s.config.idle_timeout = n)
+            }
+            "proto-max-bulk-len" => {
+                let limit = resp::BulkLimit::new(parse_bytes(value)?)?;
+                Box::new(move |s| s.config.max_bulk = limit)
             }
             // Of connections from now on, as in Valkey.
             "tcp-keepalive" => {

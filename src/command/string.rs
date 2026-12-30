@@ -132,7 +132,7 @@ fn setrange(ctx: &mut Context, args: &[Bytes], key: &Bytes, offset: &[u8], patch
 
     let end = offset
         .checked_add(patch.len())
-        .filter(|&end| end <= crate::resp::MAX_BULK)
+        .filter(|&end| end <= ctx.db.max_bulk.get())
         .ok_or(Error::Other(
             "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
         ))?;
@@ -510,9 +510,10 @@ fn add(ctx: &mut Context, args: &[Bytes], key: &Bytes, by: i64) -> Result {
 }
 
 fn append(ctx: &mut Context, args: &[Bytes], key: &Bytes, tail: &[u8]) -> Result {
+    let max_bulk = ctx.db.max_bulk.get();
     let len = match typed!(ctx, key, Str) {
         Some(v) => {
-            if v.len() + tail.len() > crate::resp::MAX_BULK {
+            if v.len() + tail.len() > max_bulk {
                 return Err(Error::Other(
                     "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
                 ));

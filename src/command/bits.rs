@@ -5,29 +5,27 @@
 use super::table::BitCmd;
 use super::{Context, Error, Result, parse_int, range, typed, typed_or_insert};
 use crate::db::{Bytes, Value};
-use crate::resp::{MAX_BULK, Reply};
-
-/// Bits in the longest string there can be.
-const MAX_BITS: u64 = MAX_BULK as u64 * 8;
+use crate::resp::{BulkLimit, Reply};
 
 const BAD_OFFSET: Error = Error::Other("ERR bit offset is not an integer or out of range");
 
-/// Where a bit is, below `MAX_BITS`.
+/// Where a bit is, within the longest string there may be.
 #[derive(Clone, Copy)]
 struct Offset(u64);
 
 impl Offset {
-    fn new(bit: u64) -> std::result::Result<Self, Error> {
-        (bit < MAX_BITS).then_some(Self(bit)).ok_or(BAD_OFFSET)
+    fn new(bit: u64, longest: BulkLimit) -> std::result::Result<Self, Error> {
+        let bits = longest.get() as u64 * 8;
+        (bit < bits).then_some(Self(bit)).ok_or(BAD_OFFSET)
     }
 
-    fn parse(text: &[u8]) -> std::result::Result<Self, Error> {
+    fn parse(text: &[u8], longest: BulkLimit) -> std::result::Result<Self, Error> {
         let bit = parse_int(text).map_err(|_| BAD_OFFSET)?;
-        Self::new(u64::try_from(bit).map_err(|_| BAD_OFFSET)?)
+        Self::new(u64::try_from(bit).map_err(|_| BAD_OFFSET)?, longest)
     }
 
     fn byte(self) -> usize {
-        // Below `MAX_BULK`, so it fits.
+        // Below the limit of a string, so it fits.
         (self.0 / 8) as usize
     }
 
@@ -65,7 +63,7 @@ fn grow(bytes: &mut Vec<u8>, len: usize) {
 }
 
 fn set_bit(ctx: &mut Context, args: &[Bytes], key: &[u8], at: &[u8], bit: &[u8]) -> Result {
-    let at = Offset::parse(at)?;
+    let at = Offset::parse(at, ctx.db.max_bulk)?;
     let bit = parse_bit(bit, "ERR bit is not an integer or out of range")?;
     let value = typed_or_insert!(ctx, key, Str);
     let old = at.read(value);
@@ -403,21 +401,28 @@ impl Operand {
 }
 
 /// The offset of a field: a bit, or `#n` for the n-th of its width.
-fn field_offset(text: &[u8], kind: IntType) -> std::result::Result<Offset, Error> {
+fn field_offset(
+    text: &[u8],
+    kind: IntType,
+    longest: BulkLimit,
+) -> std::result::Result<Offset, Error> {
     let (text, scale) = match text.strip_prefix(b"#") {
         Some(rest) => (rest, u64::from(kind.width)),
         None => (text, 1),
     };
-    let bit = Offset::parse(text)?
+    let bit = Offset::parse(text, longest)?
         .0
         .checked_mul(scale)
         .ok_or(BAD_OFFSET)?;
     // All of it must be within a string.
-    Offset::new(bit + u64::from(kind.width) - 1)?;
-    Offset::new(bit)
+    Offset::new(bit + u64::from(kind.width) - 1, longest)?;
+    Offset::new(bit, longest)
 }
 
-fn parse_fields(mut args: &[Bytes]) -> std::result::Result<Vec<Operand>, Error> {
+fn parse_fields(
+    mut args: &[Bytes],
+    longest: BulkLimit,
+) -> std::result::Result<Vec<Operand>, Error> {
     let mut operands = Vec::new();
     let mut overflow = Overflow::Wrap;
 
@@ -440,7 +445,7 @@ fn parse_fields(mut args: &[Bytes]) -> std::result::Result<Vec<Operand>, Error> 
             return Err(Error::Syntax);
         };
         let kind = IntType::parse(kind)?;
-        let at = field_offset(at, kind)?;
+        let at = field_offset(at, kind, longest)?;
         let (field, rest) = match (word.as_slice(), rest) {
             (b"GET", rest) => (Field::Get, rest),
             (b"SET", [value, rest @ ..]) => (Field::Set(parse_int(value)?, overflow), rest),
@@ -496,7 +501,7 @@ fn fields(
     rest: &[Bytes],
     read_only: bool,
 ) -> Result {
-    let operands = parse_fields(rest)?;
+    let operands = parse_fields(rest, ctx.db.max_bulk)?;
     let needed = operands.iter().map(Operand::needed).max().unwrap_or(0);
 
     if read_only && needed > 0 {
@@ -528,7 +533,7 @@ pub(super) fn execute(ctx: &mut Context, command: BitCmd, args: &[Bytes]) -> Res
     match (command, args) {
         (C::Setbit, [_, key, at, bit]) => set_bit(ctx, args, key, at, bit),
         (C::Getbit, [_, key, at]) => {
-            let at = Offset::parse(at)?;
+            let at = Offset::parse(at, ctx.db.max_bulk)?;
             let bit = typed!(ctx, key, Str).is_some_and(|v| at.read(v));
             Ok(Reply::Int(bit.into()))
         }

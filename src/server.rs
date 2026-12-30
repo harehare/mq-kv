@@ -128,6 +128,8 @@ pub struct Config {
     /// How long a connection may be quiet before its other end is asked whether
     /// it is there; `None` never asks.
     pub tcp_keepalive: Option<Duration>,
+    /// The longest argument a client may send, and string it may make.
+    pub max_bulk: resp::BulkLimit,
     /// How long a client may be idle before it is closed; `None` for ever.
     pub idle_timeout: Option<Duration>,
     /// Keys from which on commands sent together have theirs loaded at once.
@@ -205,6 +207,7 @@ impl Default for Config {
             max_clients: 10_000,
             tracked_keys: NonZeroUsize::new(1_000_000),
             idle_timeout: None,
+            max_bulk: resp::BulkLimit::CLIENT,
             tcp_keepalive: Some(Duration::from_secs(300)),
             prefetch_from: 200_000,
             slower_than: Some(Duration::from_millis(10)),

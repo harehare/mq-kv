@@ -4,7 +4,7 @@
 use super::{Error, Result, parse_int, typed};
 use crate::command::Context;
 use crate::db::Bytes;
-use crate::resp::{MAX_BULK, Reply};
+use crate::resp::{BulkLimit, Reply};
 
 /// What is asked for.
 #[derive(PartialEq)]
@@ -55,11 +55,11 @@ struct Table {
 }
 
 impl Table {
-    fn of(a: &[u8], b: &[u8]) -> std::result::Result<Self, Error> {
+    fn of(a: &[u8], b: &[u8], longest: BulkLimit) -> std::result::Result<Self, Error> {
         let width = b.len() + 1;
         let size = (a.len() + 1)
             .checked_mul(width)
-            .filter(|&n| n <= MAX_BULK / size_of::<u32>())
+            .filter(|&n| n <= longest.get() / size_of::<u32>())
             .ok_or(Error::Other(
                 "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len",
             ))?;
@@ -148,7 +148,7 @@ pub(super) fn execute(ctx: &mut Context, first: &[u8], second: &[u8], rest: &[By
     };
     let (a, b) = (read(first)?, read(second)?);
     let wanted = parse(rest)?;
-    let table = Table::of(&a, &b)?;
+    let table = Table::of(&a, &b, ctx.db.max_bulk)?;
     let length = table.at(a.len(), b.len());
 
     Ok(match wanted {

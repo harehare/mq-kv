@@ -456,7 +456,7 @@ fn settings_that_are_as_they_are_can_be_read() {
         "[replica-read-only yes]"
     );
     let limit = get(&mut client, "proto-max-bulk-len");
-    assert_eq!(limit, "[proto-max-bulk-len 67108864]");
+    assert_eq!(limit, "[proto-max-bulk-len 536870912]");
     assert_eq!(
         get(&mut client, "min-replicas-max-lag"),
         "[min-replicas-max-lag 7]"
@@ -478,12 +478,73 @@ fn settings_that_are_as_they_are_can_be_read() {
     let written = std::fs::read_to_string(dir.join("server.conf")).unwrap();
     assert!(written.contains("min-replicas-to-write 1"), "{written}");
     assert!(!written.contains("min-slaves-to-write"), "{written}");
-    assert!(!written.contains("proto-max-bulk-len"), "{written}");
+    assert!(!written.contains("client-query-buffer-limit"), "{written}");
     let (mut child, said, addr) = start_with(&dir, &written);
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(addr.is_some(), "{said:?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A value longer than a client may send stays once it has been taken: in the
+/// log, and on a replica that would not take it from a client either.
+#[test]
+fn a_long_value_is_taken_up_to_the_limit_and_then_kept() {
+    let dir = common::temp("long-values");
+    let other = common::temp("long-values-replica");
+    let conf = "port 0\nappendonly yes\n";
+    let (mut child, said, addr) = start_with(&dir, conf);
+    let addr = addr.unwrap_or_else(|| panic!("{said:?}"));
+    let mut client = Client::new(addr);
+    let conf = format!(
+        "port 0\nproto-max-bulk-len 1mb\nreplicaof 127.0.0.1 {}\n",
+        addr.port()
+    );
+    let (mut replica_child, said, replica) = start_with(&other, &conf);
+    let mut replica = Client::new(replica.unwrap_or_else(|| panic!("{said:?}")));
+    replica.until("INFO replication", |info| {
+        info.contains("master_link_status:up")
+    });
+
+    // Longer than what was the limit, and than may wait to be sent before.
+    let long = "v".repeat(300 * 1024 * 1024);
+    client.send_args(&["SET", "long", &long]);
+    assert_eq!(client.read(), "+OK");
+    assert_eq!(client.run("STRLEN long"), format!(":{}", long.len()));
+    client.send("GET long");
+    assert_eq!(client.read_bytes().map(|v| v.len()), Some(long.len()));
+    assert_eq!(client.run("APPEND long ab"), format!(":{}", long.len() + 2));
+    let length = format!(":{}", long.len() + 2);
+    replica.until("STRLEN long", |reply| reply == length);
+
+    assert_eq!(client.run("CONFIG SET proto-max-bulk-len 1mb"), "+OK");
+    assert!(client.run("APPEND long c").contains("proto-max-bulk-len"));
+    assert!(
+        client
+            .run("SETRANGE s 1048576 c")
+            .contains("proto-max-bulk-len")
+    );
+    assert!(
+        client
+            .run("SETBIT s 8388608 1")
+            .starts_with("-ERR bit offset")
+    );
+    assert_eq!(client.run("SETBIT s 8388607 1"), ":0");
+    client.write(b"*2\r\n$4\r\nECHO\r\n$1048577\r\n");
+    assert!(client.read().contains("invalid bulk length"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    replica_child.kill().unwrap();
+    replica_child.wait().unwrap();
+
+    let conf = "port 0\nappendonly yes\nproto-max-bulk-len 1mb\n";
+    let (mut child, said, addr) = start_with(&dir, conf);
+    let mut client = Client::new(addr.unwrap_or_else(|| panic!("{said:?}")));
+    assert_eq!(client.run("STRLEN long"), length);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other).unwrap();
 }
 
 #[test]

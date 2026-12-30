@@ -2,6 +2,7 @@
 
 use crate::cluster::Slots;
 use crate::expiry::{Expiries, Place};
+use crate::resp::BulkLimit;
 use crate::slot::Slot;
 use crate::time::UnixMillis;
 use crate::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -105,6 +106,8 @@ pub struct Db {
     pub lookups: Lookups,
     /// Whether what runs now does not count as a use of the keys.
     pub unseen: bool,
+    /// How long what runs now may make a string.
+    pub max_bulk: BulkLimit,
     /// Slots whose keys are still arriving from another server of a cluster.
     /// They are not this one's yet, so they are neither listed nor counted.
     pub incoming: Option<Slots>,

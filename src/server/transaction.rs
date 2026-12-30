@@ -5,6 +5,7 @@
 use std::io;
 
 use super::denials::Origin;
+use super::event_loop::query_limit;
 use super::session::Transaction;
 use super::{ClientId, Store};
 use crate::acl::{Denial, NO_DATABASE, Reason};
@@ -14,10 +15,8 @@ use crate::command::table::{
     self, Command, ConnectionCmd, KeyCmd, MemoryCmd, PubSubCmd, ServerCmd, Spec, TransactionCmd,
 };
 use crate::db::{Bytes, DbIndex, Value, now_ms};
-use crate::resp::{self, Args, Reply};
+use crate::resp::{Args, Reply};
 
-/// The most bytes of commands a transaction holds.
-const MAX_QUEUED: usize = 2 * resp::MAX_BULK;
 /// Replies up to this long are kept however large the others were.
 const SMALL_REPLY: usize = 1024;
 
@@ -151,9 +150,12 @@ impl Store {
             return error("ERR Command not allowed inside a transaction");
         }
 
+        // As much as the input of a client may hold.
+        let longest = query_limit(self.config.max_bulk);
+
         match self.transaction(id) {
             Some(transaction) => {
-                if transaction.push(spec, args, MAX_QUEUED) {
+                if transaction.push(spec, args, longest) {
                     Reply::Simple("QUEUED")
                 } else {
                     transaction.failed = true;
