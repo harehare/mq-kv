@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use super::connection::{Connection, OutputLimit, Ready, TURN};
+use super::io_threads::IoThreads;
 use super::keepalive::keep_alive;
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -38,6 +39,8 @@ struct Server {
     answered_at: Instant,
     /// Connections may be waiting that could not be accepted.
     refused: bool,
+    /// Threads that send, if there is to be more than the one that does the rest.
+    io: Option<IoThreads>,
 }
 
 impl Server {
@@ -173,7 +176,8 @@ impl Server {
                 continue;
             };
 
-            let keep = connection.send(self.store.config.max_bulk);
+            let threads = self.io.as_ref().map(|io| (io, token));
+            let keep = connection.send(self.store.config.max_bulk, threads);
             connection.account(&mut self.store);
 
             if !keep {
@@ -192,6 +196,35 @@ impl Server {
         }
 
         Ok(())
+    }
+
+    /// Sees to the connections whose writes on other threads have ended.
+    fn take_back(&mut self) {
+        let Some(io) = &self.io else {
+            return;
+        };
+
+        for done in io.done() {
+            let Some(connection) = self.connections.get_mut(&done.token) else {
+                continue;
+            };
+
+            if done.failed {
+                let id = connection.id;
+                self.close(id);
+                continue;
+            }
+
+            connection.output.take_back(done.bytes, done.written);
+
+            // Sends what was added meanwhile, and asks the socket again: what it
+            // said of having room may have come while there was nothing to give.
+            if self.answered.is_empty() {
+                self.answered_at = Instant::now();
+            }
+
+            self.answered.push(done.token);
+        }
     }
 
     /// Adds `data` to a connection's output, dropping it if too far behind.
@@ -360,6 +393,11 @@ pub fn run_all(mut listeners: Vec<TcpListener>, mut store: Store) -> io::Result<
         .and_then(|listener| listener.local_addr().ok())
         .map(|addr| addr.port());
     store.set_waker(Waker::new(poll.registry(), WAKER)?);
+    let threads = store.config.io_threads;
+    let io = match &store.waker {
+        Some(waker) => IoThreads::start(threads, waker)?,
+        None => None,
+    };
     let mut server = Server {
         poll,
         chunk: vec![0; CHUNK].into(),
@@ -371,6 +409,7 @@ pub fn run_all(mut listeners: Vec<TcpListener>, mut store: Store) -> io::Result<
         answered: Vec::new(),
         answered_at: Instant::now(),
         refused: false,
+        io,
     };
     let mut last_cron = Instant::now();
 
@@ -407,6 +446,8 @@ pub fn run_all(mut listeners: Vec<TcpListener>, mut store: Store) -> io::Result<
                 token => server.ready(token, event.into())?,
             }
         }
+
+        server.take_back();
 
         for token in unfinished {
             server.ready(token, Ready::Read)?;

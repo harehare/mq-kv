@@ -8,6 +8,8 @@ use crate::position::Offset;
 use crate::resp::BulkLimit;
 use crate::transport::Transport;
 
+/// Fewer bytes are sent sooner than a thread takes them up.
+const LEAST_LENT: usize = 16 * 1024;
 /// A client this far behind on reading replies is dropped.
 const MAX_PENDING_OUTPUT: usize = 256 * 1024 * 1024;
 /// The same, for messages a subscriber did not ask for one by one.
@@ -55,6 +57,9 @@ pub(in crate::server) struct Output {
     bytes: Vec<u8>,
     /// Bytes of `bytes` already written.
     sent: usize,
+    /// Bytes a thread has to write, which go before `bytes`; none are written
+    /// here meanwhile.
+    away: usize,
     /// Bytes written that the statistics have not been told of.
     wrote: usize,
     /// Where sending must stop, until replicas reach an offset.
@@ -77,11 +82,11 @@ impl Output {
     }
 
     pub(in crate::server) fn unsent(&self) -> usize {
-        self.bytes.len() - self.sent
+        self.bytes.len() - self.sent + self.away
     }
 
     pub(in crate::server) fn capacity(&self) -> usize {
-        self.bytes.capacity()
+        self.bytes.capacity() + self.away
     }
 
     pub(in crate::server) fn set_limit(&mut self, limit: OutputLimit) {
@@ -140,8 +145,48 @@ impl Output {
         std::mem::take(&mut self.wrote)
     }
 
+    /// Takes all there is for a thread to write, if there is enough of it and
+    /// nothing has to wait.
+    pub(in crate::server) fn lend(&mut self) -> Option<Vec<u8>> {
+        let ready = self.away == 0 && self.sent == 0 && !self.is_held();
+
+        (ready && self.bytes.len() >= LEAST_LENT).then(|| {
+            self.away = self.bytes.len();
+            std::mem::take(&mut self.bytes)
+        })
+    }
+
+    /// Takes back what was lent, of which `written` bytes are gone.
+    pub(in crate::server) fn take_back(&mut self, mut lent: Vec<u8>, written: usize) {
+        self.away = 0;
+        self.wrote += written;
+        lent.drain(..written);
+
+        if !lent.is_empty() {
+            let left = lent.len();
+            lent.append(&mut self.bytes);
+            self.bytes = lent;
+
+            for hold in &mut self.holds {
+                hold.start += left;
+            }
+
+            if let Some(saving) = &mut self.saving {
+                saving.start += left;
+            }
+        } else if self.bytes.is_empty() && lent.capacity() <= LARGE_BUFFER {
+            // Used again for what comes next.
+            self.bytes = lent;
+        }
+    }
+
     /// Writes what may be sent and the socket takes.
     pub(in crate::server) fn flush(&mut self, stream: &mut Transport) -> io::Result<()> {
+        // What a thread has goes first.
+        if self.away > 0 {
+            return Ok(());
+        }
+
         let replicas = self.holds.front().map(|h| h.start);
         let saving = self.saving.as_ref().map(|s| s.start);
         let end = replicas.into_iter().chain(saving).min();

@@ -72,6 +72,13 @@ fn set<T, U>(field: &mut U, given: Option<T>, value: impl FnOnce(T) -> U) {
     }
 }
 
+/// A number of threads for I/O, more than which would only get in the way.
+#[cfg(feature = "io-threads")]
+fn io_threads(given: &str) -> Result<NonZeroUsize, String> {
+    let number = given.parse().ok().filter(|n: &NonZeroUsize| n.get() <= 64);
+    number.ok_or_else(|| "must be from 1 to 64".into())
+}
+
 // What is left out keeps the value `Config` gives it.
 #[derive(Parser)]
 #[command(
@@ -166,6 +173,10 @@ pub struct Options {
     /// Gather values into less memory while idle
     #[arg(long, value_name = "yes|no", help_heading = "Limits")]
     activedefrag: Option<YesNo>,
+    /// Threads that write replies; commands run on one in any case
+    #[cfg(feature = "io-threads")]
+    #[arg(long, value_name = "N", value_parser = io_threads, help_heading = "Limits")]
+    io_threads: Option<NonZeroUsize>,
     /// Connections at once
     #[arg(long, value_name = "N", help_heading = "Limits")]
     maxclients: Option<usize>,
@@ -594,6 +605,8 @@ impl Options {
         set(&mut config.samples, self.maxmemory_samples, |n| n);
         set(&mut config.defrag, self.activedefrag, bool::from);
         set(&mut config.protected_mode, self.protected_mode, bool::from);
+        #[cfg(feature = "io-threads")]
+        set(&mut config.io_threads, self.io_threads, |n| n);
         set(&mut config.max_clients, self.maxclients, |n| n);
         set(&mut config.idle_timeout, self.timeout, |n| {
             time(n, Duration::from_secs)

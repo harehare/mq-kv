@@ -34,6 +34,10 @@ and **agent memory** that can be searched within a token budget.
 cargo install --path .
 ```
 
+Writing replies on more than one thread is experimental and left out unless asked for. Build with
+`--features io-threads` and start with `--io-threads 4`. Commands still run on one thread, and TLS
+connections are not shared out. Measure before relying on it: with few cores it is slower.
+
 To run it in a container or as a service, see
 [Getting started](docs/books/src/start/index.md).
 

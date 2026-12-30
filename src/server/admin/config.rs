@@ -265,7 +265,7 @@ impl Store {
                 query_limit(self.config.max_bulk).to_string(),
             ),
             ("daemonize", "no".into()),
-            ("io-threads", "1".into()),
+            ("io-threads", self.config.io_threads.to_string()),
             ("lfu-log-factor", LFU_LOG_FACTOR.to_string()),
             ("logfile", String::new()),
             ("maxmemory-clients", "0".into()),

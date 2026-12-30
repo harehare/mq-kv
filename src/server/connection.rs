@@ -6,8 +6,10 @@ mod output;
 use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
+use mio::Token;
 use mio::event::Event;
 
+use super::io_threads::IoThreads;
 use super::{ClientId, Store};
 use crate::position::Offset;
 use crate::resp::{self, Args, BulkLimit, Reply};
@@ -96,9 +98,20 @@ impl Connection {
         Ok(true)
     }
 
-    /// Sends what it can of the output. Returns `false` once the connection should
-    /// be dropped.
-    pub(super) fn send(&mut self, longest: BulkLimit) -> bool {
+    /// Sends what it can of the output, on one of `threads` if it is much.
+    /// Returns `false` once the connection should be dropped.
+    pub(super) fn send(
+        &mut self,
+        longest: BulkLimit,
+        threads: Option<(&IoThreads, Token)>,
+    ) -> bool {
+        if let Some((threads, token)) = threads
+            && let Some(stream) = self.stream.share()
+            && let Some(bytes) = self.output.lend()
+        {
+            threads.write(token, stream, bytes);
+        }
+
         if self.flush().is_err() || self.output.is_over(longest) {
             return false;
         }

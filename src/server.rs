@@ -18,6 +18,8 @@ mod election;
 mod event_loop;
 mod failover;
 pub mod hotkeys;
+#[cfg_attr(not(feature = "io-threads"), path = "server/io_threads_off.rs")]
+mod io_threads;
 mod keepalive;
 mod notify;
 mod pause;
@@ -121,6 +123,9 @@ pub struct Config {
     pub samples: NonZeroUsize,
     /// Set to serve TLS only.
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Threads for I/O, the one that runs commands among them. More than one
+    /// needs the `io-threads` feature.
+    pub io_threads: NonZeroUsize,
     /// Most clients connected at once.
     pub max_clients: usize,
     /// Most keys for which it is remembered who read them, for `CLIENT TRACKING`;
@@ -205,6 +210,7 @@ impl Default for Config {
             defrag_from: Threshold::default(),
             samples: eviction::SAMPLES,
             tls: None,
+            io_threads: NonZeroUsize::MIN,
             max_clients: 10_000,
             tracked_keys: NonZeroUsize::new(1_000_000),
             idle_timeout: None,

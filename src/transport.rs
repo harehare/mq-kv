@@ -94,7 +94,8 @@ pub fn tls_client_config(
 
 /// A client socket, with or without TLS.
 pub struct Transport {
-    stream: TcpStream,
+    /// Shared with a thread while that writes to it.
+    stream: Arc<TcpStream>,
     tls: Option<Box<ServerConnection>>,
 }
 
@@ -105,13 +106,23 @@ impl Transport {
             .map(|config| ServerConnection::new(config.clone()).map(Box::new))
             .transpose()
             .map_err(io::Error::other)?;
+        let stream = Arc::new(stream);
         Ok(Self { stream, tls })
     }
 
     /// Starts watching the socket.
     pub fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
         let interest = Interest::READABLE | Interest::WRITABLE;
-        self.stream.register(registry, token, interest)
+        // It is watched from the start, before anyone shares it.
+        let stream = Arc::get_mut(&mut self.stream)
+            .ok_or_else(|| io::Error::other("the socket is in use"))?;
+        stream.register(registry, token, interest)
+    }
+
+    /// The socket, for another thread to write to. Not with TLS, where what is
+    /// written is made as it goes.
+    pub(crate) fn share(&self) -> Option<Arc<TcpStream>> {
+        self.tls.is_none().then(|| self.stream.clone())
     }
 
     /// Whether bytes are decrypted on the way, so that some may be left when the
@@ -132,7 +143,7 @@ impl Transport {
         };
 
         while tls.wants_write() {
-            match tls.write_tls(&mut self.stream) {
+            match tls.write_tls(&mut &*self.stream) {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -147,7 +158,7 @@ impl Transport {
 impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.tls.is_none() {
-            return self.stream.read(buf);
+            return (&*self.stream).read(buf);
         }
 
         loop {
@@ -164,7 +175,7 @@ impl Read for Transport {
                 other => return other,
             }
 
-            if tls.read_tls(&mut self.stream)? == 0 {
+            if tls.read_tls(&mut &*self.stream)? == 0 {
                 return Ok(0);
             }
 
@@ -180,7 +191,7 @@ impl Read for Transport {
 impl Write for Transport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.tls.is_none() {
-            return self.stream.write(buf);
+            return (&*self.stream).write(buf);
         }
 
         self.pump()?;
