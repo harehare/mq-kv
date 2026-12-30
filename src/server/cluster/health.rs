@@ -370,12 +370,12 @@ impl Store {
             (view.voted, view.current_epoch) = (epoch, epoch);
 
             // A vote that could be forgotten could be given twice.
-            match view.save(&cluster.file) {
+            match cluster.file.write(&view.file_text()) {
                 Ok(()) => {
                     word = "yes";
                     cluster.health.voted_for.insert(primary, Instant::now());
                 }
-                Err(e) => eprintln!("mq-kv: cannot write {}: {e}", cluster.file.display()),
+                Err(e) => super::cannot_write(&cluster.file, &e),
             }
         }
 

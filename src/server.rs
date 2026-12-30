@@ -308,6 +308,8 @@ pub struct Store {
     unsynced: sync::Unsynced,
     /// The offset the reply being made must wait for.
     hold: Option<Offset>,
+    /// The write of the node file the reply being made must wait for.
+    saving: Option<u64>,
     /// Held replies will never be confirmed.
     abandoned: bool,
     primary: Option<Address>,
@@ -378,6 +380,7 @@ impl Store {
             port: None,
             unsynced: Default::default(),
             hold: None,
+            saving: None,
             abandoned: false,
             primary: None,
             upstream: None,

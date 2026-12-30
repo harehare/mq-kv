@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::health::Health;
+use super::migration::Save;
 use super::report::{cluster_info, node_line, nodes, shards, slots};
 use super::request::{Request, Reset, SlotChange};
 use super::{Cluster, bulk, error, int, unknown};
@@ -285,8 +286,10 @@ impl Store {
             Request::SetConfigEpoch(epoch) => cluster.set_config_epoch(epoch)?,
             Request::BumpEpoch => cluster.bump_epoch(),
             Request::SetSlot(slot, state) => {
-                if self.set_slot(slot, state)? {
-                    self.save_cluster();
+                match self.set_slot(slot, state)? {
+                    Save::Now => self.save_cluster(),
+                    Save::BeforeReply => self.save_cluster_behind(),
+                    Save::Later => {}
                 }
 
                 self.redirect_blocked();

@@ -533,6 +533,11 @@ impl View {
 
     /// Writes the file, in place of the old one only once it is whole.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_file(path, &self.file_text())
+    }
+
+    /// What `save` writes.
+    pub(crate) fn file_text(&self) -> String {
         let mut text = format!(
             "epoch {}\nvoted {}\nmyself {}\n",
             self.current_epoch,
@@ -552,12 +557,7 @@ impl View {
             let _ = writeln!(text, "node {}", member.record());
         }
 
-        let mut new = path.as_os_str().to_owned();
-        new.push(".new");
-        let mut file = std::fs::File::create(&new)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(new, path)
+        text
     }
 
     /// Reads what `save` wrote. `None` if there is no such file yet.
@@ -596,6 +596,16 @@ impl View {
         view.settle();
         Ok(Some(view))
     }
+}
+
+/// Puts `text` at `path`, in place of what was there only once it is whole.
+pub(crate) fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let mut file = std::fs::File::create(&new)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(new, path)
 }
 
 #[cfg(test)]

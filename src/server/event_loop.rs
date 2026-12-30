@@ -42,6 +42,12 @@ struct Hold {
     since: u64,
 }
 
+/// Replies from `start` on wait for the write numbered `number`.
+struct Saving {
+    start: usize,
+    number: u64,
+}
+
 struct Connection {
     id: ClientId,
     /// Buffer bytes last reported to the store.
@@ -57,6 +63,8 @@ struct Connection {
     sent: usize,
     /// Where in `output` sending must stop, until replicas reach an offset.
     holds: VecDeque<Hold>,
+    /// Where else sending must stop, until the node file has been written.
+    saving: Option<Saving>,
     /// Unsent output past which the client is dropped.
     limit: usize,
     /// Its turn ended before all that it sent was read and run, which no event
@@ -79,6 +87,7 @@ impl Connection {
             output: Vec::new(),
             sent: 0,
             holds: VecDeque::new(),
+            saving: None,
             limit: MAX_PENDING_OUTPUT,
             unfinished: false,
             ended: false,
@@ -106,6 +115,23 @@ impl Connection {
     /// Lets go of what waited for offsets up to `committed`.
     fn release(&mut self, committed: Offset) {
         while self.holds.pop_front_if(|h| h.offset <= committed).is_some() {}
+    }
+
+    /// Holds back what is in `output` from `start` until the node file has the
+    /// write numbered `number`.
+    fn wait_for_save(&mut self, start: usize, number: u64) {
+        // One hold from the earliest to the newest covers all between them.
+        let start = self.saving.as_ref().map_or(start, |s| s.start);
+        self.saving = Some(Saving { start, number });
+    }
+
+    fn saved(&mut self, number: u64) {
+        self.saving.take_if(|s| s.number <= number);
+    }
+
+    /// Whether some of the replies must not be sent yet.
+    fn is_held(&self) -> bool {
+        !self.holds.is_empty() || self.saving.is_some()
     }
 
     /// Reads and runs what is there, leaving the replies in the output. Returns
@@ -263,6 +289,10 @@ impl Connection {
                 self.hold(before, offset);
             }
 
+            if let Some(number) = store.take_saving() {
+                self.wait_for_save(before, number);
+            }
+
             // Encoding this much is not the next command's time.
             if self.output.len() - before > LARGE_REPLY {
                 store.clock.restart();
@@ -275,7 +305,10 @@ impl Connection {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let end = self.holds.front().map_or(self.output.len(), |h| h.start);
+        let replicas = self.holds.front().map(|h| h.start);
+        let saving = self.saving.as_ref().map(|s| s.start);
+        let end = replicas.into_iter().chain(saving).min();
+        let end = end.unwrap_or(self.output.len());
 
         while self.sent < end {
             match self.stream.write(&self.output[self.sent..end]) {
@@ -293,6 +326,10 @@ impl Connection {
 
             for hold in &mut self.holds {
                 hold.start -= self.sent;
+            }
+
+            if let Some(saving) = &mut self.saving {
+                saving.start -= self.sent;
             }
 
             self.sent = 0;
@@ -503,7 +540,7 @@ impl Server {
                 continue;
             }
 
-            if !connection.holds.is_empty() {
+            if connection.is_held() {
                 self.held.insert(token);
             }
 
@@ -572,11 +609,12 @@ impl Server {
         }
     }
 
-    /// Sends the replies that replicas have caught up with, and closes those
+    /// Sends the replies that replicas or the disk have caught up with, and closes those
     /// that waited too long: whether their writes survive is not known.
     fn release(&mut self) {
         let abandoned = self.store.take_abandoned();
         let committed = self.store.advance_committed();
+        let saved = self.store.saved();
         let mut closing = Vec::new();
 
         self.held.retain(|token| {
@@ -587,7 +625,8 @@ impl Server {
                 connection.release(committed);
             }
 
-            let waiting = !connection.holds.is_empty();
+            connection.saved(saved);
+            let waiting = connection.is_held();
             let given_up = connection
                 .holds
                 .front()

@@ -2,6 +2,7 @@
 //! cluster. What the members are is in `crate::cluster`.
 
 mod command;
+mod file;
 mod gossip;
 mod health;
 mod manual;
@@ -21,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::time::{Duration, Instant};
 
+use self::file::NodeFile;
 use self::gossip::{Answer, Peer};
 use self::health::Health;
 use self::note::Gossip;
@@ -32,11 +34,15 @@ use crate::resp::Reply;
 /// Silent for longer than this, a member counts as out of touch.
 const OUT_OF_TOUCH: Duration = Duration::from_secs(5);
 
+fn cannot_write(file: &NodeFile, e: &io::Error) {
+    eprintln!("mq-kv: cannot write {}: {e}", file.path().display());
+}
+
 /// What makes this server one of a cluster.
 pub(super) struct Cluster {
     pub view: View,
     /// Where it is kept.
-    file: PathBuf,
+    file: NodeFile,
     /// The view differs from the file.
     dirty: bool,
     /// Told to meet and not heard from yet, and since when.
@@ -137,7 +143,7 @@ impl Store {
         let (answer_to, answers) = channel();
         let mut cluster = Cluster {
             view,
-            file,
+            file: NodeFile::new(file),
             dirty: false,
             meeting: HashMap::new(),
             health: Health::default(),
@@ -222,11 +228,45 @@ impl Store {
             return;
         };
 
-        match cluster.view.save(&cluster.file) {
+        match cluster.file.write(&cluster.view.file_text()) {
             Ok(()) => cluster.dirty = false,
             // Tried again in a moment.
-            Err(e) => eprintln!("mq-kv: cannot write {}: {e}", cluster.file.display()),
+            Err(e) => cannot_write(&cluster.file, &e),
         }
+    }
+
+    /// Like `save_cluster`, but only the reply being made waits for it.
+    pub(super) fn save_cluster_behind(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return self.save_cluster();
+        };
+
+        if let Some(cluster) = self.cluster.as_mut().filter(|c| c.dirty) {
+            let text = cluster.view.file_text();
+            self.saving = Some(cluster.file.write_behind(text, waker));
+            cluster.dirty = false;
+        }
+    }
+
+    /// Takes the write of the node file the last reply must wait for.
+    pub(super) fn take_saving(&mut self) -> Option<u64> {
+        self.saving.take()
+    }
+
+    /// The last write of the node file that nothing needs to wait for any more.
+    pub(super) fn saved(&mut self) -> u64 {
+        let Some(cluster) = &mut self.cluster else {
+            return u64::MAX;
+        };
+        // In this order, so that no failure goes with what is counted as done.
+        let done = cluster.file.done();
+
+        if let Some(e) = cluster.file.take_failure() {
+            cannot_write(&cluster.file, &e);
+            cluster.dirty = true;
+        }
+
+        done
     }
 
     /// The `Cluster` section of `INFO`.

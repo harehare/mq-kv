@@ -368,6 +368,41 @@ fn a_replica_takes_over_from_a_primary_that_fails() {
     }
 }
 
+/// The file is written aside, which may hold back a reply and those after it,
+/// but never changes their order.
+#[test]
+fn what_setslot_changed_is_in_the_file_when_it_is_answered() {
+    let dir = temp("cluster-setslot-file");
+    let at: Vec<String> = (0..2).map(|_| common::free_addr().to_string()).collect();
+    let mut servers: Vec<_> = (0..2).map(|n| member(&dir, n, Some(&at[n]))).collect();
+    let [first, second] = &mut servers[..] else {
+        unreachable!();
+    };
+    let (from, to) = (&mut first.1, &mut second.1);
+    assert_eq!(from.run("CLUSTER ADDSLOTSRANGE 0 16383"), "+OK");
+    let (ip, port) = at[1].rsplit_once(':').unwrap();
+    assert_eq!(from.run(&format!("CLUSTER MEET {ip} {port}")), "+OK");
+    from.until("CLUSTER INFO", |info| info.contains("cluster_known_nodes:2"));
+    let target = to.run("CLUSTER MYID");
+    let file = || std::fs::read_to_string(dir.join("0.conf")).unwrap();
+
+    for slot in 0..20 {
+        from.send(&format!("CLUSTER SETSLOT {slot} MIGRATING {target}"));
+        from.send("PING");
+        from.send(&format!("CLUSTER SETSLOT {slot} STABLE"));
+        from.send("ECHO last");
+        assert_eq!(from.read(), "+OK");
+        assert_eq!(from.read(), "+PONG");
+        assert_eq!(from.read(), "+OK");
+        assert_eq!(from.read(), "last");
+
+        let migrating = format!("CLUSTER SETSLOT {slot} MIGRATING {target}");
+        assert_eq!(from.run(&migrating), "+OK");
+        let line = format!("moving {slot}>{target}\n");
+        assert!(file().contains(&line), "not written: {line}");
+    }
+}
+
 #[test]
 fn a_slot_moves_with_its_keys() {
     let dir = temp("cluster-move");

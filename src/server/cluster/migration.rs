@@ -20,6 +20,18 @@ pub(super) enum SlotState {
     Node(NodeId),
 }
 
+/// How soon a change has to be in the node file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Save {
+    /// Before anything else is run.
+    Now,
+    /// Before the reply to the one who asked for it.
+    BeforeReply,
+    /// In a moment: this server only hears that a slot changed hands, which it
+    /// would learn again from the others.
+    Later,
+}
+
 impl Cluster {
     /// Where one whose key is not here is to ask: the server the slot goes to,
     /// or whoever has taken that one's place.
@@ -70,10 +82,8 @@ impl Store {
         Ok(())
     }
 
-    /// `CLUSTER SETSLOT`. Also tells whether the file has to be written before
-    /// the reply: not where this server only hears that a slot changed hands,
-    /// which it would learn again from the others.
-    pub(super) fn set_slot(&mut self, slot: Slot, state: SlotState) -> Result<bool, Reply> {
+    /// `CLUSTER SETSLOT`. Also tells what the change asks of the node file.
+    pub(super) fn set_slot(&mut self, slot: Slot, state: SlotState) -> Result<Save, Reply> {
         let keys = self.dbs[DbIndex::FIRST].dict.slot_len(slot);
         let Some(cluster) = &mut self.cluster else {
             return Err(error("ERR This instance has cluster support disabled"));
@@ -84,7 +94,7 @@ impl Store {
             return Err(error("ERR Please use SETSLOT only with masters."));
         }
 
-        let mut mine = true;
+        let mut save = Save::BeforeReply;
 
         match state {
             SlotState::Stable => {
@@ -122,9 +132,16 @@ impl Store {
                     }
                 }
 
-                mine = id == view.me.id
-                    || view.moving.contains_key(&slot)
-                    || view.served(view.me.id).has(slot);
+                let served = view.served(view.me.id).has(slot);
+
+                // Writes are taken for a slot from the next command on, so
+                // what says that it is this server's has to be there already.
+                if id == view.me.id && !served {
+                    save = Save::Now;
+                } else if id != view.me.id && !view.moving.contains_key(&slot) && !served {
+                    save = Save::Later;
+                }
+
                 view.assign(slot, id);
                 // Told at once, so that the clients are sent to the new owner.
                 cluster.told_at = None;
@@ -132,7 +149,7 @@ impl Store {
         }
 
         cluster.dirty = true;
-        Ok(mine)
+        Ok(save)
     }
 
     /// Sends on those that wait here for a key of a slot another now serves.
