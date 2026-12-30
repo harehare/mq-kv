@@ -261,6 +261,49 @@ impl<V: Trail> Keyspace<V> {
         Some(value)
     }
 
+    /// Goes on with `scan` until about `count` keys have been shown, or enough
+    /// of a sparse table has been looked through, and returns the next cursor.
+    ///
+    /// The slots in use are gone through once, not looked up again for each.
+    pub fn scan_about(&self, cursor: u64, count: usize, mut visit: impl FnMut(&[u8], &V)) -> u64 {
+        let wanted = Slot::wrapping(cursor);
+        let mut slots = self.used.range(wanted..).copied().peekable();
+        let mut inner = if slots.peek() == Some(&wanted) {
+            cursor >> SLOT_BITS
+        } else {
+            0
+        };
+        let mut seen = 0;
+        // Bounds the work on a sparse table.
+        let mut left = count.saturating_mul(10);
+
+        while let Some(slot) = slots.next() {
+            let dict = &self.slots[slot.index()];
+
+            loop {
+                inner = dict.scan(inner, |key, value| {
+                    seen += 1;
+                    visit(key, value);
+                });
+                left = left.saturating_sub(1);
+
+                if inner == 0 {
+                    break;
+                }
+
+                if seen >= count || left == 0 {
+                    return inner << SLOT_BITS | u64::from(slot.get());
+                }
+            }
+
+            if seen >= count || left == 0 {
+                return slots.peek().map_or(0, |next| u64::from(next.get()));
+            }
+        }
+
+        0
+    }
+
     /// Like `Dict::scan`. The low bits of the cursor hold the slot, the rest
     /// that slot's cursor.
     pub fn scan(&self, cursor: u64, visit: impl FnMut(&[u8], &V)) -> u64 {
@@ -325,6 +368,38 @@ mod tests {
     use crate::expiry::Expiries;
     use crate::time::UnixMillis;
     use std::collections::HashMap;
+
+    #[test]
+    fn going_on_from_each_cursor_shows_every_key() {
+        // Slots with one key each, and two that hold many.
+        for (alone, together) in [(0, 0), (1, 0), (300, 0), (50, 500), (0, 2000)] {
+            let mut keys = Keyspace::default();
+
+            for i in 0..alone + together {
+                let tag = if i < alone { i } else { i % 2 };
+                keys.insert(format!("{{{tag}}}{i}").as_bytes(), ());
+            }
+
+            for count in [1, 3, 100, usize::MAX] {
+                let mut shown = std::collections::HashSet::new();
+                let (mut cursor, mut calls) = (0, 0);
+
+                loop {
+                    cursor = keys.scan_about(cursor, count, |key, ()| {
+                        shown.insert(key.to_vec());
+                    });
+                    calls += 1;
+                    assert!(calls <= 100_000);
+
+                    if cursor == 0 {
+                        break;
+                    }
+                }
+
+                assert_eq!(shown.len(), alone + together, "count {count}");
+            }
+        }
+    }
 
     #[test]
     fn each_key_is_as_likely_as_any_other() {

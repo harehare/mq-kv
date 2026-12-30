@@ -200,26 +200,15 @@ fn scan(ctx: &Context, args: &[Bytes]) -> Result {
 
     // About what is asked for, but not on the word of the client alone.
     let mut keys = Vec::with_capacity(count.min(1024));
-    let mut seen = 0;
-
-    // Bounds the work on a sparse table.
-    for _ in 0..count.saturating_mul(10) {
-        cursor = ctx.db.dict.scan(cursor, |k, object| {
-            seen += 1;
-
-            if pattern.is_none_or(|p| glob::matches(p, k))
-                && wanted.is_none_or(|t| object.value.kind() == t)
-                && ctx.db.lists(k)
-                && !ctx.db.is_expired(k, ctx.now)
-            {
-                keys.push(Reply::Bulk(k.to_vec()));
-            }
-        });
-
-        if cursor == 0 || seen >= count {
-            break;
+    cursor = ctx.db.dict.scan_about(cursor, count, |k, object| {
+        if pattern.is_none_or(|p| glob::matches(p, k))
+            && wanted.is_none_or(|t| object.value.kind() == t)
+            && ctx.db.lists(k)
+            && !ctx.db.is_expired(k, ctx.now)
+        {
+            keys.push(Reply::Bulk(k.to_vec()));
         }
-    }
+    });
 
     Ok(Reply::Array(vec![
         Reply::Bulk(cursor.to_string().into_bytes()),
