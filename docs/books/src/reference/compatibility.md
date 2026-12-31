@@ -28,3 +28,17 @@ A client may buffer twice as much in a command, and no less than 128 MB.
 
 A [cluster](../guide/cluster.md) redirects clients as Valkey does. It has replicas,
 automatic and manual failover, and moving of slots by key or in one step.
+
+## Client libraries
+
+`redis-py` 8.2.1, `ioredis` 6.2.0 and `redis-rs` 1.8.6 were tried with RESP2 and RESP3: strings, hashes, pipelines, transactions, Pub/Sub, streams with groups and cluster routing worked, each as far as that library was asked. What did not is whatever runs a Lua script, such as `Lock` of `redis-py`, `defineCommand` of `ioredis` and `Script` of `redis-rs`.
+
+A lock needs no script:
+
+```text
+SET lock:job <token> NX PX 30000         # take it
+SET lock:job <token> IFEQ <token> PX 30000   # keep it longer, if it is still ours
+DELIFEQ lock:job <token>                 # let it go, if it is still ours
+```
+
+`<token>` is a value made for each time the lock is taken.
