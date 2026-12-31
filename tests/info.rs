@@ -80,3 +80,25 @@ fn what_runs_in_a_transaction_is_counted() {
     assert_eq!(client.run("DISCARD"), "+OK");
     assert!(!client.run("INFO commandstats").contains("cmdstat_get:"));
 }
+
+#[test]
+fn clients_tell_their_memory_and_subcommand() {
+    let addr = start(Config::default);
+    let mut client = Client::new(addr);
+    assert_eq!(client.run("CLIENT SETNAME probe"), "+OK");
+    assert_eq!(client.run("MULTI"), "+OK");
+    assert_eq!(client.run("SET k value"), "+QUEUED");
+    let mut other = Client::new(addr);
+    let list = other.run("CLIENT LIST");
+    let line = list.split('\n').find(|l| l.contains("name=probe")).unwrap();
+    let field = |name: &str| {
+        let prefix = format!("{name}=");
+        line.split(' ')
+            .find_map(|f| f.strip_prefix(&prefix))
+            .unwrap()
+    };
+    assert_eq!(field("cmd"), "set");
+    assert!(field("multi-mem").parse::<u64>().unwrap() > 0, "{line}");
+    assert!(field("tot-mem").parse::<u64>().unwrap() > 0, "{line}");
+    assert!(other.run("CLIENT INFO").contains("cmd=client|info "));
+}

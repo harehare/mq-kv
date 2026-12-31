@@ -138,6 +138,12 @@ pub(super) struct Session {
     pub created: u64,
     pub active: u64,
     pub last_command: &'static str,
+    /// The subcommand of it, if it takes one.
+    pub last_subcommand: Option<&'static str>,
+    /// What its output buffer takes, as last reported.
+    pub output_memory: usize,
+    /// What it takes in all, as last reported.
+    pub memory: usize,
     /// `QUIT` was run: close once the replies have been sent.
     pub quit: bool,
     /// Told by `READONLY`, in cluster mode, that a replica may answer reads.
@@ -175,6 +181,9 @@ impl Session {
             created: now,
             active: now,
             last_command: "NULL",
+            last_subcommand: None,
+            output_memory: 0,
+            memory: 0,
             quit: false,
             readonly: false,
             asking: false,

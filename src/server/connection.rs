@@ -126,12 +126,15 @@ impl Connection {
     }
 
     pub(super) fn account(&mut self, store: &mut Store) {
-        let transaction = store
-            .sessions
-            .get(&self.id)
-            .and_then(|s| s.transaction.as_ref());
-        let queued = transaction.map_or(0, |t| t.bytes());
-        let now = self.input.memory() + self.output.capacity() + queued;
+        let output = self.output.capacity();
+        let mut now = self.input.memory() + output;
+
+        if let Some(session) = store.sessions.get_mut(&self.id) {
+            now += session.transaction.as_ref().map_or(0, |t| t.bytes());
+            session.output_memory = output;
+            session.memory = now;
+        }
+
         store.client_bytes = store.client_bytes + now - self.counted;
         self.counted = now;
         let wrote = self.output.take_wrote();

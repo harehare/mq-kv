@@ -91,6 +91,7 @@ impl Store {
 
         if let Some(session) = self.sessions.get_mut(&id) {
             session.last_command = spec.name;
+            session.last_subcommand = spec.subcommand(&args);
             session.active = now;
         }
 

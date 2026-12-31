@@ -54,13 +54,20 @@ impl Store {
             .transaction
             .as_ref()
             .map_or(-1, |t| i64::try_from(t.queued.len()).unwrap_or(i64::MAX));
+        let command = session.last_command.to_lowercase();
+        let command = match session.last_subcommand {
+            Some(sub) => format!("{command}|{}", sub.to_lowercase()),
+            None => command,
+        };
+        let queued_memory = session.transaction.as_ref().map_or(0, |t| t.bytes());
         let redirect = match self.redirection(id) {
             Reply::Int(to) => to,
             _ => -1,
         };
         format!(
             "id={} addr={} laddr={} name={} age={} idle={} flags={} capa={} db={} sub={} psub={} \
-             ssub={} multi={queued} watch={} cmd={} user={} redir={redirect} resp={} \
+             ssub={} multi={queued} watch={} multi-mem={queued_memory} omem={} tot-mem={} cmd={command} \
+             user={} redir={redirect} resp={} \
              lib-name={} lib-ver={}\n",
             id.number(),
             session.addr,
@@ -75,7 +82,8 @@ impl Store {
             session.subscriptions.patterns.len(),
             session.subscriptions.shards.len(),
             session.watch.keys.len(),
-            session.last_command.to_lowercase(),
+            session.output_memory,
+            session.memory,
             session.user.as_deref().unwrap_or("(none)"),
             match session.protocol {
                 Protocol::Resp2 => 2,
