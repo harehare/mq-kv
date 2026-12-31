@@ -44,6 +44,11 @@ pub(super) struct Transaction {
 }
 
 impl Transaction {
+    /// The bytes of the queued arguments.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Queues a command, unless its arguments take the whole past `limit`.
     pub(super) fn push(&mut self, spec: Spec, args: Args, limit: usize) -> bool {
         let bytes = args.iter().map(|a| a.len() + size_of::<Bytes>()).sum();

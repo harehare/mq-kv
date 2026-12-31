@@ -1,4 +1,5 @@
-//! `maxmemory-clients`: a limit on what the buffers of all clients take.
+//! `maxmemory-clients`: a limit on what all clients take, in their buffers and
+//! their queued transactions.
 //!
 //! Each connection has a limit of its own, which many of them together can still
 //! pass. Past this one the largest are closed until the rest fit.
