@@ -4,6 +4,15 @@
 /// The words of a line, none for a blank line or a comment. `None` if a quote is
 /// left open, or does not end its word.
 pub fn words(line: &str) -> Option<Vec<String>> {
+    let words = byte_words(line)?;
+    words
+        .into_iter()
+        .map(|w| String::from_utf8(w).ok())
+        .collect()
+}
+
+/// As `words`, for those that need not be text, as `\xff` in quotes is not.
+pub fn byte_words(line: &str) -> Option<Vec<Vec<u8>>> {
     let mut chars = line.trim().chars().peekable();
     let mut words = Vec::new();
 
@@ -55,7 +64,7 @@ pub fn words(line: &str) -> Option<Vec<String>> {
             word.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
 
-        words.push(String::from_utf8(word).ok()?);
+        words.push(word);
 
         while chars.next_if(|c| c.is_whitespace()).is_some() {}
     }

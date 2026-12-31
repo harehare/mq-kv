@@ -57,8 +57,8 @@ struct Connection {
 }
 
 impl Connection {
-    fn send(&mut self, command: &[&str]) -> io::Result<()> {
-        let args: Vec<Vec<u8>> = command.iter().map(|a| a.as_bytes().to_vec()).collect();
+    fn send(&mut self, command: &[impl AsRef<[u8]>]) -> io::Result<()> {
+        let args: Vec<Vec<u8>> = command.iter().map(|a| a.as_ref().to_vec()).collect();
         let mut out = Vec::new();
         encode_command(&args, &mut out);
         let stream = self.stream.get_mut();
@@ -67,7 +67,7 @@ impl Connection {
     }
 
     /// Sends a command and fails on an error for its reply.
-    fn tell(&mut self, command: &[&str]) -> io::Result<()> {
+    fn tell(&mut self, command: &[impl AsRef<[u8]>]) -> io::Result<()> {
         self.send(command)?;
 
         match read(&mut self.stream)? {
@@ -171,7 +171,7 @@ impl Client {
     }
 
     /// Runs one command, going on to other nodes of a cluster if asked to.
-    pub fn call(&mut self, args: &[&str]) -> io::Result<Value> {
+    pub fn call(&mut self, args: &[impl AsRef<[u8]>]) -> io::Result<Value> {
         // What is queued is on this node, and would be left behind.
         let follow = self.server.follow && !self.queuing;
         let mut reply = self.call_here(args)?;
@@ -205,7 +205,7 @@ impl Client {
     /// Runs one command on the node connected to. After an error of the
     /// connection the next call makes another, as a reply of this one may still
     /// arrive.
-    fn call_here(&mut self, args: &[&str]) -> io::Result<Value> {
+    fn call_here(&mut self, args: &[impl AsRef<[u8]>]) -> io::Result<Value> {
         // The server may have dropped one left idle. Seen before sending, so
         // that no command is sent twice.
         let kept = self
@@ -221,9 +221,10 @@ impl Client {
         };
         connection.send(args)?;
         // In RESP3 these are answered by pushes.
-        let pushes_reply = args
-            .first()
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with("subscribe"));
+        let pushes_reply = args.first().is_some_and(|name| {
+            let name = name.as_ref().to_ascii_lowercase();
+            name.ends_with(b"subscribe")
+        });
         let reply = loop {
             match read(&mut connection.stream)? {
                 push @ Value::Push(_) if !pushes_reply => self.pushed.push(push),
@@ -248,7 +249,12 @@ impl Client {
 
     /// Keeps what the next connection has to be told again, and whether
     /// commands are queued.
-    fn remember(&mut self, args: &[&str], ok: bool) {
+    fn remember(&mut self, args: &[impl AsRef<[u8]>], ok: bool) {
+        // What is kept of them is text.
+        let args: Vec<&str> = args
+            .iter()
+            .map(|a| std::str::from_utf8(a.as_ref()).unwrap_or_default())
+            .collect();
         let is = |name: &str| args.first().is_some_and(|a| a.eq_ignore_ascii_case(name));
 
         // `EXEC` ends it even with an error.
@@ -260,7 +266,7 @@ impl Client {
             return;
         }
 
-        match args {
+        match args.as_slice() {
             [_] if is("MULTI") => self.queuing = true,
             [_, db] if is("SELECT") => self.db = Some((*db).into()),
             [_, login @ ..] if is("AUTH") => {

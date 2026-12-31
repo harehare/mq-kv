@@ -15,8 +15,8 @@ const TEXTS: [&str; 7] = [
     "MEMORY",
 ];
 
-/// Writes the reply to `args`.
-pub fn write(value: &Value, args: &[&str], raw: bool, out: &mut impl Write) -> io::Result<()> {
+/// Writes the reply to the command `name`.
+pub fn write(value: &Value, name: &[u8], raw: bool, out: &mut impl Write) -> io::Result<()> {
     if raw {
         return plain(value, out);
     }
@@ -24,7 +24,10 @@ pub fn write(value: &Value, args: &[&str], raw: bool, out: &mut impl Write) -> i
     match value {
         Value::Verbatim(text) => text_lines(text, out),
         Value::Bulk(text)
-            if text.contains(&b'\n') && TEXTS.iter().any(|t| args[0].eq_ignore_ascii_case(t)) =>
+            if text.contains(&b'\n')
+                && TEXTS
+                    .iter()
+                    .any(|t| name.eq_ignore_ascii_case(t.as_bytes())) =>
         {
             text_lines(text, out)
         }
@@ -169,7 +172,7 @@ mod tests {
 
     fn written(value: &Value, command: &str, raw: bool) -> Vec<u8> {
         let mut out = Vec::new();
-        write(value, &[command], raw, &mut out).unwrap();
+        write(value, command.as_bytes(), raw, &mut out).unwrap();
         out
     }
 

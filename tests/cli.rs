@@ -4,9 +4,11 @@
 
 mod common;
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
-use common::{program, temp};
+use common::{program, serve, temp};
+use mq_kv::server::{Config, Store};
 use mq_kv::slot::Slot;
 
 #[test]
@@ -66,4 +68,28 @@ fn a_cluster_is_followed_with_c() {
         server.kill().unwrap();
         server.wait().unwrap();
     }
+}
+
+#[test]
+fn values_need_not_be_text() {
+    let port = serve(|| Store::new(Config::default())).port().to_string();
+    let cli = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+            .args(["cli", "-p", &port])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    };
+    let value = b"\x00\xff\r\n\"# not text";
+    assert_eq!(cli(&["-x", "SET", "k"], value), b"OK\n");
+    assert_eq!(cli(&["GET", "k"], b""), [&value[..], b"\n"].concat());
+    // Escapes in what is piped in.
+    assert_eq!(cli(&[], br#"SET b "\xff\x00""#), b"OK\n");
+    assert_eq!(cli(&["GET", "b"], b""), b"\xff\x00\n");
 }

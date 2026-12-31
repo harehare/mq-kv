@@ -23,6 +23,7 @@ MQKV_PASSWORD=secret mq-kv cli     # the password is not in the list of processe
 | `--cacert FILE` | The certificate that signed the server's |
 | `--cert FILE`, `--key FILE` | A certificate to show the server, and its key |
 | `--sni NAME` | The name the server's certificate is for, if not the host |
+| `-x` | Read the last argument from standard input |
 | `--raw` | Write replies as they are |
 | `--local` | Start a server of its own |
 | `--aof PATH` | With `--local`, keep the data in this log |
@@ -32,6 +33,15 @@ MQKV_PASSWORD=secret mq-kv cli     # the password is not in the list of processe
 `Tab` completes command names, `↑` / `↓` recall earlier lines and `Ctrl+R` searches them. `help` tells this, and `exit`, `quit` or `Ctrl+D` leave. The prompt tells the database, and `(TX)` while commands are queued by `MULTI`.
 
 Lines are kept in `~/.mq-kv_history`, but for those that may hold a password: `AUTH`, `HELLO`, `MIGRATE`, `ACL SETUSER` and settings of passwords.
+
+## Binary values and files
+
+In quotes, `\xff` is a byte and `\n` a new line, as with `redis-cli`. `-x` takes the last argument from standard input, byte for byte:
+
+```bash
+mq-kv cli -x MD.SET docs:readme < README.md
+mq-kv cli --raw GET image > copy.png   # a line break is added at the end
+```
 
 ## Replies
 

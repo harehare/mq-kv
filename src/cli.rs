@@ -11,7 +11,7 @@ mod format;
 mod local;
 mod repl;
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Parser};
@@ -81,6 +81,9 @@ pub struct Options {
     /// Tells how to use it
     #[arg(long, action = ArgAction::Help)]
     help: Option<bool>,
+    /// Reads the last argument from standard input, as it is
+    #[arg(short = 'x', requires = "command")]
+    from_stdin: bool,
     /// The command and its arguments
     #[arg(
         value_name = "COMMAND",
@@ -145,7 +148,15 @@ fn serve(options: &Options, local: Option<&Local>) -> io::Result<bool> {
     let mut out = io::stdout().lock();
 
     if !options.command.is_empty() {
-        let args: Vec<&str> = options.command.iter().map(String::as_str).collect();
+        let command = options.command.iter();
+        let mut args: Vec<Vec<u8>> = command.map(|a| a.clone().into_bytes()).collect();
+
+        if options.from_stdin {
+            let mut last = Vec::new();
+            io::stdin().lock().read_to_end(&mut last)?;
+            args.push(last);
+        }
+
         return execute(&mut client, &args, raw, &mut out);
     }
 
@@ -166,28 +177,26 @@ fn serve(options: &Options, local: Option<&Local>) -> io::Result<bool> {
 
 /// Runs a line as it was typed or piped in.
 fn run_line(client: &mut Client, line: &str, raw: bool, out: &mut impl Write) -> io::Result<bool> {
-    let Some(words) = config_file::words(line) else {
+    let Some(words) = config_file::byte_words(line) else {
         eprintln!("mq-kv: unbalanced quotes");
         return Ok(false);
     };
-    let args: Vec<&str> = words.iter().map(String::as_str).collect();
-
-    if args.is_empty() {
+    if words.is_empty() {
         return Ok(true);
     }
 
-    execute(client, &args, raw, out)
+    execute(client, &words, raw, out)
 }
 
 /// Runs a command and writes what it replies. False for an error.
 fn execute(
     client: &mut Client,
-    args: &[&str],
+    args: &[Vec<u8>],
     raw: bool,
     out: &mut impl Write,
 ) -> io::Result<bool> {
-    let name = args[0];
-    let is = |other: &str| name.eq_ignore_ascii_case(other);
+    let name = &args[0];
+    let is = |other: &str| name.eq_ignore_ascii_case(other.as_bytes());
 
     let streams = ["SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "MONITOR"]
         .iter()
@@ -199,12 +208,12 @@ fn execute(
     };
 
     for pushed in client.take_pushed() {
-        format::write(&pushed, args, raw, out)?;
+        format::write(&pushed, name, raw, out)?;
     }
 
     loop {
         let ok = !matches!(reply, Value::Error(_));
-        format::write(&reply, args, raw, out)?;
+        format::write(&reply, name, raw, out)?;
         out.flush()?;
 
         if !streams || !ok {
