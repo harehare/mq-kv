@@ -266,7 +266,7 @@ impl Store {
             replica.stream.extend_from_slice(SNAPSHOT_END);
             replica.start = offset;
             replica.copying = None;
-            replica.online_since = now_ms();
+            replica.moved = now_ms();
         }
     }
 

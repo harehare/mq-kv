@@ -256,8 +256,8 @@ struct Replica {
     synced: Option<Offset>,
     /// When it last reported.
     heard: Option<u64>,
-    /// Since when it has had the data and been sent what changes.
-    online_since: u64,
+    /// When it last got the data whole, or took a good part of what waits for it.
+    moved: u64,
     /// When the newest `PING` it has applied was sent.
     confirmed: Option<std::time::Instant>,
     /// Which server of the group it is.

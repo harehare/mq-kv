@@ -119,3 +119,28 @@ fn a_replica_that_stops_answering_is_dropped() {
     // It was sent `PING`s until then.
     assert!(silent.closed());
 }
+
+#[test]
+fn a_replica_that_takes_a_long_value_slowly_is_kept() {
+    let addr = start(|| Config {
+        repl_timeout: Duration::from_secs(2),
+        ..Config::default()
+    });
+    let mut replica = fake_replica(addr);
+    let mut client = Client::new(addr);
+    client.until("INFO replication", |v| v.contains("connected_slaves:1"));
+    let value = "v".repeat(32 * 1024 * 1024);
+    client.send_args(&["SET", "big", &value]);
+    assert_eq!(client.read(), "+OK");
+
+    // Twice the time it may be silent, a part at a time, saying nothing.
+    let started = Instant::now();
+
+    while started.elapsed() < Duration::from_secs(5) {
+        replica.skip(256 * 1024);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let told = client.run("INFO replication");
+    assert!(told.contains("connected_slaves:1"), "{told}");
+}

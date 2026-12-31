@@ -178,6 +178,11 @@ impl Client {
         }
     }
 
+    /// Reads and throws away `bytes`.
+    pub fn skip(&mut self, bytes: usize) {
+        self.0.read_exact(&mut vec![0; bytes]).unwrap();
+    }
+
     /// Whether the server has closed the connection.
     pub fn closed(&mut self) -> bool {
         let mut rest = Vec::new();

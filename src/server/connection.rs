@@ -128,7 +128,9 @@ impl Connection {
         let now = self.input.memory() + self.output.capacity();
         store.client_bytes = store.client_bytes + now - self.counted;
         self.counted = now;
-        store.stats.net_output += self.output.take_wrote() as u64;
+        let wrote = self.output.take_wrote();
+        store.stats.net_output += wrote as u64;
+        store.replica_takes(self.id, wrote);
     }
 
     /// Takes what it was counted for out of the statistics, as it is closed.

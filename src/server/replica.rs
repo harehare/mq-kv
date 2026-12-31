@@ -17,6 +17,9 @@ use crate::db::{Bytes, Databases, DbIndex, now_ms};
 use crate::replication::{Ack, Event, Link, RETRY};
 use crate::resp::{self, Args, Reply};
 
+/// Bytes written at once that show the other side to be taking them.
+const TAKEN: usize = 4096;
+
 /// Batches applied before clients get another turn.
 const BATCHES_PER_TURN: usize = 16;
 
@@ -298,12 +301,26 @@ impl Store {
             acked: None,
             synced: None,
             heard: None,
-            online_since: now_ms(),
+            moved: now_ms(),
             confirmed: None,
             member,
         };
         self.replicas.insert(id, replica);
         None
+    }
+
+    /// Notes that `bytes` more were written to the replica `id`, if it is one.
+    ///
+    /// It reports only once it has a whole command, which for a long value over
+    /// a slow link takes longer than it may be silent. That it takes what is
+    /// sent shows as well that it is there; a `PING` or so, which the socket
+    /// takes without it, does not.
+    pub(super) fn replica_takes(&mut self, id: ClientId, bytes: usize) {
+        if bytes >= TAKEN
+            && let Some(replica) = self.replicas.get_mut(&id)
+        {
+            replica.moved = now_ms();
+        }
     }
 
     /// Drops the replicas that have said nothing for `repl-timeout`. They report
@@ -313,7 +330,7 @@ impl Store {
         let limit = millis(self.config.repl_timeout);
 
         for (&id, replica) in &self.replicas {
-            let last = replica.heard.unwrap_or(0).max(replica.online_since);
+            let last = replica.heard.unwrap_or(0).max(replica.moved);
 
             if replica.copying.is_none() && now.saturating_sub(last) > limit {
                 eprintln!("mq-kv: dropping a replica that does not answer");
