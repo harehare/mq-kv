@@ -2,20 +2,23 @@
 //! piped in, or typed at a prompt.
 //!
 //! It is a client like any other, over the protocol, so it works on a server of
-//! this machine or of another, but not yet over TLS.
+//! this machine or of another.
 
 mod client;
+#[cfg(test)]
+mod client_tls_tests;
 mod format;
 mod local;
 mod repl;
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Parser};
 use mq_kv::config_file;
+use mq_kv::transport::tls_client_config;
 
-use client::{Client, Value};
+use client::{Client, Server, Value};
 use local::Local;
 
 /// Runs commands on a server
@@ -45,11 +48,29 @@ struct Options {
     /// The database
     #[arg(short = 'n', long, value_name = "DB")]
     db: Option<u32>,
+    /// Speaks RESP3
+    #[arg(short = '3')]
+    resp3: bool,
+    /// Connects over TLS
+    #[arg(long, requires = "cacert")]
+    tls: bool,
+    /// The certificate that signed the server's, in PEM
+    #[arg(long, value_name = "FILE", requires = "tls")]
+    cacert: Option<PathBuf>,
+    /// A certificate to show the server, with --key
+    #[arg(long, value_name = "FILE", requires_all = ["tls", "key"])]
+    cert: Option<PathBuf>,
+    /// The key of --cert
+    #[arg(long, value_name = "FILE", requires = "cert")]
+    key: Option<PathBuf>,
+    /// The name the server's certificate is to be for, if not the host
+    #[arg(long, value_name = "NAME", requires = "tls")]
+    sni: Option<String>,
     /// Writes replies as they are, which is done anyway when not to a terminal
     #[arg(long)]
     raw: bool,
     /// Starts a server of its own, which stops on leaving
-    #[arg(long, conflicts_with_all = ["host", "port", "user"])]
+    #[arg(long, conflicts_with_all = ["host", "port", "user", "tls"])]
     local: bool,
     /// The log that the server of --local keeps its data in
     #[arg(long, value_name = "PATH", requires = "local")]
@@ -84,16 +105,37 @@ pub fn run(args: Vec<String>) -> io::Result<bool> {
     result.and_then(|ok| stopped.map(|()| ok))
 }
 
-fn serve(options: &Options, local: Option<&Local>) -> io::Result<bool> {
-    let (addr, login) = match local {
-        Some(local) => (local.addr.clone(), Some(vec![local.password.clone()])),
-        None => {
-            let login = options.pass.clone();
-            let login = login.map(|pass| options.user.clone().into_iter().chain([pass]).collect());
-            (address(&options.host, options.port), login)
+/// The server that the options name.
+fn server(options: &Options, local: Option<&Local>) -> io::Result<Server> {
+    if let Some(local) = local {
+        return Ok(Server {
+            addr: local.addr.clone(),
+            tls: None,
+            login: Some(vec![local.password.clone()]),
+            resp3: options.resp3,
+        });
+    }
+
+    let tls = match &options.cacert {
+        Some(ca) => {
+            let identity: Option<(&Path, &Path)> =
+                options.cert.as_deref().zip(options.key.as_deref());
+            let name = options.sni.as_ref().unwrap_or(&options.host).clone();
+            Some((tls_client_config(ca, identity)?, name))
         }
+        None => None,
     };
-    let mut client = Client::connect(&addr, login)?;
+    let login = options.pass.clone();
+    Ok(Server {
+        addr: address(&options.host, options.port),
+        tls,
+        login: login.map(|pass| options.user.clone().into_iter().chain([pass]).collect()),
+        resp3: options.resp3,
+    })
+}
+
+fn serve(options: &Options, local: Option<&Local>) -> io::Result<bool> {
+    let mut client = Client::connect(server(options, local)?)?;
 
     if let Some(db) = options.db
         && let Value::Error(e) = client.call(&["SELECT", &db.to_string()])?
@@ -159,12 +201,6 @@ fn execute(
     let name = args[0];
     let is = |other: &str| name.eq_ignore_ascii_case(other);
 
-    // Its replies are written another way, which is not read here.
-    if is("HELLO") && args.get(1) == Some(&"3") {
-        eprintln!("mq-kv: only RESP2 is spoken here");
-        return Ok(false);
-    }
-
     let streams = ["SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "MONITOR"]
         .iter()
         .any(|other| is(other));
@@ -173,6 +209,10 @@ fn execute(
         Err(e) if is("SHUTDOWN") && e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
         reply => reply?,
     };
+
+    for pushed in client.take_pushed() {
+        format::write(&pushed, args, raw, out)?;
+    }
 
     loop {
         let ok = !matches!(reply, Value::Error(_));

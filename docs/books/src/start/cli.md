@@ -17,6 +17,11 @@ MQKV_PASSWORD=secret mq-kv cli     # the password is not in the list of processe
 | `-a`, `--pass` | The password, also `MQKV_PASSWORD` |
 | `--user` | The user, with a password |
 | `-n`, `--db` | The database |
+| `-3` | Speak RESP3, as `HELLO 3` does |
+| `--tls` | Connect over TLS, with `--cacert` |
+| `--cacert FILE` | The certificate that signed the server's |
+| `--cert FILE`, `--key FILE` | A certificate to show the server, and its key |
+| `--sni NAME` | The name the server's certificate is for, if not the host |
 | `--raw` | Write replies as they are |
 | `--local` | Start a server of its own |
 | `--aof PATH` | With `--local`, keep the data in this log |
@@ -33,6 +38,13 @@ On a terminal they are shown as `redis-cli` shows them. The text of `INFO`, `MD.
 
 A command given on the command line or piped in that gets an error makes `mq-kv cli` exit with status 1.
 
+## TLS
+
+```bash
+mq-kv cli --tls --cacert ca.pem -h db.example.com -p 6380
+mq-kv cli --tls --cacert ca.pem --cert client.pem --key client.key
+```
+
 ## Without a running server
 
 ```bash
@@ -44,7 +56,7 @@ mq-kv cli --local --aof data.aof   # the data is kept in this log
 
 ## Limits
 
-TLS and RESP3 are not supported: use `valkey-cli` for those. After `SUBSCRIBE` or `MONITOR`, `Ctrl+C` ends the client.
+The certificates of the system are not looked at: `--tls` takes the one that signed the server's in `--cacert`. After `SUBSCRIBE` or `MONITOR`, `Ctrl+C` ends the client.
 
 The client is the `cli` cargo feature, which is on by default:
 

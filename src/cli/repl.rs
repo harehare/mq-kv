@@ -113,7 +113,7 @@ fn completions(names: &[String], typed: &str) -> Vec<String> {
 }
 
 fn command_names(client: &mut Client) -> Vec<String> {
-    let Ok(Value::Array(items)) = client.call(&["COMMAND", "LIST"]) else {
+    let Ok(Value::Array(items) | Value::Set(items)) = client.call(&["COMMAND", "LIST"]) else {
         return Vec::new();
     };
     let mut names: Vec<String> = items
@@ -179,7 +179,7 @@ Type a command of the server, such as `SET name value`. Quote words with spaces.
 /// Reads and runs lines until told to leave.
 pub fn run(client: &mut Client, raw: bool) -> io::Result<()> {
     let paint = Paint::new();
-    welcome(paint, &client.addr);
+    welcome(paint, client.addr());
     let config = Config::builder()
         .completion_type(CompletionType::List)
         .auto_add_history(false)
@@ -202,7 +202,7 @@ pub fn run(client: &mut Client, raw: bool) -> io::Result<()> {
     loop {
         let db = client.db().map(|db| format!("[{db}]")).unwrap_or_default();
         let state = if queuing { "(TX)" } else { "" };
-        let prompt = format!("{}{db}{state}> ", client.addr);
+        let prompt = format!("{}{db}{state}> ", client.addr());
 
         let line = match editor.readline(&prompt) {
             Ok(line) => line,

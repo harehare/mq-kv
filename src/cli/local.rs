@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use mq_kv::aof::{Aof, Fsync};
 use mq_kv::server::{self, Config, Store};
 
-use super::client::{Client, Value};
+use super::client::{Client, Server, Value};
 
 pub struct Local {
     pub addr: String,
@@ -74,15 +74,24 @@ impl Local {
         }
     }
 
+    /// How it is reached.
+    fn server(&self) -> Server {
+        Server {
+            addr: self.addr.clone(),
+            tls: None,
+            login: Some(vec![self.password.clone()]),
+            resp3: false,
+        }
+    }
+
     fn ended(self) -> io::Result<()> {
         self.server.join().map_err(|_| gone())?
     }
 
     /// Stops it once the log is on disk.
     pub fn stop(self) -> io::Result<()> {
-        let login = vec![self.password.clone()];
         // One that stopped already, by `SHUTDOWN`, is not there to be asked.
-        if let Ok(mut client) = Client::connect(&self.addr, Some(login))
+        if let Ok(mut client) = Client::connect(self.server())
             && let Ok(Value::Error(e)) = client.call(&["SHUTDOWN"])
         {
             return Err(io::Error::other(e));
@@ -101,7 +110,7 @@ mod tests {
     use super::*;
 
     fn client(local: &Local) -> Client {
-        Client::connect(&local.addr, Some(vec![local.password.clone()])).unwrap()
+        Client::connect(local.server()).unwrap()
     }
 
     #[test]
@@ -111,7 +120,11 @@ mod tests {
         let path = dir.join("local.aof");
 
         let first = Local::start(Some(path.clone())).unwrap();
-        assert!(Client::connect(&first.addr, None).is_err());
+        let anonymous = Server {
+            login: None,
+            ..first.server()
+        };
+        assert!(Client::connect(anonymous).is_err());
         assert_eq!(
             client(&first).call(&["SET", "k", "v"]).unwrap(),
             Value::Status("OK".into())

@@ -22,14 +22,11 @@ pub fn write(value: &Value, args: &[&str], raw: bool, out: &mut impl Write) -> i
     }
 
     match value {
+        Value::Verbatim(text) => text_lines(text, out),
         Value::Bulk(text)
             if text.contains(&b'\n') && TEXTS.iter().any(|t| args[0].eq_ignore_ascii_case(t)) =>
         {
-            for line in String::from_utf8_lossy(text).lines() {
-                writeln!(out, "{}", harmless(line))?;
-            }
-
-            Ok(())
+            text_lines(text, out)
         }
         _ => {
             for line in lines(value) {
@@ -41,6 +38,15 @@ pub fn write(value: &Value, args: &[&str], raw: bool, out: &mut impl Write) -> i
     }
 }
 
+/// A text for people, line by line.
+fn text_lines(text: &[u8], out: &mut impl Write) -> io::Result<()> {
+    for line in String::from_utf8_lossy(text).lines() {
+        writeln!(out, "{}", harmless(line))?;
+    }
+
+    Ok(())
+}
+
 /// The bytes, one item to a line, for a program to read.
 fn plain(value: &Value, out: &mut impl Write) -> io::Result<()> {
     let bytes: &[u8] = match value {
@@ -48,7 +54,18 @@ fn plain(value: &Value, out: &mut impl Write) -> io::Result<()> {
         Value::Bulk(bytes) => bytes,
         Value::Int(n) => return writeln!(out, "{n}"),
         Value::Null => b"",
-        Value::Array(items) => return items.iter().try_for_each(|item| plain(item, out)),
+        Value::Double(text) | Value::BigNumber(text) => text.as_bytes(),
+        Value::Verbatim(bytes) => bytes,
+        Value::Bool(yes) => return writeln!(out, "{}", u8::from(*yes)),
+        Value::Array(items) | Value::Set(items) | Value::Push(items) => {
+            return items.iter().try_for_each(|item| plain(item, out));
+        }
+        Value::Map(pairs) => {
+            return pairs.iter().try_for_each(|(key, value)| {
+                plain(key, out)?;
+                plain(value, out)
+            });
+        }
     };
     out.write_all(bytes)?;
     out.write_all(b"\n")
@@ -94,30 +111,55 @@ fn quoted(bytes: &[u8]) -> String {
     quoted
 }
 
+/// Items one after another, each behind its number and `mark`.
+fn numbered(items: impl ExactSizeIterator<Item = Vec<String>>, mark: char) -> Vec<String> {
+    let width = items.len().to_string().len();
+    let mut all = Vec::new();
+
+    for (number, item) in (1..).zip(items) {
+        for (at, line) in item.into_iter().enumerate() {
+            if at == 0 {
+                all.push(format!("{number:width$}{mark} {line}"));
+            } else {
+                all.push(format!("{:width$}  {line}", ""));
+            }
+        }
+    }
+
+    all
+}
+
 fn lines(value: &Value) -> Vec<String> {
     match value {
         Value::Status(s) => vec![harmless(s)],
         Value::Error(e) => vec![format!("(error) {}", harmless(e))],
         Value::Int(n) => vec![format!("(integer) {n}")],
-        Value::Bulk(bytes) => vec![quoted(bytes)],
+        Value::Double(n) => vec![format!("(double) {}", harmless(n))],
+        Value::BigNumber(n) => vec![format!("(big number) {}", harmless(n))],
+        Value::Bool(yes) => vec![format!("({yes})")],
+        Value::Bulk(bytes) | Value::Verbatim(bytes) => vec![quoted(bytes)],
         Value::Null => vec!["(nil)".into()],
-        Value::Array(items) if items.is_empty() => vec!["(empty array)".into()],
-        Value::Array(items) => {
-            let width = items.len().to_string().len();
-            let mut all = Vec::new();
-
-            for (number, item) in (1..).zip(items) {
-                for (at, line) in lines(item).into_iter().enumerate() {
-                    if at == 0 {
-                        all.push(format!("{number:width$}) {line}"));
-                    } else {
-                        all.push(format!("{:width$}  {line}", ""));
-                    }
-                }
-            }
-
-            all
+        Value::Array(items) | Value::Set(items) | Value::Push(items) if items.is_empty() => {
+            vec![match value {
+                Value::Set(_) => "(empty set)".into(),
+                _ => "(empty array)".into(),
+            }]
         }
+        Value::Array(items) | Value::Push(items) => numbered(items.iter().map(lines), ')'),
+        Value::Set(items) => numbered(items.iter().map(lines), '~'),
+        Value::Map(pairs) if pairs.is_empty() => vec!["(empty hash)".into()],
+        Value::Map(pairs) => numbered(
+            pairs.iter().map(|(key, value)| {
+                let mut entry = lines(key);
+                let mut value = lines(value).into_iter();
+                let last = entry.pop().unwrap_or_default();
+                let first = value.next().unwrap_or_default();
+                entry.push(format!("{last} => {first}"));
+                entry.extend(value.map(|line| format!("   {line}")));
+                entry
+            }),
+            '#',
+        ),
     }
 }
 
@@ -147,6 +189,22 @@ mod tests {
         assert_eq!(
             String::from_utf8(written(&text, "md.get", false)).unwrap(),
             "# 見出し\n·[31mred\n"
+        );
+    }
+
+    #[test]
+    fn resp3_tells_maps_and_sets_apart() {
+        let bulk = |s: &str| Value::Bulk(s.as_bytes().to_vec());
+        let reply = Value::Map(vec![
+            (
+                bulk("a"),
+                Value::Set(vec![Value::Bool(true), Value::Double("1.5".into())]),
+            ),
+            (bulk("b"), bulk("c")),
+        ]);
+        assert_eq!(
+            String::from_utf8(written(&reply, "HGETALL", false)).unwrap(),
+            "1# \"a\" => 1~ (true)\n      2~ (double) 1.5\n2# \"b\" => \"c\"\n"
         );
     }
 
