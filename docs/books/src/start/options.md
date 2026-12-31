@@ -29,6 +29,7 @@ to mean no TCP at all.)
 | `--activedefrag yes\|no` | Pack data together when much memory lies free between it | `no` |
 | `--maxclients N` | Connections at once | 10000 |
 | `--repl-timeout SECONDS` | A replica that says nothing for this long is dropped; 2 or more | 60 |
+| `--maxmemory-clients SIZE\|N%` | What the buffers of all clients may take together, or that share of `--maxmemory`; the largest are closed past it, but for replicas and after `CLIENT NO-EVICT ON`. Queued transactions are not counted | 0, no limit |
 | `--shutdown-timeout SECONDS` | [How long a stop waits](../guide/replication.md#stopping-a-primary) for replicas that lack writes; 0 does not wait | 10 |
 | `--io-threads N` | Threads that write replies, up to 64. Experimental, and only in a build with `--features io-threads` | 1 |
 | `--timeout SECONDS` | Close idle connections | off |
@@ -92,8 +93,8 @@ name:
 
 - What tunes something `mq-kv` has not got, such as `hz` or `hash-max-listpack-entries`, is
   ignored, and named in a warning at the start.
-- What turns off something `mq-kv` has not got, such as `tls-port 0`, `unixsocket ""` or
-  `maxmemory-clients 0`, is taken. With it turned on the server does not start.
+- What turns off something `mq-kv` has not got, such as `tls-port 0` or `unixsocket ""`,
+  is taken. With it turned on the server does not start.
 - A primary pings every second, so `repl-ping-replica-period` is ignored. `repl-timeout`
   is for the primary alone: a replica gives up after 10 seconds of silence from `mq-kv`, 60
   from Valkey or Redis.

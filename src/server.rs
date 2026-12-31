@@ -7,6 +7,7 @@
 mod admin;
 mod backlog;
 mod blocking;
+mod client_memory;
 mod clock;
 mod cluster;
 mod connection;
@@ -34,6 +35,8 @@ mod term;
 mod tracking;
 mod transaction;
 mod wait;
+
+pub use client_memory::ClientMemory;
 
 use crate::address::Address;
 use crate::position::{HistoryId, Offset};
@@ -135,6 +138,8 @@ pub struct Config {
     /// How long a connection may be quiet before its other end is asked whether
     /// it is there; `None` never asks.
     pub tcp_keepalive: Option<Duration>,
+    /// What the buffers of all clients may take between them.
+    pub client_memory: ClientMemory,
     /// How long a replica may say nothing before it is dropped.
     pub repl_timeout: Duration,
     /// How long a stop waits for replicas that lack writes; `None` not at all.
@@ -223,6 +228,7 @@ impl Default for Config {
             tcp_keepalive: Some(Duration::from_secs(300)),
             shutdown_timeout: Some(Duration::from_secs(10)),
             repl_timeout: Duration::from_secs(60),
+            client_memory: ClientMemory::Unlimited,
             prefetch_from: 200_000,
             slower_than: Some(Duration::from_millis(10)),
             slowlog_max: 128,

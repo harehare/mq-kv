@@ -305,7 +305,7 @@ impl Store {
         let [channels, patterns, shards] = self.pubsub.subscribed();
         format!(
             "total_connections_received:{}\r\nrejected_connections:{}\r\n\
-             total_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\ntotal_error_replies:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
+             total_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\ntotal_error_replies:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\nevicted_clients:{}\r\n\
              keyspace_hits:{}\r\nkeyspace_misses:{}\r\n\
              sync_full:{}\r\nsync_partial_ok:{}\r\ntracking_total_keys:{}\r\n\
              total_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
@@ -319,6 +319,7 @@ impl Store {
             self.stats.errors,
             self.dbs.iter().map(|(_, db)| db.expired).sum::<u64>(),
             self.stats.evicted,
+            self.stats.evicted_clients,
             self.dbs.iter().map(|(_, db)| db.lookups.hits).sum::<u64>(),
             self.dbs
                 .iter()

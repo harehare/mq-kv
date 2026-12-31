@@ -133,6 +133,11 @@ impl Connection {
         store.replica_takes(self.id, wrote);
     }
 
+    /// Bytes its buffers take, as last reported.
+    pub(super) fn counted(&self) -> usize {
+        self.counted
+    }
+
     /// Takes what it was counted for out of the statistics, as it is closed.
     pub(super) fn forget(mut self, store: &mut Store) {
         store.client_bytes -= self.counted;

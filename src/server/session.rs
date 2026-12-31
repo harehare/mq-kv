@@ -126,7 +126,7 @@ pub(super) struct Session {
     pub library_version: String,
     /// It said that it can be sent elsewhere.
     pub redirects: bool,
-    /// `CLIENT NO-EVICT`, which is only shown: none is closed to save memory.
+    /// `CLIENT NO-EVICT`: not closed for `maxmemory-clients`.
     pub spared: bool,
     /// `None` until authenticated.
     pub user: Option<String>,

@@ -187,6 +187,8 @@ pub struct Calls {
 pub struct Stats {
     /// When the server started, in ms.
     pub started: u64,
+    /// Connections closed to save memory.
+    pub evicted_clients: u64,
     /// Connections accepted.
     pub connections: u64,
     /// Connections refused at `maxclients`.

@@ -1,6 +1,7 @@
 //! The loop over the sockets: who is served when, and what goes to whom.
 
 use crate::aof::Fsync;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Write};
 use std::net::IpAddr;
@@ -349,6 +350,33 @@ impl Server {
         }
     }
 
+    /// Closes the largest clients while together they hold more than they may.
+    fn evict_clients(&mut self) {
+        let Some(limit) = self.store.client_memory_passed() else {
+            return;
+        };
+
+        let mut largest: Vec<(usize, ClientId)> = self
+            .connections
+            .values()
+            .filter(|c| c.counted() > 0 && self.store.may_be_evicted(c.id))
+            .map(|c| (c.counted(), c.id))
+            .collect();
+        largest.sort_unstable_by_key(|&(bytes, _)| Reverse(bytes));
+        let mut held: usize = largest.iter().map(|&(bytes, _)| bytes).sum();
+
+        for (bytes, id) in largest {
+            if held <= limit {
+                break;
+            }
+
+            eprintln!("mq-kv: closing a client to save memory");
+            self.store.stats.evicted_clients += 1;
+            self.close(id);
+            held -= bytes;
+        }
+    }
+
     fn close_requested(&mut self) {
         for id in std::mem::take(&mut self.store.doomed) {
             if let Some(connection) = self.connections.get_mut(&id.token()) {
@@ -486,6 +514,7 @@ pub fn run_all(mut listeners: Vec<TcpListener>, mut store: Store) -> io::Result<
 
         server.deliver();
         server.close_requested();
+        server.evict_clients();
         server.store.stop_if_asked();
 
         if server.store.stopping {

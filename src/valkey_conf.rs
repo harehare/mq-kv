@@ -15,7 +15,7 @@ pub enum Verdict {
 }
 
 /// Taken only with a value that means what mq-kv does.
-const AS_HERE: [(&str, &[&str]); 59] = [
+const AS_HERE: [(&str, &[&str]); 58] = [
     ("aof-load-truncated", &["yes"]),
     ("availability-zone", &[""]),
     ("bind-source-addr", &[""]),
@@ -43,7 +43,6 @@ const AS_HERE: [(&str, &[&str]); 59] = [
     ("ignore-warnings", &[""]),
     ("logfile", &[""]),
     ("maxclients-reserved", &["0"]),
-    ("maxmemory-clients", &["0"]),
     ("mptcp", &["no"]),
     ("oom-score-adj", &["no"]),
     ("priority-subnets", &[""]),

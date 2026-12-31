@@ -2,6 +2,7 @@
 //! takes, what it is now and how it changes, so that the compiler sees to it
 //! that none is without one of these.
 
+use crate::server::ClientMemory;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -52,6 +53,7 @@ parameters! {
     ActiveDefragIgnoreBytes => "active-defrag-ignore-bytes",
     ActiveDefragThresholdLower => "active-defrag-threshold-lower",
     Maxclients => "maxclients",
+    MaxmemoryClients => "maxmemory-clients",
     TrackingTableMaxKeys => "tracking-table-max-keys",
     Timeout => "timeout",
     ProtoMaxBulkLen => "proto-max-bulk-len",
@@ -113,7 +115,8 @@ impl Parameter {
             | Self::Port
             | Self::Appendfilename
             | Self::Dir
-            | Self::Requirepass => Kind::Special,
+            | Self::Requirepass
+            | Self::MaxmemoryClients => Kind::Special,
             Self::MaxmemorySamples => Kind::Number(1, 64),
             Self::ActiveDefragIgnoreBytes => Kind::Number(1, MOST),
             Self::ActiveDefragThresholdLower => Kind::Number(0, 1000),
@@ -174,6 +177,7 @@ impl Parameter {
             Self::ActiveDefragIgnoreBytes => c.defrag_from.bytes.to_string(),
             Self::ActiveDefragThresholdLower => c.defrag_from.percent.to_string(),
             Self::Maxclients => c.max_clients.to_string(),
+            Self::MaxmemoryClients => c.client_memory.to_string(),
             Self::TrackingTableMaxKeys => size(c.tracked_keys),
             Self::Timeout => seconds(c.idle_timeout),
             Self::ProtoMaxBulkLen => c.max_bulk.get().to_string(),
@@ -296,6 +300,10 @@ impl Parameter {
                         backlog.limit = bytes;
                     }
                 })
+            }
+            Self::MaxmemoryClients => {
+                let limit = ClientMemory::parse(value)?;
+                Box::new(move |s| s.config.client_memory = limit)
             }
             Self::Maxmemory => {
                 let bytes = parse_bytes(value)?;

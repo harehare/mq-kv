@@ -268,7 +268,6 @@ impl Store {
             ("io-threads", self.config.io_threads.to_string()),
             ("lfu-log-factor", LFU_LOG_FACTOR.to_string()),
             ("logfile", String::new()),
-            ("maxmemory-clients", "0".into()),
             ("replica-ignore-maxmemory", "yes".into()),
             ("replica-priority", "100".into()),
             ("slave-priority", "100".into()),
