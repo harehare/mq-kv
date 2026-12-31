@@ -25,6 +25,13 @@ fn error(message: &str) -> Reply {
     Reply::Error(message.into())
 }
 
+fn not_in_transaction(name: &str) -> Reply {
+    let name = name.to_lowercase();
+    error(&format!(
+        "ERR Command '{name}' not allowed inside a transaction"
+    ))
+}
+
 fn queueable(command: Command) -> bool {
     match command {
         Command::Connection(c) => !matches!(c, ConnectionCmd::Hello | ConnectionCmd::Auth),
@@ -148,7 +155,7 @@ impl Store {
     pub(super) fn queue(&mut self, id: ClientId, spec: Spec, args: Args) -> Reply {
         if !queueable(spec.command) {
             self.fail_transaction(id);
-            return error("ERR Command not allowed inside a transaction");
+            return not_in_transaction(spec.name);
         }
 
         // As much as the input of a client may hold.
@@ -191,7 +198,10 @@ impl Store {
             // As Valkey does, these also abort the transaction.
             TransactionCmd::Multi | TransactionCmd::Watch if open => {
                 self.fail_transaction(id);
-                error("ERR Command not allowed inside a transaction")
+                not_in_transaction(match command {
+                    TransactionCmd::Watch => "watch",
+                    _ => "multi",
+                })
             }
             TransactionCmd::Multi => {
                 if let Some(session) = self.sessions.get_mut(&id) {

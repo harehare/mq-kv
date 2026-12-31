@@ -1378,3 +1378,33 @@ fn events_tell_only_what_changed_in_the_order_it_did() {
     assert_eq!(client.run("EXEC"), "[]");
     assert_eq!(told(&mut client, "ZINCRBY z 0 b"), ["zincr z"]);
 }
+
+#[test]
+fn refusals_read_as_they_do_in_valkey() {
+    let addr = start(Config::default);
+    let mut c = Client::new(addr);
+    assert_eq!(
+        c.run("NOPE a b"),
+        "-ERR unknown command 'NOPE', with args beginning with: 'a' 'b'"
+    );
+    assert_eq!(
+        c.run("SELECT x"),
+        "-ERR value is not an integer or out of range"
+    );
+    assert_eq!(c.run("SELECT 99"), "-ERR DB index is out of range");
+    assert!(
+        c.run("HGETEX h FIELDS 0")
+            .contains("wrong number of arguments")
+    );
+    assert!(c.run("SPOP s -1").ends_with("must be positive"));
+    assert!(c.run("CONFIG SET nope 1").contains("Unknown option"));
+    assert!(
+        c.run("CONFIG SET maxmemory x")
+            .contains("argument 'maxmemory'")
+    );
+    assert_eq!(c.run("MULTI"), "+OK");
+    assert_eq!(
+        c.run("WATCH k"),
+        "-ERR Command 'watch' not allowed inside a transaction"
+    );
+}

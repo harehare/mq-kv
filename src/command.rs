@@ -637,9 +637,27 @@ pub(crate) fn settle(db: &Db, command: Command, args: &mut [Bytes]) {
 }
 
 /// The reply to a command that does not exist.
-pub fn unknown(name: &[u8]) -> Reply {
-    let name = String::from_utf8_lossy(name);
-    Reply::Error(format!("ERR unknown command '{name}'"))
+pub fn unknown(args: &[Bytes]) -> Reply {
+    // As much of each as Valkey tells.
+    const MOST: usize = 128;
+    let text =
+        |a: &[u8], most: usize| String::from_utf8_lossy(&a[..a.len().min(most)]).into_owned();
+    let (name, args) = args
+        .split_first()
+        .map_or_else(Default::default, |(n, rest)| (text(n, MOST), rest));
+    let mut told = String::new();
+
+    for arg in args {
+        if told.len() >= MOST {
+            break;
+        }
+
+        told += &format!("'{}' ", text(arg, MOST - told.len()));
+    }
+
+    Reply::Error(format!(
+        "ERR unknown command '{name}', with args beginning with: {told}"
+    ))
 }
 
 /// The reply to a wrong number of arguments.
@@ -653,7 +671,7 @@ pub fn wrong_arity(spec: &Spec) -> Reply {
 /// Looks up, checks and runs one non-empty command.
 pub fn execute(ctx: &mut Context, args: &[Bytes]) -> Reply {
     match table::lookup(&args[0]) {
-        None => unknown(&args[0]),
+        None => unknown(args),
         Some(spec) if !spec.accepts(args.len()) => wrong_arity(spec),
         Some(spec) => run(ctx, spec.command, args),
     }
@@ -664,7 +682,7 @@ pub fn replay(dbs: &mut Databases, log: &mut Log, logged: &Logged) -> Reply {
     let args = &logged.args;
 
     match table::lookup(&args[0]) {
-        None => unknown(&args[0]),
+        None => unknown(args),
         Some(spec) if !spec.accepts(args.len()) => wrong_arity(spec),
         Some(spec) => {
             let before = LENIENT.replace(true);
@@ -711,7 +729,7 @@ pub fn run(ctx: &mut Context, command: Command, args: &[Bytes]) -> Reply {
 
     result.unwrap_or_else(|e| match e {
         // Named, as when the count is refused before the command is run.
-        Error::Arity => table::lookup(&args[0]).map_or_else(|| unknown(&args[0]), wrong_arity),
+        Error::Arity => table::lookup(&args[0]).map_or_else(|| unknown(args), wrong_arity),
         e => Reply::Error(e.message().into()),
     })
 }

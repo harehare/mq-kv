@@ -35,7 +35,7 @@ fn pipelined_commands() {
         b"PING\r\nSET k v\r\nGET k\r\nSCAN 0 MATCH k*\r\nDEL k x\r\nGET k\r\nDBSIZE\r\nNOPE\r\n",
     )
     .unwrap();
-    expect(&mut c, b"+PONG\r\n+OK\r\n$1\r\nv\r\n*2\r\n$1\r\n0\r\n*1\r\n$1\r\nk\r\n:1\r\n$-1\r\n:0\r\n-ERR unknown command 'NOPE'\r\n");
+    expect(&mut c, b"+PONG\r\n+OK\r\n$1\r\nv\r\n*2\r\n$1\r\n0\r\n*1\r\n$1\r\nk\r\n:1\r\n$-1\r\n:0\r\n-ERR unknown command 'NOPE', with args beginning with: \r\n");
 }
 
 #[test]

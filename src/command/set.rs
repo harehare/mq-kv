@@ -115,7 +115,7 @@ fn pop(ctx: &mut Context, key: &Bytes, count: &[Bytes]) -> Result {
         [] => None,
         [n] => Some(
             usize::try_from(parse_int(n)?)
-                .map_err(|_| Error::Other("ERR value is out of range"))?,
+                .map_err(|_| Error::Other("ERR value is out of range, must be positive"))?,
         ),
         _ => return Err(Error::Syntax),
     };

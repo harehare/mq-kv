@@ -653,7 +653,7 @@ commands! {
         Hpexpiretime = "HPEXPIRETIME": read(-5).fast(),
         Hpersist = "HPERSIST": write(-5).fast(),
         Hsetex = "HSETEX": write(-5).grows().fast(),
-        Hgetex = "HGETEX": write(-4).lookups(CountsLookups::Counted).fast(),
+        Hgetex = "HGETEX": write(-5).lookups(CountsLookups::Counted).fast(),
         Hincrbyfloat = "HINCRBYFLOAT": write(4).grows().fast(),
     }
     List(ListCmd) {

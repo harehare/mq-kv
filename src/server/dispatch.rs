@@ -81,7 +81,7 @@ impl Store {
     pub(super) fn execute(&mut self, id: ClientId, mut args: Args) -> io::Result<Option<Reply>> {
         let Some(spec) = table::classify(&args) else {
             self.fail_transaction(id);
-            let unknown = command::unknown(&args[0]);
+            let unknown = command::unknown(&args);
             self.stats.count_error(&unknown);
             return Ok(Some(unknown));
         };
@@ -669,7 +669,13 @@ impl Store {
 
     /// `SELECT index`
     fn select(&mut self, id: ClientId, args: &[Bytes]) -> Reply {
-        let Some(db) = args.get(1).and_then(|n| DbIndex::parse(n)) else {
+        let index = args.get(1).map(Vec::as_slice).unwrap_or_default();
+
+        if let Err(why) = crate::command::parse_int(index) {
+            return error(why.message());
+        }
+
+        let Some(db) = DbIndex::parse(index) else {
             return error("ERR DB index is out of range");
         };
 

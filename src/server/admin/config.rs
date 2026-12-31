@@ -288,6 +288,22 @@ impl Store {
         Parameter::named(name)?.change(self, value)
     }
 
+    /// Why `CONFIG SET name value` was refused.
+    fn refused_setting(&self, name: &str) -> Reply {
+        let why = match Parameter::named(name) {
+            None => {
+                return error(format!(
+                    "ERR Unknown option or number of arguments for CONFIG SET - '{name}'"
+                ));
+            }
+            Some(p) if p.is_immutable(self) => "can't set immutable config",
+            Some(_) => "the value was not accepted",
+        };
+        error(format!(
+            "ERR CONFIG SET failed (possibly related to argument '{name}') - {why}"
+        ))
+    }
+
     /// `CONFIG`
     pub(super) fn config_command(&mut self, args: &[Bytes]) -> Reply {
         let (sub, rest) = subcommand(args);
@@ -333,7 +349,7 @@ impl Store {
 
                     match self.change(&name, &text(&pair[1])) {
                         Some(change) => changes.push(change),
-                        None => return error(format!("ERR CONFIG SET failed for '{name}'")),
+                        None => return self.refused_setting(&name),
                     }
                 }
 
