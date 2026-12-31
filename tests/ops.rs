@@ -1408,3 +1408,33 @@ fn refusals_read_as_they_do_in_valkey() {
         "-ERR Command 'watch' not allowed inside a transaction"
     );
 }
+
+#[test]
+fn categories_keep_what_they_keep_in_valkey() {
+    let addr = start(Config::default);
+    let mut c = Client::new(addr);
+    let holds = |c: &mut Client, user: &str, command: &str| {
+        c.run(&format!("ACL DRYRUN {user} {command}")) == "+OK"
+    };
+    assert_eq!(c.run("ACL SETUSER nowrite on +@all -@write ~*"), "+OK");
+    assert!(!holds(&mut c, "nowrite", "CLUSTER FLUSHSLOT 1"));
+    assert_eq!(c.run("ACL SETUSER safe on +@all -@dangerous ~*"), "+OK");
+    assert!(!holds(&mut c, "safe", "CLUSTER REPLICAS x"));
+    assert_eq!(c.run("ACL SETUSER conn on +@connection ~*"), "+OK");
+    assert!(!holds(&mut c, "conn", "CLUSTER GETKEYSINSLOT 1 10"));
+    assert!(holds(&mut c, "conn", "CLIENT LIST"));
+    // Without a rule about it either, as it names keys.
+    assert_eq!(c.run("ACL SETUSER one on +get ~mine:*"), "+OK");
+    assert!(!holds(&mut c, "one", "CLUSTER GETKEYSINSLOT 1 10"));
+}
+
+#[test]
+fn a_full_server_lets_groups_be_destroyed() {
+    let addr = start(Config::default);
+    let mut c = Client::new(addr);
+    assert_eq!(c.run("XGROUP CREATE s g $ MKSTREAM"), "+OK");
+    assert_eq!(c.run("CONFIG SET maxmemory 1"), "+OK");
+    assert!(c.run("XGROUP CREATE s h $").starts_with("-OOM"));
+    assert!(c.run("XSETID s 9-9").starts_with("-OOM"));
+    assert_eq!(c.run("XGROUP DESTROY s g"), ":1");
+}

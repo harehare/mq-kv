@@ -223,6 +223,8 @@ pub struct Spec {
     pub grows: bool,
     /// Whether it is in `@dangerous`.
     pub dangerous: bool,
+    /// Whether it deletes keys, though it is one for administrators.
+    pub deletes_keys: bool,
     /// Whether it takes about as long however much a key holds.
     pub fast: bool,
     /// Whether it may wait when it finds nothing, and where it says how long.
@@ -429,6 +431,7 @@ impl Shape {
             channels: self.channels,
             grows: self.grows,
             dangerous: self.dangerous,
+            deletes_keys: false,
             fast: self.fast,
             blocks: self.blocks,
             lookups: self.lookups,
@@ -652,7 +655,7 @@ commands! {
         Hexpiretime = "HEXPIRETIME": read(-5).fast(),
         Hpexpiretime = "HPEXPIRETIME": read(-5).fast(),
         Hpersist = "HPERSIST": write(-5).fast(),
-        Hsetex = "HSETEX": write(-5).grows().fast(),
+        Hsetex = "HSETEX": write(-6).grows().fast(),
         Hgetex = "HGETEX": write(-5).lookups(CountsLookups::Counted).fast(),
         Hincrbyfloat = "HINCRBYFLOAT": write(4).grows().fast(),
     }
@@ -762,7 +765,7 @@ commands! {
         Xdelex = "XDELEX": write(-5).fast(),
         Xackdel = "XACKDEL": write(-6).fast(),
         Xtrim = "XTRIM": write(-4),
-        Xsetid = "XSETID": write(-3).fast(),
+        Xsetid = "XSETID": write(-3).grows().fast(),
         Xcfgset = "XCFGSET": write(-2).fast(),
         Xread = "XREAD": read(-4).keys(Keys::Streams).blocks(Blocks::Option),
         Xgroup = "XGROUP": write(-2).keys(Keys::Second).grows(),
@@ -899,13 +902,20 @@ pub static GROUPS: &[Group] = {
         group("@read", |c| {
             c.category == Category::Read && !c.command.is_watch()
         }),
-        group("@write", |c| c.category == Category::Write),
+        group("@write", |c| {
+            c.category == Category::Write || c.deletes_keys
+        }),
         group("@admin", |c| {
             let info = matches!(c.command, Command::Server(ServerCmd::Info));
             c.category == Category::Admin && !info
         }),
         group("@pubsub", |c| c.category == Category::PubSub),
-        group("@connection", |c| c.category == Category::Connection),
+        // As in Valkey: all that `CLIENT` does, and nothing of `CLUSTER`.
+        group("@connection", |c| {
+            let client = matches!(c.command, Command::Server(ServerCmd::Client));
+            let cluster = matches!(c.command, Command::Connection(ConnectionCmd::Cluster));
+            client || c.category == Category::Connection && !cluster
+        }),
         group("@dangerous", |c| c.dangerous),
         group("@fast", |c| c.fast),
         group("@slow", |c| !c.fast),
@@ -917,10 +927,11 @@ pub static GROUPS: &[Group] = {
             waits || c.blocks.is_some()
         }),
         group("@keyspace", |c| {
-            matches!(
+            let keys = matches!(
                 c.command,
                 Command::Keys(_) | Command::Inspect(InspectCmd::Object)
-            )
+            );
+            keys || c.deletes_keys
         }),
         group("@string", |c| matches!(c.command, Command::String(_))),
         group("@hash", |c| matches!(c.command, Command::Hash(_))),
@@ -992,9 +1003,13 @@ impl Spec {
                     "FLUSHSLOT",
                     "FLUSHSLOTS",
                     "FORGET",
+                    // It names keys, whatever the patterns of the user.
+                    "GETKEYSINSLOT",
                     "GOSSIP",
                     "MEET",
                     "MFSTART",
+                    "REPLICAS",
+                    "COUNT-FAILURE-REPORTS",
                     "MIGRATESLOTS",
                     "CANCELSLOTMIGRATIONS",
                     "GETSLOTMIGRATIONS",
@@ -1012,6 +1027,11 @@ impl Spec {
             {
                 spec.category = Category::Admin;
                 spec.dangerous = true;
+                spec.deletes_keys = is("FLUSHSLOT") || is("FLUSHSLOTS");
+            }
+            // Making and filling a group takes memory; the rest frees it.
+            Command::Stream(StreamCmd::Xgroup) if !(is("CREATE") || is("CREATECONSUMER")) => {
+                spec.grows = false;
             }
             Command::Server(ServerCmd::Acl) if is("WHOAMI") => {
                 spec.category = Category::Connection;
