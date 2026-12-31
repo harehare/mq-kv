@@ -28,7 +28,7 @@ It connects as any client does, so ACL rules apply to it. TLS is not supported y
 
 Keys are listed with `SCAN`, 500 at a time, and more as you move past the last one. A `+` after the count says that there are more. Of a collection the first 200 items are shown (of a stream the newest), of a string the first 64 KiB, and of an agent memory the notes with IDs up to 200.
 
-Looking does not count as using a key: the connection says `CLIENT NO-TOUCH ON`. Commands that reply more than once, such as `SUBSCRIBE` and `MONITOR`, are refused.
+Looking does not count as using a key: the connection says `CLIENT NO-TOUCH ON`. The command line is not a whole client: commands that reply more than once, such as `SUBSCRIBE` and `MONITOR`, are refused, and so are `MULTI` and `HELLO`, which would change what the screen itself reads. Use `valkey-cli` for those.
 
 ## Without it
 

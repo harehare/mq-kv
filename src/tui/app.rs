@@ -139,6 +139,26 @@ fn entries(reply: Value) -> Vec<String> {
     lines
 }
 
+/// Whether a command would leave the connection unfit for the screen, which
+/// reads over it too.
+fn unfit(name: &str) -> bool {
+    [
+        // They reply again and again.
+        "SUBSCRIBE",
+        "PSUBSCRIBE",
+        "SSUBSCRIBE",
+        "MONITOR",
+        "SYNC",
+        "PSYNC",
+        // What the screen reads would be queued with the rest.
+        "MULTI",
+        // It may change how replies are written.
+        "HELLO",
+    ]
+    .iter()
+    .any(|other| name.eq_ignore_ascii_case(other))
+}
+
 /// The pattern for what was typed: a word is looked for anywhere in a name.
 pub fn pattern(filter: &str) -> String {
     match filter {
@@ -332,17 +352,7 @@ impl App {
             return Ok(());
         };
 
-        // They reply again and again, which this has no place for.
-        let endless = [
-            "SUBSCRIBE",
-            "PSUBSCRIBE",
-            "SSUBSCRIBE",
-            "MONITOR",
-            "SYNC",
-            "PSYNC",
-        ];
-
-        if endless.iter().any(|e| name.eq_ignore_ascii_case(e)) {
+        if unfit(name) {
             return Err(io::Error::other(format!("{name} is not for this screen")));
         }
 
@@ -480,6 +490,12 @@ mod tests {
     fn stored_text_cannot_drive_the_terminal() {
         assert_eq!(clean("a\x1b[2Jb\tc\u{9b}"), "a·[2Jb c·");
         assert_eq!(lines_of("a\r\nb\rc"), ["a", "b·c"]);
+    }
+
+    #[test]
+    fn commands_that_would_upset_the_screen_are_refused() {
+        assert!(unfit("multi") && unfit("Hello") && unfit("MONITOR"));
+        assert!(!unfit("GET") && !unfit("SELECT"));
     }
 
     #[test]
