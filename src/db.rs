@@ -170,6 +170,11 @@ impl Db {
         self.expiries.len()
     }
 
+    /// How many hashes have fields that expire.
+    pub fn expiring_hashes(&self) -> usize {
+        self.field_keys.len()
+    }
+
     /// Some key that expires, picked by `random`.
     pub fn random_expiring(&self, random: u64) -> Option<&[u8]> {
         self.dict.name_of(self.expiries.random(random)?)

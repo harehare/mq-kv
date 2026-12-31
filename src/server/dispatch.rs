@@ -94,8 +94,12 @@ impl Store {
             session.active = now;
         }
 
+        let mut rejected = false;
         let reply = match self.check(id, &spec, &mut args) {
-            Err(reply) => Some(reply),
+            Err(reply) => {
+                rejected = true;
+                Some(reply)
+            }
             Ok(()) if self.queues(id, spec.command) => Some(self.queue(id, spec, args.clone())),
             Ok(()) => match self.run_noting_writes(id, &spec, &args)? {
                 // Nothing there yet: the reply may come later.
@@ -131,7 +135,15 @@ impl Store {
         let timed = self.config.slower_than.is_some() || self.config.latency_threshold.is_some();
         let micros = timed.then(|| self.clock.lap());
 
-        self.stats.count(&spec, micros);
+        if rejected {
+            self.stats.reject(&spec);
+        } else {
+            self.stats.count(&spec, micros);
+
+            if matches!(reply, Some(Reply::Error(_))) {
+                self.stats.fail(&spec);
+            }
+        }
 
         if let Some(reply) = &reply {
             self.stats.count_error(reply);

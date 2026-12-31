@@ -134,6 +134,15 @@ impl Store {
         denial: &Denial,
         origin: Origin,
     ) {
+        let denied = &mut self.stats.denied;
+        *match denial.reason {
+            Reason::Auth => &mut denied.auth,
+            Reason::Command => &mut denied.command,
+            Reason::Key => &mut denied.key,
+            Reason::Channel => &mut denied.channel,
+            Reason::Database => &mut denied.database,
+        } += 1;
+
         let now = now_ms();
         let session = self.sessions.get(&id);
         let client = session.map_or(String::new(), |s| self.describe(id, s, now));

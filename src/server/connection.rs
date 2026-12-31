@@ -81,6 +81,7 @@ impl Connection {
 
             if got.bytes > 0 {
                 store.stats.net_input += got.bytes as u64;
+                store.stats.reads += 1;
                 self.account(store);
                 self.process(store, until)?;
                 self.unfinished |= more && Instant::now() >= until;
@@ -135,6 +136,15 @@ impl Connection {
         self.counted = now;
         let wrote = self.output.take_wrote();
         store.stats.net_output += wrote as u64;
+
+        if wrote > 0 {
+            store.stats.writes += 1;
+
+            if store.replicas.contains_key(&self.id) {
+                store.stats.net_repl_output += wrote as u64;
+            }
+        }
+
         store.replica_takes(self.id, wrote);
     }
 
@@ -217,6 +227,7 @@ impl Connection {
         };
 
         if self.input.waiting() > limit {
+            store.stats.query_overflows += 1;
             self.closing = true;
         }
 

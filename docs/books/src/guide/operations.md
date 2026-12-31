@@ -10,6 +10,7 @@
 | See what memory is used for | `INFO memory`, `MEMORY STATS`, `MEMORY DOCTOR` |
 | Give back memory left between data after many deletes | `CONFIG SET activedefrag yes`, or `--activedefrag yes` |
 | See how long commands take | `LATENCY HISTOGRAM`, `INFO latencystats` |
+| Monitor | Tools that read `INFO`, such as `redis_exporter`, work as with Valkey; what mq-kv has not got is left out |
 | Limit connections | `--maxclients`, `--timeout` |
 | Move keys to another mq-kv | `MIGRATE host port "" db timeout KEYS key...`; other clients wait meanwhile, so move some at a time |
 

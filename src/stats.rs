@@ -178,8 +178,27 @@ pub struct Calls {
     pub count: u64,
     /// How long they took together, in microseconds.
     pub micros: u64,
+    /// Those refused before running, which are not among `count`.
+    pub rejected: u64,
+    /// Those of `count` that replied an error.
+    pub failed: u64,
     /// How long each took, from the first that was timed.
     pub times: Option<Box<Histogram>>,
+}
+
+/// Refusals by ACL rules, by what was asked for.
+#[derive(Default)]
+pub struct Denied {
+    /// A wrong name or password.
+    pub auth: u64,
+    /// A command.
+    pub command: u64,
+    /// A key.
+    pub key: u64,
+    /// A channel.
+    pub channel: u64,
+    /// A database.
+    pub database: u64,
 }
 
 /// Counters for `INFO`.
@@ -189,6 +208,18 @@ pub struct Stats {
     pub started: u64,
     /// Connections closed to save memory.
     pub evicted_clients: u64,
+    /// Refusals by ACL rules.
+    pub denied: Denied,
+    /// Connections closed for leaving too much to be sent.
+    pub output_overflows: u64,
+    /// Connections closed for sending more than is held.
+    pub query_overflows: u64,
+    /// Times that a client or replica was read from.
+    pub reads: u64,
+    /// Times that what was waiting for one was written.
+    pub writes: u64,
+    /// Bytes written to replicas.
+    pub net_repl_output: u64,
     /// Connections accepted.
     pub connections: u64,
     /// Connections refused at `maxclients`.
@@ -339,10 +370,20 @@ impl Stats {
         }
     }
 
-    /// Each command called, by its name in lower case.
+    /// Counts a command refused before it ran.
+    pub fn reject(&mut self, spec: &Spec) {
+        self.per_command[spec.index].rejected += 1;
+    }
+
+    /// Counts a call that replied an error.
+    pub fn fail(&mut self, spec: &Spec) {
+        self.per_command[spec.index].failed += 1;
+    }
+
+    /// Each command called or refused, by its name in lower case.
     pub fn commands_called(&self) -> impl Iterator<Item = (String, &Calls)> {
         let all = COMMANDS.iter().zip(&self.per_command);
-        all.filter(|(_, calls)| calls.count > 0)
+        all.filter(|(_, calls)| calls.count > 0 || calls.rejected > 0)
             .map(|(spec, calls)| (spec.name.to_lowercase(), calls))
     }
 

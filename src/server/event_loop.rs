@@ -19,7 +19,7 @@ use crate::transport::Transport;
 
 const LISTENER: Token = Token(0);
 const WAKER: Token = Token(1);
-const CRON_PERIOD: Duration = Duration::from_millis(100);
+pub(super) const CRON_PERIOD: Duration = Duration::from_millis(100);
 /// Read from a socket at once.
 const CHUNK: usize = 64 * 1024;
 
@@ -182,6 +182,10 @@ impl Server {
             connection.account(&mut self.store);
 
             if !keep {
+                if connection.output.is_over(self.store.config.max_bulk) {
+                    self.store.stats.output_overflows += 1;
+                }
+
                 let id = connection.id;
                 self.close(id);
                 continue;

@@ -1,5 +1,7 @@
 //! `INFO`.
 
+use crate::db::Db;
+use crate::server::event_loop::CRON_PERIOD;
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -70,6 +72,26 @@ fn cpu_seconds(_: Of) -> CpuTime {
     CpuTime::default()
 }
 
+/// As `INFO` tells how often what is due is seen to.
+const HZ: u128 = 1000 / CRON_PERIOD.as_millis();
+
+/// How many keys that expire are asked for the time they have left.
+const TTL_SAMPLES: u64 = 20;
+
+/// The time keys that expire have left, on average, in ms: judged from a few,
+/// so that asking does not hold up clients.
+fn average_ttl(db: &Db, now: u64) -> u64 {
+    // Far apart, however many keys there are.
+    let left = (0..TTL_SAMPLES).filter_map(|n| {
+        let key = db.random_expiring(n.wrapping_mul(0x9E37_79B9_7F4A_7C15))?;
+        Some(db.expiry(key)?.get().saturating_sub(now))
+    });
+    let (sum, seen) = left.fold((0_u64, 0), |(sum, seen), ms| {
+        (sum.saturating_add(ms), seen + 1)
+    });
+    sum.checked_div(seen).unwrap_or(0)
+}
+
 impl Store {
     fn server_info(&self) -> String {
         let uptime = now_ms().saturating_sub(self.stats.started) / 1000;
@@ -77,7 +99,7 @@ impl Store {
             "redis_version:7.2.0\r\nmq_kv_version:{}\r\nredis_mode:standalone\r\n\
              os:{} {}\r\narch_bits:{}\r\nprocess_id:{}\r\ntcp_port:{}\r\n\
              uptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\nrun_id:{}\r\n\
-             server_time_usec:{}\r\nexecutable:{}\r\nconfig_file:{}\r\n",
+             server_time_usec:{}\r\nexecutable:{}\r\nconfig_file:{}\r\nhz:{HZ}\r\nconfigured_hz:{HZ}\r\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -310,6 +332,13 @@ impl Store {
              sync_full:{}\r\nsync_partial_ok:{}\r\ntracking_total_keys:{}\r\n\
              total_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
              instantaneous_input_kbps:{:.2}\r\ninstantaneous_output_kbps:{:.2}\r\n\
+             total_net_repl_output_bytes:{}\r\n\
+             total_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
+             client_query_buffer_limit_disconnections:{}\r\n\
+             client_output_buffer_limit_disconnections:{}\r\n\
+             acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\n\
+             acl_access_denied_key:{}\r\nacl_access_denied_channel:{}\r\n\
+             acl_access_denied_db:{}\r\n\
              pubsub_channels:{channels}\r\npubsub_patterns:{patterns}\r\n\
              pubsubshard_channels:{shards}\r\ntotal_watched_keys:{}\r\n",
             self.stats.connections,
@@ -332,6 +361,16 @@ impl Store {
             self.stats.net_output,
             self.stats.input_rate.per_second as f64 / 1024.0,
             self.stats.output_rate.per_second as f64 / 1024.0,
+            self.stats.net_repl_output,
+            self.stats.reads,
+            self.stats.writes,
+            self.stats.query_overflows,
+            self.stats.output_overflows,
+            self.stats.denied.auth,
+            self.stats.denied.command,
+            self.stats.denied.key,
+            self.stats.denied.channel,
+            self.stats.denied.database,
             self.sessions
                 .values()
                 .map(|s| s.watch.keys.len())
@@ -361,8 +400,13 @@ impl Store {
             .commands_called()
             .map(|(name, calls)| {
                 let (count, micros) = (calls.count, calls.micros);
-                let each = micros as f64 / count as f64;
-                format!("cmdstat_{name}:calls={count},usec={micros},usec_per_call={each:.2}\r\n")
+                // None, where every one was refused.
+                let each = micros as f64 / count.max(1) as f64;
+                let (rejected, failed) = (calls.rejected, calls.failed);
+                format!(
+                    "cmdstat_{name}:calls={count},usec={micros},usec_per_call={each:.2},\
+                     rejected_calls={rejected},failed_calls={failed}\r\n"
+                )
             })
             .collect()
     }
@@ -381,12 +425,17 @@ impl Store {
     }
 
     fn keyspace_info(&self) -> String {
+        let now = now_ms();
         self.dbs
             .iter()
             .filter(|(_, db)| !db.dict.is_empty())
             .map(|(i, db)| {
                 let (keys, expires) = (db.dict.len(), db.expiring());
-                format!("db{i}:keys={keys},expires={expires}\r\n")
+                let (ttl, fields) = (average_ttl(db, now), db.expiring_hashes());
+                format!(
+                    "db{i}:keys={keys},expires={expires},avg_ttl={ttl},\
+                     keys_with_volatile_items={fields}\r\n"
+                )
             })
             .collect()
     }
