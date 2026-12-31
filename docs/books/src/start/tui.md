@@ -32,11 +32,13 @@ It connects as any client does, so ACL rules apply to it. TLS is not supported y
 | `d` / `u` (or PageDown / PageUp) | Scroll what is shown on the right |
 | `/` | Filter by name: a word is looked for anywhere, `*`, `?` and `[` make it a pattern |
 | `:` | Type a command; `←` / `→` move in it, `↑` / `↓` recall earlier ones |
-| `r` | List the keys again |
+| `r` | Read the keys, what is shown and the figures at the top again |
 | `Esc` | Drop the filter, or go back from a reply to the selected key |
 | `q` / `Ctrl+C` | Quit |
 
 ## What is read
+
+The server is asked only when a key is pressed: nothing is read again by itself, so a screen left open costs the server nothing. Press `r` to see what others have changed, or how long a key has left.
 
 Keys are listed with `SCAN`, 500 at a time, and more as you move past the last one. A `+` after the count says that there are more. Of a collection the first 200 items are shown (of a stream the newest), of a string the first 64 KiB, and of an agent memory the notes with IDs up to 200.
 

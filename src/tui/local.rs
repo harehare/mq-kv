@@ -127,4 +127,23 @@ mod tests {
         second.stop().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn a_dropped_connection_is_made_again_on_the_same_database() {
+        let local = Local::start(None).unwrap();
+        let mut kept = client(&local);
+        kept.call(&["SELECT", "3"]).unwrap();
+        kept.call(&["SET", "k", "v"]).unwrap();
+        let killed = client(&local)
+            .call(&["CLIENT", "KILL", "SKIPME", "yes"])
+            .unwrap();
+        assert_eq!(killed, Value::Int(1));
+        // For the end of the connection to arrive.
+        thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            kept.call(&["GET", "k"]).unwrap(),
+            Value::Bulk(b"v".to_vec())
+        );
+        local.stop().unwrap();
+    }
 }

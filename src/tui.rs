@@ -10,7 +10,6 @@ mod view;
 
 use std::io;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use clap::Parser;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -18,9 +17,6 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use app::App;
 use client::Client;
 use local::Local;
-
-/// How often what changes by itself, such as the time a key has left, is read.
-const REFRESH: Duration = Duration::from_secs(2);
 
 /// Browses the keys of a running mq-kv, or of one of its own
 #[derive(Parser)]
@@ -80,21 +76,16 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
     result.and(stopped)
 }
 
+/// The server is asked only for what a key pressed calls for, so a screen left
+/// open costs it nothing.
 fn serve(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
-    let mut refreshed = Instant::now();
-
     while !app.done {
         terminal.draw(|frame| view::draw(frame, app))?;
 
-        if event::poll(REFRESH.saturating_sub(refreshed.elapsed()))? {
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                app.key(key);
-            }
-        } else {
-            app.tick();
-            refreshed = Instant::now();
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            app.key(key);
         }
     }
 

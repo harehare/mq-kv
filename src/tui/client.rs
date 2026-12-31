@@ -45,6 +45,8 @@ pub struct Client {
     /// Sent to `AUTH` on every connection.
     login: Option<Vec<String>>,
     stream: Option<BufReader<TcpStream>>,
+    /// What `SELECT` last chose, for the next connection.
+    db: Option<String>,
 }
 
 impl Client {
@@ -53,6 +55,7 @@ impl Client {
             addr: addr.into(),
             login,
             stream: None,
+            db: None,
         };
         let reply = client.call(&["PING"])?;
 
@@ -83,19 +86,37 @@ impl Client {
         // A server without this replies an error, which does no harm.
         send(&mut stream, &[&["CLIENT", "NO-TOUCH", "ON"]])?;
         read(&mut stream)?;
+
+        if let Some(db) = &self.db {
+            send(&mut stream, &[&["SELECT", db]])?;
+            read(&mut stream)?;
+        }
+
         Ok(stream)
     }
 
     /// Runs one command.
     pub fn call(&mut self, args: &[&str]) -> io::Result<Value> {
         let mut replies = self.pipeline(&[args])?;
-        replies.pop().ok_or_else(|| ErrorKind::UnexpectedEof.into())
+        let reply = replies.pop().ok_or(ErrorKind::UnexpectedEof)?;
+
+        if let [name, db] = args
+            && name.eq_ignore_ascii_case("SELECT")
+            && matches!(reply, Value::Status(_))
+        {
+            self.db = Some((*db).into());
+        }
+
+        Ok(reply)
     }
 
     /// Runs several at once. After an error of the connection the next call
     /// makes another, as replies of this one may still arrive.
     pub fn pipeline(&mut self, commands: &[&[&str]]) -> io::Result<Vec<Value>> {
-        let mut stream = match self.stream.take() {
+        // The server may have dropped one left idle. Seen before sending, so
+        // that no command is sent twice.
+        let kept = self.stream.take().filter(|s| !closed(s.get_ref()));
+        let mut stream = match kept {
             Some(stream) => stream,
             None => self.open()?,
         };
@@ -108,6 +129,17 @@ impl Client {
 
         replies
     }
+}
+
+/// Whether the other end has closed, with nothing of it left to read.
+fn closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+
+    let seen = stream.peek(&mut [0]);
+    let open = matches!(&seen, Err(e) if e.kind() == ErrorKind::WouldBlock);
+    stream.set_nonblocking(false).is_err() || !open
 }
 
 fn send(stream: &mut BufReader<TcpStream>, commands: &[&[&str]]) -> io::Result<()> {

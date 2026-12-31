@@ -54,8 +54,6 @@ pub struct App {
     pub detail: Detail,
     /// Lines of the detail above what is seen.
     pub scroll: usize,
-    /// Whether the detail is a reply, which a refresh is not to replace.
-    replied: bool,
     pub status: String,
     pub done: bool,
 }
@@ -213,7 +211,6 @@ impl App {
             recalled: 0,
             detail: Detail::default(),
             scroll: 0,
-            replied: false,
             status: String::new(),
             done: false,
         }
@@ -296,8 +293,6 @@ impl App {
 
     /// Reads the selected key into the detail.
     fn show(&mut self) -> io::Result<()> {
-        self.replied = false;
-
         let Some(key) = self.keys.get(self.selected) else {
             self.detail = Detail {
                 title: "no keys".into(),
@@ -395,17 +390,8 @@ impl App {
             title: format!("> {}", clean(line)),
             lines,
         };
-        self.replied = true;
         self.scroll = 0;
         Ok(())
-    }
-
-    /// Reads again what changes by itself.
-    pub fn tick(&mut self) {
-        let read = self
-            .read_status()
-            .and_then(|()| if self.replied { Ok(()) } else { self.show() });
-        self.report(read);
     }
 
     /// Puts an error where it is seen.
@@ -415,7 +401,6 @@ impl App {
                 title: "error".into(),
                 lines: lines_of(&e.to_string()),
             };
-            self.replied = true;
         }
     }
 
