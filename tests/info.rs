@@ -52,3 +52,31 @@ fn failures_refusals_and_expiry_are_counted() {
     );
     assert!(client.run("INFO server").contains("hz:10\r\n"));
 }
+
+#[test]
+fn what_runs_in_a_transaction_is_counted() {
+    let addr = start(Config::default);
+    let mut client = Client::new(addr);
+    assert_eq!(client.run("MULTI"), "+OK");
+    assert_eq!(client.run("SET s v"), "+QUEUED");
+    assert_eq!(client.run("LPUSH s x"), "+QUEUED");
+    assert_eq!(client.run("SET s w"), "+QUEUED");
+    assert!(client.run("EXEC").contains("-WRONGTYPE"));
+
+    let commands = client.run("INFO commandstats");
+    let line = |name: &str| {
+        let prefix = format!("cmdstat_{name}:calls=");
+        let found = commands.split("\r\n").find(|l| l.starts_with(&prefix));
+        found
+            .unwrap_or_else(|| panic!("{name} in {commands}"))
+            .to_string()
+    };
+    assert!(line("set").starts_with("cmdstat_set:calls=2,"));
+    assert!(line("lpush").ends_with("rejected_calls=0,failed_calls=1"));
+    assert!(line("exec").starts_with("cmdstat_exec:calls=1,"));
+    // Not those of a transaction given up.
+    assert_eq!(client.run("MULTI"), "+OK");
+    assert_eq!(client.run("GET s"), "+QUEUED");
+    assert_eq!(client.run("DISCARD"), "+OK");
+    assert!(!client.run("INFO commandstats").contains("cmdstat_get:"));
+}

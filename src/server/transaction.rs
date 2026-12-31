@@ -3,6 +3,7 @@
 //! restart or a replica sees all of them or none.
 
 use std::io;
+use std::time::Instant;
 
 use super::connection::query_limit;
 use super::denials::Origin;
@@ -329,14 +330,30 @@ impl Store {
         }
 
         self.in_exec = true;
+        let timed = self.config.slower_than.is_some() || self.config.latency_threshold.is_some();
         let mut replies = Vec::with_capacity(transaction.queued.len());
         let mut size = ReplySize::default();
 
         for (spec, args) in transaction.queued {
             // Permissions and the server's role may have changed since queueing.
             let reply = match self.check_access(id, &spec, &args) {
-                Ok(()) => self.run(id, &spec, &args)?,
-                Err(refused) => Some(refused),
+                Ok(()) => {
+                    // Not the clock of the server, which is timing `EXEC`.
+                    let started = timed.then(Instant::now);
+                    let reply = self.run(id, &spec, &args)?;
+                    let micros = started.map(|at| at.elapsed().as_micros() as u64);
+                    self.stats.count(&spec, micros);
+
+                    if matches!(reply, Some(Reply::Error(_))) {
+                        self.stats.fail(&spec);
+                    }
+
+                    reply
+                }
+                Err(refused) => {
+                    self.stats.reject(&spec);
+                    Some(refused)
+                }
             };
 
             let reply = reply.unwrap_or(Reply::Null);

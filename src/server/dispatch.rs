@@ -95,12 +95,19 @@ impl Store {
         }
 
         let mut rejected = false;
+        // Counted when `EXEC` runs it, not now.
+        let mut queued = false;
         let reply = match self.check(id, &spec, &mut args) {
             Err(reply) => {
                 rejected = true;
                 Some(reply)
             }
-            Ok(()) if self.queues(id, spec.command) => Some(self.queue(id, spec, args.clone())),
+            Ok(()) if self.queues(id, spec.command) => {
+                let reply = self.queue(id, spec, args.clone());
+                queued = !matches!(reply, Reply::Error(_));
+                rejected = !queued;
+                Some(reply)
+            }
             Ok(()) => match self.run_noting_writes(id, &spec, &args)? {
                 // Nothing there yet: the reply may come later.
                 Some(empty @ (Reply::Null | Reply::NullArray)) => {
@@ -137,7 +144,7 @@ impl Store {
 
         if rejected {
             self.stats.reject(&spec);
-        } else {
+        } else if !queued {
             self.stats.count(&spec, micros);
 
             if matches!(reply, Some(Reply::Error(_))) {
