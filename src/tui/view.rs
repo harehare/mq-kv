@@ -70,7 +70,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         ])
     });
     let list = List::new(items)
-        .block(frame_of(name, app.mode == Mode::Browse))
+        .block(frame_of(name, app.mode == Mode::Browse && !app.reading))
         .highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
         .highlight_symbol("▌");
     let mut state = ListState::default().with_selected(Some(app.selected));
@@ -95,21 +95,28 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Line::styled(line.as_str(), Style::new().fg(color))
         });
     let detail = Paragraph::new(lines.collect::<Vec<_>>())
-        .block(frame_of(format!(" {} ", app.detail.title), false))
+        .block(frame_of(format!(" {} ", app.detail.title), app.reading))
         .wrap(Wrap { trim: false });
     frame.render_widget(detail, right);
 
-    let (name, text) = match app.mode {
-        Mode::Browse => (" command ", String::new()),
-        Mode::Filter => (" filter ", app.input.clone()),
-        Mode::Command => (" command ", app.input.clone()),
+    let name = if app.mode == Mode::Filter {
+        " filter "
+    } else {
+        " command "
     };
     let typing = app.mode != Mode::Browse;
     let prompt = if typing {
+        let (before, after) = app.input.split_at(app.at);
+        let mut after = after.chars();
+        let under = after.next().map_or_else(|| " ".into(), String::from);
         Line::from(vec![
             Span::styled("> ", Style::new().fg(YELLOW)),
-            Span::styled(clean(&text), Style::new().fg(TEXT)),
-            Span::styled("█", Style::new().fg(YELLOW)),
+            Span::styled(clean(before), Style::new().fg(TEXT)),
+            Span::styled(
+                clean(&under),
+                Style::new().bg(YELLOW).fg(Color::Rgb(35, 28, 0)),
+            ),
+            Span::styled(clean(after.as_str()), Style::new().fg(TEXT)),
         ])
     } else {
         Line::styled("press : to run a command", Style::new().fg(DIM))
@@ -120,9 +127,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
     );
 
     let keys = match app.mode {
-        Mode::Browse => " j/k move  d/u scroll  / filter  : command  r reload  q quit",
+        Mode::Browse if app.reading => " ↑/↓ scroll  ← back to keys  q quit",
+        Mode::Browse => " ↑/↓ move  → read  / filter  : command  r reload  q quit",
         Mode::Filter => " enter apply  esc cancel",
-        Mode::Command => " enter run  ↑/↓ history  esc cancel",
+        Mode::Command => " enter run  ←/→ cursor  ↑/↓ history  esc cancel",
     };
     frame.render_widget(Line::styled(keys, Style::new().fg(DIM)), help);
 }

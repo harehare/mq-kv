@@ -45,6 +45,10 @@ pub struct App {
     pub selected: usize,
     pub filter: String,
     pub input: String,
+    /// Bytes of the input before the cursor.
+    pub at: usize,
+    /// Whether moving scrolls what is shown, not the list.
+    pub reading: bool,
     history: Vec<String>,
     recalled: usize,
     pub detail: Detail,
@@ -159,6 +163,31 @@ fn unfit(name: &str) -> bool {
     .any(|other| name.eq_ignore_ascii_case(other))
 }
 
+/// Changes the line being typed, or where in it the cursor is.
+fn edit(line: &mut String, at: &mut usize, key: KeyCode) {
+    let before = line[..*at].chars().next_back().map_or(0, char::len_utf8);
+    let after = line[*at..].chars().next().map_or(0, char::len_utf8);
+
+    match key {
+        KeyCode::Char(c) => {
+            line.insert(*at, c);
+            *at += c.len_utf8();
+        }
+        KeyCode::Backspace if before > 0 => {
+            *at -= before;
+            line.remove(*at);
+        }
+        KeyCode::Delete if after > 0 => {
+            line.remove(*at);
+        }
+        KeyCode::Left => *at -= before,
+        KeyCode::Right => *at += after,
+        KeyCode::Home => *at = 0,
+        KeyCode::End => *at = line.len(),
+        _ => {}
+    }
+}
+
 /// The pattern for what was typed: a word is looked for anywhere in a name.
 pub fn pattern(filter: &str) -> String {
     match filter {
@@ -178,6 +207,8 @@ impl App {
             selected: 0,
             filter: String::new(),
             input: String::new(),
+            at: 0,
+            reading: false,
             history: Vec::new(),
             recalled: 0,
             detail: Detail::default(),
@@ -413,26 +444,38 @@ impl App {
         self.report(result);
     }
 
+    fn scroll_by(&mut self, lines: isize) {
+        let last = self.detail.lines.len().saturating_sub(1);
+        self.scroll = self.scroll.saturating_add_signed(lines).min(last);
+    }
+
     fn browse(&mut self, key: KeyCode) -> io::Result<()> {
         match key {
+            KeyCode::Right | KeyCode::Char('l') => self.reading = true,
+            KeyCode::Left | KeyCode::Char('h') => self.reading = false,
+            KeyCode::Tab => self.reading = !self.reading,
+            KeyCode::Esc if self.reading => self.reading = false,
+            KeyCode::Char('j') | KeyCode::Down if self.reading => self.scroll_by(1),
+            KeyCode::Char('k') | KeyCode::Up if self.reading => self.scroll_by(-1),
+            KeyCode::Char('g') | KeyCode::Home if self.reading => self.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End if self.reading => self.scroll_by(isize::MAX),
             KeyCode::Char('q') => self.done = true,
             KeyCode::Char('j') | KeyCode::Down => self.select(self.selected + 1)?,
             KeyCode::Char('k') | KeyCode::Up => self.select(self.selected.saturating_sub(1))?,
             KeyCode::Char('g') | KeyCode::Home => self.select(0)?,
             KeyCode::Char('G') | KeyCode::End => self.select(self.keys.len().saturating_sub(1))?,
-            KeyCode::Char('d') | KeyCode::PageDown => {
-                let last = self.detail.lines.len().saturating_sub(1);
-                self.scroll = (self.scroll + 10).min(last);
-            }
-            KeyCode::Char('u') | KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::Char('d') | KeyCode::PageDown => self.scroll_by(10),
+            KeyCode::Char('u') | KeyCode::PageUp => self.scroll_by(-10),
             KeyCode::Char('r') => self.reload()?,
             KeyCode::Char('/') => {
                 self.mode = Mode::Filter;
                 self.input = self.filter.clone();
+                self.at = self.input.len();
             }
             KeyCode::Char(':') => {
                 self.mode = Mode::Command;
                 self.input.clear();
+                self.at = 0;
                 self.recalled = self.history.len();
             }
             KeyCode::Esc if !self.filter.is_empty() => {
@@ -449,10 +492,6 @@ impl App {
     fn typing(&mut self, key: KeyCode) -> io::Result<()> {
         match key {
             KeyCode::Esc => self.mode = Mode::Browse,
-            KeyCode::Backspace => {
-                self.input.pop();
-            }
-            KeyCode::Char(c) => self.input.push(c),
             KeyCode::Up | KeyCode::Down if self.mode == Mode::Command => {
                 self.recalled = if key == KeyCode::Up {
                     self.recalled.saturating_sub(1)
@@ -460,6 +499,7 @@ impl App {
                     (self.recalled + 1).min(self.history.len())
                 };
                 self.input = self.history.get(self.recalled).cloned().unwrap_or_default();
+                self.at = self.input.len();
             }
             KeyCode::Enter => {
                 let line = std::mem::take(&mut self.input);
@@ -475,7 +515,7 @@ impl App {
                     self.run(&line)?;
                 }
             }
-            _ => {}
+            key => edit(&mut self.input, &mut self.at, key),
         }
 
         Ok(())
@@ -496,6 +536,30 @@ mod tests {
     fn commands_that_would_upset_the_screen_are_refused() {
         assert!(unfit("multi") && unfit("Hello") && unfit("MONITOR"));
         assert!(!unfit("GET") && !unfit("SELECT"));
+    }
+
+    #[test]
+    fn the_line_is_edited_at_the_cursor() {
+        let (mut line, mut at) = (String::new(), 0);
+        let keys = [
+            KeyCode::Char('あ'),
+            KeyCode::Char('c'),
+            KeyCode::Left,
+            KeyCode::Char('b'),
+            KeyCode::Home,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Char('d'),
+        ];
+
+        for key in keys {
+            edit(&mut line, &mut at, key);
+        }
+
+        assert_eq!((line.as_str(), at), ("bcd", 3));
     }
 
     #[test]

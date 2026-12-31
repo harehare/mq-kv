@@ -26,11 +26,12 @@ It connects as any client does, so ACL rules apply to it. TLS is not supported y
 
 | Key | Action |
 | --- | --- |
-| `j` / `k` (or `↓` / `↑`) | Select a key |
-| `g` / `G` | First or last key |
+| `↑` / `↓` (or `k` / `j`) | Select a key |
+| `Home` / `End` (or `g` / `G`) | First or last key |
+| `→` / `←` (or `l` / `h`, `Tab`) | Move to what is shown on the right, where `↑` / `↓` scroll it, and back |
 | `d` / `u` (or PageDown / PageUp) | Scroll what is shown on the right |
 | `/` | Filter by name: a word is looked for anywhere, `*`, `?` and `[` make it a pattern |
-| `:` | Type a command; `↑` / `↓` recall earlier ones |
+| `:` | Type a command; `←` / `→` move in it, `↑` / `↓` recall earlier ones |
 | `r` | List the keys again |
 | `Esc` | Drop the filter, or go back from a reply to the selected key |
 | `q` / `Ctrl+C` | Quit |
