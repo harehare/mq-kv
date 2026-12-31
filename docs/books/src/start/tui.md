@@ -9,6 +9,17 @@ mq-kv tui --user admin --pass secret
 MQKV_PASSWORD=secret mq-kv tui   # the password is not in the list of processes
 ```
 
+## Without a running server
+
+```bash
+mq-kv tui --local                  # an empty server, gone on quitting
+mq-kv tui --local --aof data.aof   # the data is kept in this log
+```
+
+`--local` starts a server inside the same process and stops it on quitting. It listens on a free port of `127.0.0.1` under a password made for that run, so no other program is meant to use it: start `mq-kv` itself for that. A log that a running server has open is refused.
+
+## Connecting
+
 It connects as any client does, so ACL rules apply to it. TLS is not supported yet.
 
 ## Keys

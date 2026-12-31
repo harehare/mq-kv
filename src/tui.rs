@@ -5,9 +5,11 @@
 
 mod app;
 mod client;
+mod local;
 mod view;
 
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -15,17 +17,24 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use app::App;
 use client::Client;
+use local::Local;
 
 /// How often what changes by itself, such as the time a key has left, is read.
 const REFRESH: Duration = Duration::from_secs(2);
 
-/// Browses the keys of a running mq-kv
+/// Browses the keys of a running mq-kv, or of one of its own
 #[derive(Parser)]
 #[command(name = "mq-kv tui")]
 struct Options {
     /// Where the server listens
     #[arg(value_name = "ADDR", default_value = "127.0.0.1:6380")]
     addr: String,
+    /// Starts a server of its own, which stops on leaving
+    #[arg(long, conflicts_with_all = ["addr", "user"])]
+    local: bool,
+    /// The log that the server of --local keeps its data in
+    #[arg(long, value_name = "PATH", requires = "local")]
+    aof: Option<PathBuf>,
     /// The user to log in as, with --pass
     #[arg(long, value_name = "NAME", requires = "pass")]
     user: Option<String>,
@@ -47,16 +56,28 @@ pub fn run(args: Vec<String>) -> io::Result<()> {
         Err(e) if !e.use_stderr() => return e.print(),
         Err(e) => return Err(io::Error::other(e.to_string())),
     };
-    let login = options
-        .pass
-        .map(|pass| options.user.into_iter().chain([pass]).collect());
-    let mut app = App::new(Client::connect(&options.addr, login)?);
+    let local = options
+        .local
+        .then(|| Local::start(options.aof))
+        .transpose()?;
+    let (addr, login) = match &local {
+        Some(local) => (&local.addr, Some(vec![local.password.clone()])),
+        None => {
+            let login = options
+                .pass
+                .map(|pass| options.user.into_iter().chain([pass]).collect());
+            (&options.addr, login)
+        }
+    };
+    let mut app = App::new(Client::connect(addr, login)?);
     app.reload()?;
 
     let mut terminal = ratatui::try_init()?;
     let result = serve(&mut terminal, &mut app);
     ratatui::restore();
-    result
+    // After the screen, so that what the server says is seen.
+    let stopped = local.map_or(Ok(()), Local::stop);
+    result.and(stopped)
 }
 
 fn serve(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
