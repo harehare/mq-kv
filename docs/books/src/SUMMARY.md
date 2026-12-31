@@ -3,7 +3,7 @@
 - [Introduction](index.md)
 - [Getting Started](start/index.md)
   - [Options](start/options.md)
-  - [Terminal UI](start/tui.md)
+  - [Command-line Client](start/cli.md)
 - [Guides](guide/index.md)
   - [Markdown](guide/markdown.md)
   - [Agent Memory](guide/memory.md)

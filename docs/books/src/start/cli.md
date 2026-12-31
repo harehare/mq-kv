@@ -1,0 +1,53 @@
+# Command-line Client
+
+`mq-kv cli` runs commands on a server: one from the command line, each line piped in, or typed at a prompt. Its options are those of `redis-cli` and `valkey-cli`, which work with mq-kv too.
+
+```bash
+mq-kv cli                          # a prompt, on 127.0.0.1:6380
+mq-kv cli GET user:1               # one command
+echo "PING" | mq-kv cli            # each line piped in
+mq-kv cli -h 10.0.0.5 -p 7000 -n 2
+MQKV_PASSWORD=secret mq-kv cli     # the password is not in the list of processes
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-h`, `--host` | The server's host, `127.0.0.1` |
+| `-p`, `--port` | Its port, `6380` |
+| `-a`, `--pass` | The password, also `MQKV_PASSWORD` |
+| `--user` | The user, with a password |
+| `-n`, `--db` | The database |
+| `--raw` | Write replies as they are |
+| `--local` | Start a server of its own |
+| `--aof PATH` | With `--local`, keep the data in this log |
+
+## The prompt
+
+`Tab` completes command names, `↑` / `↓` recall earlier lines and `Ctrl+R` searches them. `help` tells this, and `exit`, `quit` or `Ctrl+D` leave. The prompt tells the database, and `(TX)` while commands are queued by `MULTI`.
+
+Lines are kept in `~/.mq-kv_history`, but for those that may hold a password: `AUTH`, `HELLO`, `MIGRATE`, `ACL SETUSER` and settings of passwords.
+
+## Replies
+
+On a terminal they are shown as `redis-cli` shows them. The text of `INFO`, `MD.GET`, `MD.SECTION` and `MEM.SEARCH` is shown line by line, and control characters that are stored are not passed to the terminal. When the output is piped, or with `--raw`, the bytes are written as they are, one item to a line.
+
+A command given on the command line or piped in that gets an error makes `mq-kv cli` exit with status 1.
+
+## Without a running server
+
+```bash
+mq-kv cli --local                  # an empty server, gone on leaving
+mq-kv cli --local --aof data.aof   # the data is kept in this log
+```
+
+`--local` starts a server inside the same process and stops it on leaving. It listens on a free port of `127.0.0.1` under a password made for that run, so no other program is meant to use it: start `mq-kv` itself for that. A log that a running server has open is refused.
+
+## Limits
+
+TLS and RESP3 are not supported: use `valkey-cli` for those. After `SUBSCRIBE` or `MONITOR`, `Ctrl+C` ends the client.
+
+The client is the `cli` cargo feature, which is on by default:
+
+```bash
+cargo build --release --no-default-features
+```

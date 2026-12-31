@@ -66,17 +66,17 @@ until you switch over; see
 mq-kv --aof data.aof --import-rdb dump.rdb
 ```
 
-## Terminal UI
+## Command-line client
 
-`mq-kv tui` browses the keys of a server, shows what each one holds, and runs commands.
+`mq-kv cli` is a client with a prompt, used like `redis-cli`.
 
 ```bash
-mq-kv tui                      # 127.0.0.1:6380
-mq-kv tui --local --aof a.aof  # no server needed: starts one of its own
-mq-kv tui 10.0.0.5:6380 --pass secret
+mq-kv cli                       # a prompt, on 127.0.0.1:6380
+mq-kv cli GET user:1            # one command
+mq-kv cli --local --aof a.aof   # no server needed: starts one of its own
 ```
 
-![mq-kv tui](assets/demo.gif)
+![mq-kv cli](assets/demo.gif)
 
 ## Playground
 

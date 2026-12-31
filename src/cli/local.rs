@@ -1,4 +1,4 @@
-//! `--local`: a server of this process alone, for as long as the screen is open.
+//! `--local`: a server of this process alone, for as long as the client runs.
 //!
 //! It listens on a free port of the loopback address, where others of this
 //! machine could connect, so it takes a password that nothing else is told.
@@ -81,7 +81,7 @@ impl Local {
     /// Stops it once the log is on disk.
     pub fn stop(self) -> io::Result<()> {
         let login = vec![self.password.clone()];
-        // One that stopped already, by `:SHUTDOWN`, is not there to be asked.
+        // One that stopped already, by `SHUTDOWN`, is not there to be asked.
         if let Ok(mut client) = Client::connect(&self.addr, Some(login))
             && let Ok(Value::Error(e)) = client.call(&["SHUTDOWN"])
         {
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn what_is_logged_is_there_again_and_only_one_writes() {
-        let dir = std::env::temp_dir().join(format!("mq-kv-tui-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mq-kv-cli-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("local.aof");
 

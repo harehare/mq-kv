@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use mq_kv::resp::encode_command;
 
-/// A reply longer than this takes is given up, so that the screen never hangs.
+/// How long sending may take. Replies are waited for without end, as `BLPOP`
+/// may be.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A reply.
@@ -18,26 +19,6 @@ pub enum Value {
     Bulk(Vec<u8>),
     Null,
     Array(Vec<Value>),
-}
-
-impl Value {
-    /// The text of it, for a reply that is one thing.
-    pub fn text(&self) -> String {
-        match self {
-            Self::Status(s) | Self::Error(s) => s.clone(),
-            Self::Int(n) => n.to_string(),
-            Self::Bulk(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            Self::Null => "(nil)".into(),
-            Self::Array(items) => format!("({} items)", items.len()),
-        }
-    }
-
-    pub fn into_items(self) -> Vec<Value> {
-        match self {
-            Self::Array(items) => items,
-            _ => Vec::new(),
-        }
-    }
 }
 
 pub struct Client {
@@ -68,51 +49,35 @@ impl Client {
     fn open(&self) -> io::Result<BufReader<TcpStream>> {
         let stream = TcpStream::connect(&self.addr)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.addr)))?;
-        stream.set_read_timeout(Some(PATIENCE))?;
         stream.set_write_timeout(Some(PATIENCE))?;
         let mut stream = BufReader::new(stream);
 
         if let Some(login) = &self.login {
             let mut args = vec!["AUTH"];
             args.extend(login.iter().map(String::as_str));
-            send(&mut stream, &[&args])?;
+            send(&mut stream, &args)?;
 
             if let Value::Error(e) = read(&mut stream)? {
                 return Err(io::Error::other(e));
             }
         }
 
-        // Looking at a key is not using it: eviction is to go by the clients.
-        // A server without this replies an error, which does no harm.
-        send(&mut stream, &[&["CLIENT", "NO-TOUCH", "ON"]])?;
-        read(&mut stream)?;
-
         if let Some(db) = &self.db {
-            send(&mut stream, &[&["SELECT", db]])?;
+            send(&mut stream, &["SELECT", db])?;
             read(&mut stream)?;
         }
 
         Ok(stream)
     }
 
-    /// Runs one command.
-    pub fn call(&mut self, args: &[&str]) -> io::Result<Value> {
-        let mut replies = self.pipeline(&[args])?;
-        let reply = replies.pop().ok_or(ErrorKind::UnexpectedEof)?;
-
-        if let [name, db] = args
-            && name.eq_ignore_ascii_case("SELECT")
-            && matches!(reply, Value::Status(_))
-        {
-            self.db = Some((*db).into());
-        }
-
-        Ok(reply)
+    /// The database chosen, if not the first.
+    pub fn db(&self) -> Option<&str> {
+        self.db.as_deref().filter(|db| *db != "0")
     }
 
-    /// Runs several at once. After an error of the connection the next call
-    /// makes another, as replies of this one may still arrive.
-    pub fn pipeline(&mut self, commands: &[&[&str]]) -> io::Result<Vec<Value>> {
+    /// Runs one command. After an error of the connection the next call makes
+    /// another, as a reply of this one may still arrive.
+    pub fn call(&mut self, args: &[&str]) -> io::Result<Value> {
         // The server may have dropped one left idle. Seen before sending, so
         // that no command is sent twice.
         let kept = self.stream.take().filter(|s| !closed(s.get_ref()));
@@ -120,14 +85,31 @@ impl Client {
             Some(stream) => stream,
             None => self.open()?,
         };
-        send(&mut stream, commands)?;
-        let replies: io::Result<Vec<_>> = commands.iter().map(|_| read(&mut stream)).collect();
+        send(&mut stream, args)?;
+        let reply = read(&mut stream)?;
+        self.stream = Some(stream);
 
-        if replies.is_ok() {
-            self.stream = Some(stream);
+        if matches!(reply, Value::Status(_)) {
+            self.remember(args);
         }
 
-        replies
+        Ok(reply)
+    }
+
+    /// Another reply on the same connection, as after `SUBSCRIBE`.
+    pub fn receive(&mut self) -> io::Result<Value> {
+        read(self.stream.as_mut().ok_or(ErrorKind::NotConnected)?)
+    }
+
+    /// Keeps what the next connection has to be told again.
+    fn remember(&mut self, args: &[&str]) {
+        match args {
+            [name, db] if name.eq_ignore_ascii_case("SELECT") => self.db = Some((*db).into()),
+            [name, login @ ..] if name.eq_ignore_ascii_case("AUTH") => {
+                self.login = Some(login.iter().map(|&a| a.to_string()).collect());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -142,14 +124,10 @@ fn closed(stream: &TcpStream) -> bool {
     stream.set_nonblocking(false).is_err() || !open
 }
 
-fn send(stream: &mut BufReader<TcpStream>, commands: &[&[&str]]) -> io::Result<()> {
+fn send(stream: &mut BufReader<TcpStream>, command: &[&str]) -> io::Result<()> {
+    let args: Vec<Vec<u8>> = command.iter().map(|a| a.as_bytes().to_vec()).collect();
     let mut out = Vec::new();
-
-    for command in commands {
-        let args: Vec<Vec<u8>> = command.iter().map(|a| a.as_bytes().to_vec()).collect();
-        encode_command(&args, &mut out);
-    }
-
+    encode_command(&args, &mut out);
     stream.get_mut().write_all(&out)
 }
 
