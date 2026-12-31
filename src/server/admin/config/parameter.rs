@@ -57,6 +57,7 @@ parameters! {
     ProtoMaxBulkLen => "proto-max-bulk-len",
     TcpKeepalive => "tcp-keepalive",
     ShutdownTimeout => "shutdown-timeout",
+    ReplTimeout => "repl-timeout",
     SlowlogLogSlowerThan => "slowlog-log-slower-than",
     SlowlogMaxLen => "slowlog-max-len",
     HotkeysTopK => "hotkeys-top-k",
@@ -122,6 +123,8 @@ impl Parameter {
                 resp::BulkLimit::MAX.get() as i128,
             ),
             Self::TcpKeepalive => Kind::Number(0, i32::MAX.into()),
+            // More than the time between two `PING`s.
+            Self::ReplTimeout => Kind::Number(2, i32::MAX.into()),
             Self::SlowlogLogSlowerThan
             | Self::CommandlogExecutionSlowerThan
             | Self::CommandlogRequestLargerThan
@@ -176,6 +179,7 @@ impl Parameter {
             Self::ProtoMaxBulkLen => c.max_bulk.get().to_string(),
             Self::TcpKeepalive => seconds(c.tcp_keepalive),
             Self::ShutdownTimeout => seconds(c.shutdown_timeout),
+            Self::ReplTimeout => c.repl_timeout.as_secs().to_string(),
             Self::SlowlogLogSlowerThan | Self::CommandlogExecutionSlowerThan => {
                 micros(c.slower_than)
             }
@@ -342,6 +346,10 @@ impl Parameter {
                 Box::new(move |s| s.config.max_bulk = limit)
             }
             // Of connections from now on, as in Valkey.
+            Self::ReplTimeout => {
+                let n = Duration::from_secs(number().filter(|&n| (2..=i32::MAX as u64).contains(&n))?);
+                Box::new(move |s| s.config.repl_timeout = n)
+            }
             Self::ShutdownTimeout => {
                 let n = time(number()?, Duration::from_secs);
                 Box::new(move |s| s.config.shutdown_timeout = n)

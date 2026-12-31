@@ -28,6 +28,7 @@ to mean no TCP at all.)
 | `--maxmemory-samples N` | Keys looked at for each one evicted, up to 64 | 5 |
 | `--activedefrag yes\|no` | Pack data together when much memory lies free between it | `no` |
 | `--maxclients N` | Connections at once | 10000 |
+| `--repl-timeout SECONDS` | A replica that says nothing for this long is dropped; 2 or more | 60 |
 | `--shutdown-timeout SECONDS` | [How long a stop waits](../guide/replication.md#stopping-a-primary) for replicas that lack writes; 0 does not wait | 10 |
 | `--io-threads N` | Threads that write replies, up to 64. Experimental, and only in a build with `--features io-threads` | 1 |
 | `--timeout SECONDS` | Close idle connections | off |
@@ -93,9 +94,9 @@ name:
   ignored, and named in a warning at the start.
 - What turns off something `mq-kv` has not got, such as `tls-port 0`, `unixsocket ""` or
   `maxmemory-clients 0`, is taken. With it turned on the server does not start.
-- The times of replication are fixed, so `repl-timeout` and `repl-ping-replica-period` are
-  ignored: a primary pings every second, and a replica gives up after 10 seconds of silence
-  from `mq-kv`, 60 from Valkey or Redis.
+- A primary pings every second, so `repl-ping-replica-period` is ignored. `repl-timeout`
+  is for the primary alone: a replica gives up after 10 seconds of silence from `mq-kv`, 60
+  from Valkey or Redis.
 - What would change what the server does is taken only with the value that means what
   `mq-kv` does: `daemonize no`, `databases 16`, `logfile ""`, `save ""`,
   `replica-read-only yes`, `replica-serve-stale-data yes`, `replica-priority 100` and

@@ -15,7 +15,7 @@ use crate::aof::{Aof, write_entry};
 use crate::cluster::Slots;
 use crate::command::table::{self, Category, Command, KeyCmd};
 use crate::command::{Logged, encode_in};
-use crate::db::{Bytes, Databases, DbIndex};
+use crate::db::{Bytes, Databases, DbIndex, now_ms};
 use crate::replication::SNAPSHOT_END;
 use crate::resp::Args;
 use crate::slot::Slot;
@@ -266,6 +266,7 @@ impl Store {
             replica.stream.extend_from_slice(SNAPSHOT_END);
             replica.start = offset;
             replica.copying = None;
+            replica.online_since = now_ms();
         }
     }
 

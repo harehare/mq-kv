@@ -9,11 +9,11 @@ use mio::Waker;
 
 use super::backlog::{Backlog, is_quiet, new_id};
 use super::copy::Copying;
-use super::{ClientId, Replica, Store};
+use super::{ClientId, Replica, Store, millis};
 use crate::aof::snapshot;
 use crate::command::table::{self, Command, ConnectionCmd, PubSubCmd, TransactionCmd};
 use crate::command::{self, Log, Logged};
-use crate::db::{Bytes, Databases, DbIndex};
+use crate::db::{Bytes, Databases, DbIndex, now_ms};
 use crate::replication::{Ack, Event, Link, RETRY};
 use crate::resp::{self, Args, Reply};
 
@@ -298,11 +298,29 @@ impl Store {
             acked: None,
             synced: None,
             heard: None,
+            online_since: now_ms(),
             confirmed: None,
             member,
         };
         self.replicas.insert(id, replica);
         None
+    }
+
+    /// Drops the replicas that have said nothing for `repl-timeout`. They report
+    /// after all they are sent, a `PING` every second at least, so one that does
+    /// not is stuck or gone. It may come back and go on from where it was.
+    pub(super) fn drop_silent_replicas(&mut self, now: u64) {
+        let limit = millis(self.config.repl_timeout);
+
+        for (&id, replica) in &self.replicas {
+            let last = replica.heard.unwrap_or(0).max(replica.online_since);
+
+            if replica.copying.is_none() && now.saturating_sub(last) > limit {
+                eprintln!("mq-kv: dropping a replica that does not answer");
+                // One that is listed already is closed once all the same.
+                self.doomed.push(id);
+            }
+        }
     }
 
     /// `ROLE`: how clients tell a primary from a replica, and find the primary.

@@ -78,7 +78,7 @@ const AS_HERE: [(&str, &[&str]); 59] = [
 ];
 
 /// Ignored whatever the value: none changes what is kept or what is replied.
-const TUNING: [&str; 104] = [
+const TUNING: [&str; 103] = [
     "acllog-max-len",
     "active-defrag-cycle-max",
     "active-defrag-cycle-min",
@@ -161,7 +161,6 @@ const TUNING: [&str; 104] = [
     "repl-ping-replica-period",
     "repl-ping-slave-period",
     "repl-throttling-enabled",
-    "repl-timeout",
     "replica-lazy-flush",
     "server-cpulist",
     "server_cpulist",

@@ -1,4 +1,5 @@
-//! A primary stops only once its replicas have the writes, or time runs out.
+//! What a primary does about its replicas: it stops only once they have the
+//! writes, or time runs out, and drops one that says nothing.
 
 mod common;
 
@@ -94,4 +95,27 @@ fn now_waits_for_no_one() {
     client.send("SHUTDOWN NOW");
     assert!(client.closed());
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_replica_that_stops_answering_is_dropped() {
+    let addr = start(|| Config {
+        repl_timeout: Duration::from_secs(2),
+        ..Config::default()
+    });
+    let mut answering = fake_replica(addr);
+    let mut silent = fake_replica(addr);
+    let mut client = Client::new(addr);
+    client.until("INFO replication", |v| v.contains("connected_slaves:2"));
+    let started = Instant::now();
+
+    while started.elapsed() < Duration::from_secs(4) {
+        answering.send("REPLCONF ACK 0");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let told = client.run("INFO replication");
+    assert!(told.contains("connected_slaves:1"), "{told}");
+    // It was sent `PING`s until then.
+    assert!(silent.closed());
 }

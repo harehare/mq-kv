@@ -135,6 +135,8 @@ pub struct Config {
     /// How long a connection may be quiet before its other end is asked whether
     /// it is there; `None` never asks.
     pub tcp_keepalive: Option<Duration>,
+    /// How long a replica may say nothing before it is dropped.
+    pub repl_timeout: Duration,
     /// How long a stop waits for replicas that lack writes; `None` not at all.
     pub shutdown_timeout: Option<Duration>,
     /// The longest argument a client may send, and string it may make.
@@ -220,6 +222,7 @@ impl Default for Config {
             max_bulk: resp::BulkLimit::CLIENT,
             tcp_keepalive: Some(Duration::from_secs(300)),
             shutdown_timeout: Some(Duration::from_secs(10)),
+            repl_timeout: Duration::from_secs(60),
             prefetch_from: 200_000,
             slower_than: Some(Duration::from_millis(10)),
             slowlog_max: 128,
@@ -253,6 +256,8 @@ struct Replica {
     synced: Option<Offset>,
     /// When it last reported.
     heard: Option<u64>,
+    /// Since when it has had the data and been sent what changes.
+    online_since: u64,
     /// When the newest `PING` it has applied was sent.
     confirmed: Option<std::time::Instant>,
     /// Which server of the group it is.
@@ -858,6 +863,8 @@ impl Store {
         if backup_due && let Err(e) = self.begin_backup(now) {
             eprintln!("mq-kv: backup failed: {e}");
         }
+
+        self.drop_silent_replicas(now);
 
         let interval = match self.config.group_size {
             None => REPLICA_PING_MS,
