@@ -73,6 +73,12 @@ Sleep 500ms
 Enter
 Sleep 2s
 
+# Or each line that is piped in
+Type `echo "LLEN queue:jobs" | mq-kv cli -p 6399`
+Sleep 500ms
+Enter
+Sleep 2.5s
+
 Hide
 Type "kill %1"
 Enter

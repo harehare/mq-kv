@@ -15,8 +15,8 @@ use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
 use super::client::{Client, Value};
 
-/// The same mark as `mq`'s.
-const LOGO: [&str; 3] = [r"|\  /|", r"| \/ |", r"|    |"];
+/// The logo: the M of Markdown over one entry, a short key and its value.
+const LOGO: [&str; 4] = ["█▄    ▄█", "█ ▀▄▄▀ █", "█      █", "▀▀ ▀▀▀▀▀"];
 
 /// The yellow of the logo, on terminals of 24 bits and of fewer.
 #[derive(Clone, Copy)]
@@ -156,11 +156,13 @@ fn welcome(paint: Paint, addr: &str) {
         ),
         paint.dim(&format!("connected to {addr}")),
         format!("Type {} to see how to use it.", paint.yellow("help")),
+        String::new(),
     ];
     println!();
 
     for (mark, line) in LOGO.iter().zip(lines) {
-        println!("  {}   {line}", paint.yellow(mark));
+        // The bars are one wider than the letter.
+        println!("  {}   {line}", paint.yellow(&format!("{mark:<9}")));
     }
 
     println!();
