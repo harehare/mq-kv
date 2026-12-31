@@ -66,6 +66,17 @@ until you switch over; see
 mq-kv --aof data.aof --import-rdb dump.rdb
 ```
 
+## Terminal UI
+
+`mq-kv tui` browses the keys of a running server, shows what each one holds, and runs commands.
+
+```bash
+mq-kv tui                      # 127.0.0.1:6380
+mq-kv tui 10.0.0.5:6380 --pass secret
+```
+
+![mq-kv tui](assets/demo.gif)
+
 ## Playground
 
 The data commands also run in a browser, as WebAssembly, with no server:

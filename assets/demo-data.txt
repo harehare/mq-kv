@@ -1,0 +1,13 @@
+SET greeting "hello, mq-kv"
+SET visits 1042
+SET session:8f2a "user:1" EX 3600
+HSET user:1 name Alice role admin city Tokyo
+HSET user:2 name Bob role member city Osaka
+RPUSH queue:jobs resize-image send-mail build-report
+SADD tags rust database markdown
+ZADD leaderboard 4200 alice 3100 bob 2800 carol
+XADD events * type login user alice
+XADD events * type upload user bob
+MD.SET docs:readme "# mq-kv\n\nAn in-memory store.\n\n## Install\n\nRun `cargo install`.\n\n## Usage\n\n- Start the server\n- Connect with any client\n"
+MEM.ADD agent:notes "The user prefers short answers" IMPORTANCE 8 TAG style
+MEM.ADD agent:notes "The project is written in Rust" TAG project

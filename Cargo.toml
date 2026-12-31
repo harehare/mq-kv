@@ -19,6 +19,7 @@ mio = { version = "1.2", features = ["net", "os-poll"] }
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
 signal-hook = "0.4.6"
 libc = "0.2"
+ratatui = { version = "0.30", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sha1 = "0.10"
@@ -26,6 +27,9 @@ sha2 = "0.10"
 web-time = "1"
 
 [features]
+default = ["tui"]
+# `mq-kv tui`, which browses the keys of a running server.
+tui = ["dep:ratatui"]
 # Replies are written on other threads, with `--io-threads`. Experimental.
 io-threads = []
 

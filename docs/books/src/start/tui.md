@@ -1,0 +1,39 @@
+# Terminal UI
+
+`mq-kv tui` opens a full-screen view of a running server: its keys on the left, what the selected one holds on the right, and a line to run commands below.
+
+```bash
+mq-kv tui                        # 127.0.0.1:6380
+mq-kv tui 10.0.0.5:6380          # another server
+mq-kv tui --user admin --pass secret
+MQKV_PASSWORD=secret mq-kv tui   # the password is not in the list of processes
+```
+
+It connects as any client does, so ACL rules apply to it. TLS is not supported yet.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` (or `↓` / `↑`) | Select a key |
+| `g` / `G` | First or last key |
+| `d` / `u` (or PageDown / PageUp) | Scroll what is shown on the right |
+| `/` | Filter by name: a word is looked for anywhere, `*`, `?` and `[` make it a pattern |
+| `:` | Type a command; `↑` / `↓` recall earlier ones |
+| `r` | List the keys again |
+| `Esc` | Drop the filter, or go back from a reply to the selected key |
+| `q` / `Ctrl+C` | Quit |
+
+## What is read
+
+Keys are listed with `SCAN`, 500 at a time, and more as you move past the last one. A `+` after the count says that there are more. Of a collection the first 200 items are shown (of a stream the newest), of a string the first 64 KiB, and of an agent memory the notes with IDs up to 200.
+
+Looking does not count as using a key: the connection says `CLIENT NO-TOUCH ON`. Commands that reply more than once, such as `SUBSCRIBE` and `MONITOR`, are refused.
+
+## Without it
+
+The terminal UI is the `tui` cargo feature, which is on by default:
+
+```bash
+cargo build --release --no-default-features
+```

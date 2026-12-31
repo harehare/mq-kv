@@ -1,4 +1,6 @@
 mod options;
+#[cfg(feature = "tui")]
+mod tui;
 mod valkey_conf;
 
 use std::io;
@@ -38,6 +40,12 @@ fn check_aof(path: &Path, fix: Option<Fix>) -> io::Result<()> {
 }
 
 fn run() -> io::Result<()> {
+    // A file of this name is still read as `./tui`.
+    #[cfg(feature = "tui")]
+    if std::env::args().nth(1).is_some_and(|a| a == "tui") {
+        return tui::run(std::env::args().skip(2).collect());
+    }
+
     let Some(options) = Options::read(std::env::args().skip(1).collect())? else {
         return Ok(());
     };
