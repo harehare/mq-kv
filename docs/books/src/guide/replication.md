@@ -16,6 +16,16 @@ others. A [group](#automatic-failover) does it by itself.
   [follow a Valkey or Redis primary](persistence.md#without-stopping-writes) to move over, but
   neither can be a replica of `mq-kv`.
 
+## Stopping a primary
+
+`SHUTDOWN`, `SIGTERM` and `SIGINT` do not leave replicas behind. Where one lacks writes, the
+primary holds new ones back, and stops once all that follow it have them, or after
+`shutdown-timeout` seconds (10). Reads go on meanwhile. So no answered write is lost when a
+replica takes over after a planned restart.
+
+`SHUTDOWN NOW` does not wait, and `SHUTDOWN ABORT` calls the stop off. A second signal ends
+the process at once. Replicas still being sent their first copy are not waited for.
+
 ## Waiting for writes
 
 A write is answered before any replica has it. To know that it has arrived, run one of

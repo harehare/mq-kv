@@ -56,6 +56,7 @@ parameters! {
     Timeout => "timeout",
     ProtoMaxBulkLen => "proto-max-bulk-len",
     TcpKeepalive => "tcp-keepalive",
+    ShutdownTimeout => "shutdown-timeout",
     SlowlogLogSlowerThan => "slowlog-log-slower-than",
     SlowlogMaxLen => "slowlog-max-len",
     HotkeysTopK => "hotkeys-top-k",
@@ -138,6 +139,7 @@ impl Parameter {
             Self::Maxmemory
             | Self::TrackingTableMaxKeys
             | Self::Timeout
+            | Self::ShutdownTimeout
             | Self::LatencyMonitorThreshold
             | Self::MinReplicasToWrite
             | Self::MinReplicasMaxLag
@@ -173,6 +175,7 @@ impl Parameter {
             Self::Timeout => seconds(c.idle_timeout),
             Self::ProtoMaxBulkLen => c.max_bulk.get().to_string(),
             Self::TcpKeepalive => seconds(c.tcp_keepalive),
+            Self::ShutdownTimeout => seconds(c.shutdown_timeout),
             Self::SlowlogLogSlowerThan | Self::CommandlogExecutionSlowerThan => {
                 micros(c.slower_than)
             }
@@ -339,6 +342,10 @@ impl Parameter {
                 Box::new(move |s| s.config.max_bulk = limit)
             }
             // Of connections from now on, as in Valkey.
+            Self::ShutdownTimeout => {
+                let n = time(number()?, Duration::from_secs);
+                Box::new(move |s| s.config.shutdown_timeout = n)
+            }
             Self::TcpKeepalive => {
                 let n = number().filter(|&n| n <= i32::MAX as u64)?;
                 let n = time(n, Duration::from_secs);

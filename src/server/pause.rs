@@ -76,9 +76,9 @@ impl Store {
 
     fn paused(&self) -> Option<Scope> {
         let asked = self.pauses.asked.map(|(scope, _)| scope);
-        let failover = (self.holds_writes_for_failover() || self.handover_end().is_some())
-            .then_some(Scope::Writes);
-        asked.or(failover)
+        let held =
+            self.holds_writes_for_failover() || self.handover_end().is_some() || self.is_leaving();
+        asked.or(held.then_some(Scope::Writes))
     }
 
     /// Whether the data is to stay as it is, but for what replicas are sent.

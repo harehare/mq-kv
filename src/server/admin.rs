@@ -77,7 +77,7 @@ impl Store {
             ServerCmd::Role => self.role(),
             ServerCmd::Replicaof | ServerCmd::Slaveof => self.replicaof(args),
             ServerCmd::Failover => self.failover_command(args),
-            ServerCmd::Shutdown => match self.shutdown(args) {
+            ServerCmd::Shutdown => match self.shutdown(Some(id), args) {
                 // The connection closes instead.
                 None => return Ok(None),
                 Some(refused) => refused,

@@ -15,7 +15,7 @@ pub enum Verdict {
 }
 
 /// Taken only with a value that means what mq-kv does.
-const AS_HERE: [(&str, &[&str]); 60] = [
+const AS_HERE: [(&str, &[&str]); 59] = [
     ("aof-load-truncated", &["yes"]),
     ("availability-zone", &[""]),
     ("bind-source-addr", &[""]),
@@ -61,7 +61,6 @@ const AS_HERE: [(&str, &[&str]); 60] = [
     ("save", &[""]),
     ("shutdown-on-sigint", &["default"]),
     ("shutdown-on-sigterm", &["default"]),
-    ("shutdown-timeout", &["0"]),
     ("slave-announce-ip", &[""]),
     ("slave-announce-port", &["0"]),
     ("slave-ignore-maxmemory", &["yes"]),

@@ -582,7 +582,7 @@ fn what_is_often_set_for_valkey_or_redis_does_not_stop_the_start() {
                 hash-max-ziplist-entries 512\nserver-cpulist 0-3\nmaxmemory-clients 0\n\
                 tls-port 0\nunixsocket \"\"\nslave-read-only yes\nmasteruser someone\n\
                 masterauth secret\nrepl-timeout 120\nrepl-ping-replica-period 5\n\
-                cluster-require-full-coverage yes\nshutdown-on-sigterm default\n";
+                cluster-require-full-coverage yes\nshutdown-on-sigterm default\nshutdown-timeout 10\n";
     let (mut child, said, addr) = start_with(&dir, conf);
     child.kill().ok();
     child.wait().unwrap();
@@ -594,7 +594,6 @@ fn what_is_often_set_for_valkey_or_redis_does_not_stop_the_start() {
         "unixsocket /tmp/s",
         "maxmemory-clients 1gb",
         "cluster-require-full-coverage no",
-        "shutdown-timeout 10",
     ] {
         let (mut child, said, addr) = start_with(&dir, &format!("port 0\n{line}\n"));
         child.kill().ok();

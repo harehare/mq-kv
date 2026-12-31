@@ -28,6 +28,7 @@ to mean no TCP at all.)
 | `--maxmemory-samples N` | Keys looked at for each one evicted, up to 64 | 5 |
 | `--activedefrag yes\|no` | Pack data together when much memory lies free between it | `no` |
 | `--maxclients N` | Connections at once | 10000 |
+| `--shutdown-timeout SECONDS` | [How long a stop waits](../guide/replication.md#stopping-a-primary) for replicas that lack writes; 0 does not wait | 10 |
 | `--io-threads N` | Threads that write replies, up to 64. Experimental, and only in a build with `--features io-threads` | 1 |
 | `--timeout SECONDS` | Close idle connections | off |
 | `--tcp-keepalive SECONDS` | Ask a quiet connection whether its other end is still there, and close it if not; 0 never asks | 300 |

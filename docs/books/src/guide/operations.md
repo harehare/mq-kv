@@ -3,7 +3,7 @@
 | Need | How |
 | --- | --- |
 | Find slow commands | `SLOWLOG GET`, `INFO commandstats` |
-| Stop the server | `SHUTDOWN`, `SIGTERM` or `SIGINT`: the log is synced first; a second signal ends it at once |
+| Stop the server | `SHUTDOWN`, `SIGTERM` or `SIGINT`: replicas are [waited for](replication.md#stopping-a-primary) and the log is synced first; a second signal ends it at once |
 | Change settings | `CONFIG SET`; `CONFIG REWRITE` keeps it in the [configuration file](../start/options.md#configuration-file). Paths cannot be changed |
 | See what a setting takes | `CONFIG INFO pattern`: its type, range or values, and whether it can be changed |
 | Limit memory | `--maxmemory` with `--maxmemory-policy` |

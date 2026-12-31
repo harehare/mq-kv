@@ -28,6 +28,7 @@ mod quorum;
 mod replica;
 mod resp3;
 mod session;
+mod shutdown;
 mod sync;
 mod term;
 mod tracking;
@@ -134,6 +135,8 @@ pub struct Config {
     /// How long a connection may be quiet before its other end is asked whether
     /// it is there; `None` never asks.
     pub tcp_keepalive: Option<Duration>,
+    /// How long a stop waits for replicas that lack writes; `None` not at all.
+    pub shutdown_timeout: Option<Duration>,
     /// The longest argument a client may send, and string it may make.
     pub max_bulk: resp::BulkLimit,
     /// How long a client may be idle before it is closed; `None` for ever.
@@ -216,6 +219,7 @@ impl Default for Config {
             idle_timeout: None,
             max_bulk: resp::BulkLimit::CLIENT,
             tcp_keepalive: Some(Duration::from_secs(300)),
+            shutdown_timeout: Some(Duration::from_secs(10)),
             prefetch_from: 200_000,
             slower_than: Some(Duration::from_millis(10)),
             slowlog_max: 128,
@@ -318,6 +322,8 @@ pub struct Store {
     /// Whose command is running.
     running: Option<ClientId>,
     failover: Option<failover::Failover>,
+    /// A stop that waits for replicas.
+    leaving: Option<shutdown::Leaving>,
     /// Where this server listens, once it does.
     port: Option<u16>,
     unsynced: sync::Unsynced,
@@ -396,6 +402,7 @@ impl Store {
             importing: HashSet::new(),
             running: None,
             failover: None,
+            leaving: None,
             port: None,
             unsynced: Default::default(),
             hold: None,

@@ -93,7 +93,8 @@ fn sources(spec: &Spec, args: &[Bytes]) -> Vec<Bytes> {
 impl Store {
     /// Whether the client is waiting, and so runs nothing else.
     pub(super) fn is_blocked(&self, id: ClientId) -> bool {
-        self.sessions.get(&id).is_some_and(|s| s.blocked.is_some())
+        let blocked = self.sessions.get(&id).is_some_and(|s| s.blocked.is_some());
+        blocked || self.asked_to_leave(id)
     }
 
     /// Makes a client wait. `empty` is what it gets if it times out.
@@ -302,7 +303,12 @@ impl Store {
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         let waiting = self.blocking.deadlines.first().map(|&(at, _)| at);
         let retry = self.blocking.retries.first().map(|&(at, _)| at);
-        let others = [self.pause_end(), self.failover_deadline(), retry];
+        let others = [
+            self.pause_end(),
+            self.failover_deadline(),
+            self.leaving_deadline(),
+            retry,
+        ];
         others.into_iter().chain([waiting]).flatten().min()
     }
 
