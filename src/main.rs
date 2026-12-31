@@ -40,20 +40,19 @@ fn check_aof(path: &Path, fix: Option<Fix>) -> io::Result<()> {
 }
 
 fn run() -> io::Result<()> {
-    // A file of this name is still read as `./cli`.
+    let Some(options) = Options::read(std::env::args().skip(1).collect())? else {
+        return Ok(());
+    };
+
     #[cfg(feature = "cli")]
-    if std::env::args().nth(1).is_some_and(|a| a == "cli") {
+    if let Some(options::Subcommands::Cli(client)) = &options.subcommand {
         // What went wrong was told by the reply.
-        if !cli::run(std::env::args().skip(2).collect())? {
+        if !cli::run(client)? {
             std::process::exit(1);
         }
 
         return Ok(());
     }
-
-    let Some(options) = Options::read(std::env::args().skip(1).collect())? else {
-        return Ok(());
-    };
 
     // As Valkey does: what follows is found from there.
     let file = options.file.as_ref().map(std::path::absolute).transpose()?;

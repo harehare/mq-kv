@@ -79,6 +79,14 @@ fn io_threads(given: &str) -> Result<NonZeroUsize, String> {
     number.ok_or_else(|| "must be from 1 to 64".into())
 }
 
+/// What is run instead of the server.
+#[cfg(feature = "cli")]
+#[derive(clap::Subcommand)]
+pub enum Subcommands {
+    // Boxed: far larger than none.
+    Cli(Box<crate::cli::Options>),
+}
+
 // What is left out keeps the value `Config` gives it.
 #[derive(Parser)]
 #[command(
@@ -87,9 +95,15 @@ fn io_threads(given: &str) -> Result<NonZeroUsize, String> {
     about = ABOUT,
     after_help = AFTER_HELP,
     override_usage = "mq-kv [FILE] [OPTIONS] [ADDR]",
+    // After an option, `cli` is not taken for the subcommand.
+    args_conflicts_with_subcommands = true,
+    disable_help_subcommand = true,
     args_override_self = true
 )]
 pub struct Options {
+    #[cfg(feature = "cli")]
+    #[command(subcommand)]
+    pub subcommand: Option<Subcommands>,
     /// Where to listen [default: 127.0.0.1:6380]
     #[arg(value_name = "ADDR")]
     address: Option<String>,
@@ -430,6 +444,13 @@ impl Options {
     /// Reads the arguments the program was given, and the file that the first
     /// names. `None` if they only asked for help or the version.
     pub fn read(mut given: Vec<String>) -> io::Result<Option<Self>> {
+        // What follows is for the client, not settings of a server. A file of
+        // this name is still read as `./cli`.
+        #[cfg(feature = "cli")]
+        if given.first().is_some_and(|first| first == "cli") {
+            return Self::parsed(&given).map(|m| m.map(|(options, _)| options));
+        }
+
         // As in `valkey-server FILE`. What is not an address is taken for a file.
         let file = given
             .first()
@@ -457,7 +478,21 @@ impl Options {
 
         words.extend(given);
         let (words, settings) = split_settings(words)?;
-        let matches = match matches(&words) {
+        let Some((mut options, matches)) = Self::parsed(&words)? else {
+            return Ok(None);
+        };
+        let mut addrs = options.listen_on(&matches).into_iter();
+        // The first is the one others are told of.
+        options.addr = addrs.next().map(|(addr, _)| addr).unwrap_or_default();
+        options.also = addrs.collect();
+        options.file = file;
+        options.settings = settings;
+        Ok(Some(options))
+    }
+
+    /// What clap makes of `words`, or `None` once help or the version is told.
+    fn parsed(words: &[String]) -> io::Result<Option<(Self, ArgMatches)>> {
+        let matches = match matches(words) {
             Ok(matches) => matches,
             Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
                 e.print()?;
@@ -469,14 +504,8 @@ impl Options {
                 return Err(io::Error::other(message.trim_end().to_string()));
             }
         };
-        let mut options = Self::from_arg_matches(&matches).map_err(io::Error::other)?;
-        let mut addrs = options.listen_on(&matches).into_iter();
-        // The first is the one others are told of.
-        options.addr = addrs.next().map(|(addr, _)| addr).unwrap_or_default();
-        options.also = addrs.collect();
-        options.file = file;
-        options.settings = settings;
-        Ok(Some(options))
+        let options = Self::from_arg_matches(&matches).map_err(io::Error::other)?;
+        Ok(Some((options, matches)))
     }
 
     /// ADDR, with the hosts and port that were given after it: each address to

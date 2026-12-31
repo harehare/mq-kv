@@ -25,8 +25,8 @@ use local::Local;
 ///
 /// Without a command they are read from a prompt, or from what is piped in.
 #[derive(Parser)]
-#[command(name = "mq-kv cli", disable_help_flag = true)]
-struct Options {
+#[command(disable_help_flag = true)]
+pub struct Options {
     /// The server's host
     #[arg(short = 'h', long, value_name = "HOST", default_value = "127.0.0.1")]
     host: String,
@@ -87,20 +87,13 @@ struct Options {
     command: Vec<String>,
 }
 
-/// Runs it with what follows `cli` on the command line. False if a command got
-/// an error for a reply.
-pub fn run(args: Vec<String>) -> io::Result<bool> {
-    let options = match Options::try_parse_from(std::iter::once("cli".to_string()).chain(args)) {
-        Ok(options) => options,
-        // Help is not a failure.
-        Err(e) if !e.use_stderr() => return e.print().map(|()| true),
-        Err(e) => return Err(io::Error::other(e.to_string())),
-    };
+/// Runs it. False if a command got an error for a reply.
+pub fn run(options: &Options) -> io::Result<bool> {
     let local = options
         .local
         .then(|| Local::start(options.aof.clone()))
         .transpose()?;
-    let result = serve(&options, local.as_ref());
+    let result = serve(options, local.as_ref());
     let stopped = local.map_or(Ok(()), Local::stop);
     result.and_then(|ok| stopped.map(|()| ok))
 }
