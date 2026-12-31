@@ -37,9 +37,10 @@ fn a_connection_over_tls_is_kept_and_made_again() {
     let tls = tls_client_config(&dir.join("ca.pem"), None).unwrap();
     let server = |name: &str| Server {
         addr: addr.clone(),
-        tls: Some((tls.clone(), name.to_string())),
+        tls: Some((tls.clone(), Some(name.to_string()))),
         login: None,
         resp3: true,
+        follow: false,
     };
     assert!(Client::connect(server("another.example")).is_err());
     let mut client = Client::connect(server("localhost")).unwrap();

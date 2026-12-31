@@ -37,12 +37,14 @@ pub enum Value {
 pub struct Server {
     /// `host:port`.
     pub addr: String,
-    /// For TLS, with the name its certificate is to be for.
-    pub tls: Option<(Arc<ClientConfig>, String)>,
+    /// For TLS, with the name its certificate is to be for if not the host.
+    pub tls: Option<(Arc<ClientConfig>, Option<String>)>,
     /// Sent to `AUTH`.
     pub login: Option<Vec<String>>,
     /// Whether to ask for RESP3.
     pub resp3: bool,
+    /// Whether to go where a node of a cluster says a key is.
+    pub follow: bool,
 }
 
 trait Duplex: Read + Write {}
@@ -98,6 +100,8 @@ pub struct Client {
     connection: Option<Connection>,
     /// What `SELECT` last chose, for the next connection.
     db: Option<String>,
+    /// Whether commands are being queued since `MULTI`.
+    queuing: bool,
     /// What was pushed while a reply was awaited.
     pushed: Vec<Value>,
 }
@@ -108,6 +112,7 @@ impl Client {
             server,
             connection: None,
             db: None,
+            queuing: false,
             pushed: Vec::new(),
         };
 
@@ -121,14 +126,14 @@ impl Client {
         &self.server.addr
     }
 
-    fn open(&self) -> io::Result<Connection> {
-        let addr = &self.server.addr;
+    fn open(&self, addr: &str) -> io::Result<Connection> {
         let socket = TcpStream::connect(addr)
             .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;
         socket.set_write_timeout(Some(PATIENCE))?;
         let stream: Box<dyn Duplex> = match &self.server.tls {
             Some((config, name)) => {
-                let name = ServerName::try_from(name.clone()).map_err(io::Error::other)?;
+                let name = name.clone().unwrap_or_else(|| host(addr).into());
+                let name = ServerName::try_from(name).map_err(io::Error::other)?;
                 let tls = ClientConnection::new(config.clone(), name).map_err(io::Error::other)?;
                 Box::new(StreamOwned::new(tls, socket.try_clone()?))
             }
@@ -161,9 +166,46 @@ impl Client {
         self.db.as_deref().filter(|db| *db != "0")
     }
 
-    /// Runs one command. After an error of the connection the next call makes
-    /// another, as a reply of this one may still arrive.
+    pub fn queuing(&self) -> bool {
+        self.queuing
+    }
+
+    /// Runs one command, going on to other nodes of a cluster if asked to.
     pub fn call(&mut self, args: &[&str]) -> io::Result<Value> {
+        // What is queued is on this node, and would be left behind.
+        let follow = self.server.follow && !self.queuing;
+        let mut reply = self.call_here(args)?;
+
+        for _ in 0..MOST_REDIRECTS {
+            if !follow {
+                break;
+            }
+
+            match redirect(&reply, &self.server.addr) {
+                Some(Redirect::Moved(to)) => {
+                    eprintln!("-> redirected to {to}");
+                    self.server.addr = to;
+                    self.connection = None;
+                    reply = self.call_here(args)?;
+                }
+                // For this once: the slot is on its way there.
+                Some(Redirect::Ask(to)) => {
+                    let mut there = self.open(&to)?;
+                    there.tell(&["ASKING"])?;
+                    there.send(args)?;
+                    reply = read(&mut there.stream)?;
+                }
+                None => break,
+            }
+        }
+
+        Ok(reply)
+    }
+
+    /// Runs one command on the node connected to. After an error of the
+    /// connection the next call makes another, as a reply of this one may still
+    /// arrive.
+    fn call_here(&mut self, args: &[&str]) -> io::Result<Value> {
         // The server may have dropped one left idle. Seen before sending, so
         // that no command is sent twice.
         let kept = self
@@ -172,7 +214,10 @@ impl Client {
             .and_then(|mut c| (!c.closed()).then_some(c));
         let mut connection = match kept {
             Some(connection) => connection,
-            None => self.open()?,
+            None => {
+                self.queuing = false;
+                self.open(&self.server.addr)?
+            }
         };
         connection.send(args)?;
         // In RESP3 these are answered by pushes.
@@ -186,11 +231,7 @@ impl Client {
             }
         };
         self.connection = Some(connection);
-
-        if !matches!(reply, Value::Error(_)) {
-            self.remember(args);
-        }
-
+        self.remember(args, !matches!(reply, Value::Error(_)));
         Ok(reply)
     }
 
@@ -205,11 +246,22 @@ impl Client {
         std::mem::take(&mut self.pushed)
     }
 
-    /// Keeps what the next connection has to be told again.
-    fn remember(&mut self, args: &[&str]) {
+    /// Keeps what the next connection has to be told again, and whether
+    /// commands are queued.
+    fn remember(&mut self, args: &[&str], ok: bool) {
         let is = |name: &str| args.first().is_some_and(|a| a.eq_ignore_ascii_case(name));
 
+        // `EXEC` ends it even with an error.
+        if is("EXEC") || (ok && (is("DISCARD") || is("RESET"))) {
+            self.queuing = false;
+        }
+
+        if !ok {
+            return;
+        }
+
         match args {
+            [_] if is("MULTI") => self.queuing = true,
             [_, db] if is("SELECT") => self.db = Some((*db).into()),
             [_, login @ ..] if is("AUTH") => {
                 self.server.login = Some(login.iter().map(|&a| a.to_string()).collect());
@@ -229,6 +281,60 @@ impl Client {
             _ => {}
         }
     }
+}
+
+/// As many as `redis-cli` goes, or nodes that send each other's way for ever
+/// would not be given up on.
+const MOST_REDIRECTS: usize = 16;
+
+/// Where a key is said to be.
+#[derive(Debug, PartialEq)]
+enum Redirect {
+    Moved(String),
+    Ask(String),
+}
+
+/// The host of `host:port`, without brackets.
+fn host(addr: &str) -> &str {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// `host:port`, with the brackets an IPv6 address needs.
+pub fn address(host: &str, port: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// What `MOVED slot host:port` or `ASK slot host:port` says, from the node at
+/// `from`.
+fn redirect(reply: &Value, from: &str) -> Option<Redirect> {
+    let Value::Error(e) = reply else {
+        return None;
+    };
+    let mut words = e.split(' ');
+    let kind = words.next()?;
+    let (to, port) = words.nth(1)?.rsplit_once(':')?;
+    // A node that does not know its own address leaves it out.
+    let to = if to.is_empty() {
+        host(from)
+    } else {
+        host_of(to)
+    };
+    let to = address(to, port);
+
+    match kind {
+        "MOVED" => Some(Redirect::Moved(to)),
+        "ASK" => Some(Redirect::Ask(to)),
+        _ => None,
+    }
+}
+
+fn host_of(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
 }
 
 /// Reads one reply.
@@ -332,5 +438,20 @@ mod tests {
         for value in expected {
             assert_eq!(read(&mut from).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn redirects_are_understood() {
+        let of = |text: &str| redirect(&Value::Error(text.into()), "[::1]:1");
+        assert_eq!(
+            of("MOVED 5 10.0.0.2:7001"),
+            Some(Redirect::Moved("10.0.0.2:7001".into()))
+        );
+        assert_eq!(
+            of("ASK 5 ::2:7001"),
+            Some(Redirect::Ask("[::2]:7001".into()))
+        );
+        assert_eq!(of("ASK 5 :7001"), Some(Redirect::Ask("[::1]:7001".into())));
+        assert_eq!(of("ERR MOVED 5 a:1"), None);
     }
 }

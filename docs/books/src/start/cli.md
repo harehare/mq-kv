@@ -17,6 +17,7 @@ MQKV_PASSWORD=secret mq-kv cli     # the password is not in the list of processe
 | `-a`, `--pass` | The password, also `MQKV_PASSWORD` |
 | `--user` | The user, with a password |
 | `-n`, `--db` | The database |
+| `-c`, `--cluster` | Follow the redirections of a cluster |
 | `-3` | Speak RESP3, as `HELLO 3` does |
 | `--tls` | Connect over TLS, with `--cacert` |
 | `--cacert FILE` | The certificate that signed the server's |
@@ -44,6 +45,10 @@ A command given on the command line or piped in that gets an error makes `mq-kv 
 mq-kv cli --tls --cacert ca.pem -h db.example.com -p 6380
 mq-kv cli --tls --cacert ca.pem --cert client.pem --key client.key
 ```
+
+## Clusters
+
+With `-c`, a `MOVED` reply moves the client to the node that has the key, and `ASK` sends that one command there, as `redis-cli -c` does. Inside `MULTI` nothing is followed, as what is queued would be left behind.
 
 ## Without a running server
 

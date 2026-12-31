@@ -81,6 +81,7 @@ impl Local {
             tls: None,
             login: Some(vec![self.password.clone()]),
             resp3: false,
+            follow: false,
         }
     }
 

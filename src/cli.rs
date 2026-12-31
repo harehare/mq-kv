@@ -18,7 +18,7 @@ use clap::{ArgAction, Parser};
 use mq_kv::config_file;
 use mq_kv::transport::tls_client_config;
 
-use client::{Client, Server, Value};
+use client::{Client, Server, Value, address};
 use local::Local;
 
 /// Runs commands on a server
@@ -48,6 +48,9 @@ pub struct Options {
     /// The database
     #[arg(short = 'n', long, value_name = "DB")]
     db: Option<u32>,
+    /// Follows the redirections of a cluster
+    #[arg(short, long)]
+    cluster: bool,
     /// Speaks RESP3
     #[arg(short = '3')]
     resp3: bool,
@@ -106,6 +109,7 @@ fn server(options: &Options, local: Option<&Local>) -> io::Result<Server> {
             tls: None,
             login: Some(vec![local.password.clone()]),
             resp3: options.resp3,
+            follow: options.cluster,
         });
     }
 
@@ -113,17 +117,17 @@ fn server(options: &Options, local: Option<&Local>) -> io::Result<Server> {
         Some(ca) => {
             let identity: Option<(&Path, &Path)> =
                 options.cert.as_deref().zip(options.key.as_deref());
-            let name = options.sni.as_ref().unwrap_or(&options.host).clone();
-            Some((tls_client_config(ca, identity)?, name))
+            Some((tls_client_config(ca, identity)?, options.sni.clone()))
         }
         None => None,
     };
     let login = options.pass.clone();
     Ok(Server {
-        addr: address(&options.host, options.port),
+        addr: address(&options.host, &options.port.to_string()),
         tls,
         login: login.map(|pass| options.user.clone().into_iter().chain([pass]).collect()),
         resp3: options.resp3,
+        follow: options.cluster,
     })
 }
 
@@ -158,15 +162,6 @@ fn serve(options: &Options, local: Option<&Local>) -> io::Result<bool> {
     }
 
     Ok(ok)
-}
-
-/// `host:port`, with the brackets an IPv6 address needs.
-fn address(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
 }
 
 /// Runs a line as it was typed or piped in.
@@ -234,7 +229,10 @@ mod tests {
         let options = parse(&[
             "-h", "::1", "-p", "7000", "-n", "2", "ZRANGE", "k", "0", "-1",
         ]);
-        assert_eq!(address(&options.host, options.port), "[::1]:7000");
+        assert_eq!(
+            address(&options.host, &options.port.to_string()),
+            "[::1]:7000"
+        );
         assert_eq!(options.db, Some(2));
         assert_eq!(options.command, ["ZRANGE", "k", "0", "-1"]);
     }

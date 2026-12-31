@@ -130,17 +130,20 @@ fn command_names(client: &mut Client) -> Vec<String> {
     names
 }
 
-/// Whether a line may stay in the history file, which others might read.
+/// Whether a line is worth keeping in the history, and may stay in its file,
+/// which others might read.
 fn keeps(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
     let mut words = line.split_whitespace();
-    let secret = match words.next() {
+    let unwanted = match words.next() {
+        // Not secrets, but the first thing `↑` would otherwise bring up.
+        Some("exit" | "quit") => true,
         Some("auth" | "hello" | "migrate") => true,
         Some("acl") => words.next() == Some("setuser"),
         Some("config") => line.contains("pass") || line.contains("auth"),
         _ => false,
     };
-    !secret
+    !unwanted
 }
 
 fn history_file() -> Option<PathBuf> {
@@ -199,11 +202,9 @@ pub fn run(client: &mut Client, raw: bool) -> io::Result<()> {
         let _ = editor.load_history(path);
     }
 
-    let mut queuing = false;
-
     loop {
         let db = client.db().map(|db| format!("[{db}]")).unwrap_or_default();
-        let state = if queuing { "(TX)" } else { "" };
+        let state = if client.queuing() { "(TX)" } else { "" };
         let prompt = format!("{}{db}{state}> ", client.addr());
 
         let line = match editor.readline(&prompt) {
@@ -227,22 +228,10 @@ pub fn run(client: &mut Client, raw: bool) -> io::Result<()> {
             "exit" | "quit" => break,
             "clear" => editor.clear_screen().map_err(io::Error::other)?,
             "help" => println!("{HELP}"),
-            lower => {
-                let ran = super::run_line(client, line, raw, &mut io::stdout().lock());
-
-                match ran {
-                    Ok(true) => match lower.split_whitespace().next() {
-                        Some("multi") => queuing = true,
-                        Some("exec" | "discard" | "reset") => queuing = false,
-                        _ => {}
-                    },
-                    // `EXEC` ends it even so.
-                    Ok(false) => queuing &= lower != "exec",
-                    // The next line connects again.
-                    Err(e) => {
-                        queuing = false;
-                        eprintln!("mq-kv: {e}");
-                    }
+            _ => {
+                // The next line connects again.
+                if let Err(e) = super::run_line(client, line, raw, &mut io::stdout().lock()) {
+                    eprintln!("mq-kv: {e}");
                 }
             }
         }
@@ -273,7 +262,7 @@ mod tests {
 
     #[test]
     fn secrets_stay_out_of_the_history() {
-        assert!(!keeps("AUTH secret"));
+        assert!(!keeps("AUTH secret") && !keeps("exit"));
         assert!(!keeps("config set requirepass secret"));
         assert!(!keeps("ACL SETUSER a on >secret"));
         assert!(keeps("CONFIG GET maxmemory") && keeps("ACL LIST") && keeps("SET auth 1"));
