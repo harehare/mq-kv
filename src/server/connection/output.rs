@@ -8,6 +8,9 @@ use crate::position::Offset;
 use crate::resp::BulkLimit;
 use crate::transport::Transport;
 
+/// The most one write is given on Windows.
+const WINDOWS_WRITE: usize = 64 * 1024;
+
 /// Fewer bytes are sent sooner than a thread takes them up.
 const LEAST_LENT: usize = 16 * 1024;
 /// A client this far behind on reading replies is dropped.
@@ -193,7 +196,15 @@ impl Output {
         let end = end.unwrap_or(self.bytes.len());
 
         while self.sent < end {
-            match stream.write(&self.bytes[self.sent..end]) {
+            // Windows takes all of a buffer at once, however large, and what
+            // the other end has not read would then not be seen here.
+            let upto = if cfg!(windows) {
+                end.min(self.sent + WINDOWS_WRITE)
+            } else {
+                end
+            };
+
+            match stream.write(&self.bytes[self.sent..upto]) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     self.sent += n;

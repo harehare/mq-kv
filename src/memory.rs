@@ -139,7 +139,44 @@ mod os {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+mod os {
+    use std::ffi::c_void;
+
+    /// `PROCESS_MEMORY_COUNTERS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        /// Pools and the page file.
+        other: [usize; 6],
+    }
+
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut Counters, size: u32)
+        -> i32;
+    }
+
+    pub fn purge() {}
+
+    pub fn resident() -> Option<usize> {
+        let size = size_of::<Counters>() as u32;
+        let mut counters = Counters {
+            size,
+            ..Counters::default()
+        };
+        // SAFETY: the first gives a handle to this process that is never closed,
+        // and `counters` may be written for `size` bytes, laid out as asked.
+        let done = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+        (done != 0).then_some(counters.working_set)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod os {
     pub fn purge() {}
 
