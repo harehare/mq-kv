@@ -546,30 +546,88 @@ pub enum SortedSet {
     Large(Box<Ranked>),
 }
 
-/// The bytes a score is packed as: a small whole number takes less.
-fn pack_score(score: f64) -> ([u8; 8], usize) {
-    let mut out = [0; 8];
-    let whole = score as i32;
+/// What a number of decimal places divides by. Each is exact as an `f64`.
+const SCALES: [f64; 4] = [10.0, 100.0, 1_000.0, 10_000.0];
+/// Bytes of a large whole number, such as a time in milliseconds.
+const LONG: usize = 6;
 
-    if f64::from(whole) != score {
-        return (score.to_le_bytes(), 8);
+/// A score as the bytes it is packed as. Their number tells what they are:
+///
+/// | Bytes | What |
+/// | --- | --- |
+/// | 1, 2, 4, 6 | A whole number |
+/// | 3, 5 | The decimal places, then the digits as a whole number of 2 or 4 bytes |
+/// | 8 | The `f64` itself |
+struct PackedScore {
+    bytes: [u8; 8],
+    len: usize,
+}
+
+impl PackedScore {
+    /// The shortest form that gives back exactly `score`, which is not `-0.0`.
+    fn new(score: f64) -> Self {
+        Self::whole(score)
+            .or_else(|| Self::fraction(score))
+            .unwrap_or_else(|| Self {
+                bytes: score.to_le_bytes(),
+                len: 8,
+            })
     }
 
-    let len = match whole {
-        -0x80..=0x7f => 1,
-        -0x8000..=0x7fff => 2,
-        _ => 4,
-    };
-    // The lowest bytes come first, and those left out only repeat the sign.
-    out[..4].copy_from_slice(&whole.to_le_bytes());
-    (out, len)
+    fn whole(score: f64) -> Option<Self> {
+        let whole = score as i64;
+        let exact = whole as f64 == score && (-(1 << 47)..1 << 47).contains(&whole);
+        let len = match whole {
+            -0x80..=0x7f => 1,
+            -0x8000..=0x7fff => 2,
+            -0x8000_0000..=0x7fff_ffff => 4,
+            _ => LONG,
+        };
+        // The lowest bytes come first, and those left out only repeat the sign.
+        exact.then(|| Self {
+            bytes: whole.to_le_bytes(),
+            len,
+        })
+    }
+
+    fn fraction(score: f64) -> Option<Self> {
+        (1..).zip(SCALES).find_map(|(places, scale)| {
+            // Out of range saturates, and then does not give the score back.
+            let digits = (score * scale).round() as i32;
+
+            if f64::from(digits) / scale != score {
+                return None;
+            }
+
+            let mut bytes = [places, 0, 0, 0, 0, 0, 0, 0];
+            bytes[1..5].copy_from_slice(&digits.to_le_bytes());
+            let len = if i16::try_from(digits).is_ok() { 3 } else { 5 };
+            Some(Self { bytes, len })
+        })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 fn unpack_score(bytes: &[u8]) -> f64 {
+    let fraction = |places: u8, digits: i32| {
+        let scale = SCALES.get(usize::from(places).wrapping_sub(1));
+        scale.map_or(0.0, |scale| f64::from(digits) / scale)
+    };
+
     match *bytes {
         [a] => f64::from(i8::from_le_bytes([a])),
         [a, b] => f64::from(i16::from_le_bytes([a, b])),
+        [places, a, b] => fraction(places, i16::from_le_bytes([a, b]).into()),
         [a, b, c, d] => f64::from(i32::from_le_bytes([a, b, c, d])),
+        [places, a, b, c, d] => fraction(places, i32::from_le_bytes([a, b, c, d])),
+        [a, b, c, d, e, f] => {
+            let low = u32::from_le_bytes([a, b, c, d]);
+            let high = i16::from_le_bytes([e, f]);
+            (i64::from(high) << 32 | i64::from(low)) as f64
+        }
         [a, b, c, d, e, f, g, h] => f64::from_le_bytes([a, b, c, d, e, f, g, h]),
         _ => 0.0,
     }
@@ -616,7 +674,8 @@ impl SortedSet {
             Self::Large(ranked) => return ranked.insert(member, score),
             Self::Small(pack) => pack,
         };
-        let old = scored(pack).find(|&(_, m, _)| m == member);
+        // Only the member is looked at, so that no score is unpacked for it.
+        let old = pack.pairs().find(|&(_, m, _)| m == member);
         let old = old.map(|(at, ..)| at);
 
         if let Some(at) = old {
@@ -624,7 +683,7 @@ impl SortedSet {
         }
 
         if member.len() <= SHORT && pack.len() / 2 < SMALL {
-            let (bytes, len) = pack_score(score.0);
+            let packed = PackedScore::new(score.0);
             let after = scored(pack)
                 .find(|&(_, m, s)| (Score(s), m) > (score, member))
                 .map(|(at, ..)| at);
@@ -632,12 +691,12 @@ impl SortedSet {
             match after {
                 // The score first, as the member then goes in before it.
                 Some(at) => {
-                    let at = pack.insert(at, &bytes[..len]);
+                    let at = pack.insert(at, packed.as_bytes());
                     pack.insert(at, member);
                 }
                 None => {
                     pack.push_back(member);
-                    pack.push_back(&bytes[..len]);
+                    pack.push_back(packed.as_bytes());
                 }
             }
 
@@ -798,5 +857,56 @@ impl SortedSet {
         }
 
         popped
+    }
+}
+
+#[cfg(test)]
+mod score_tests {
+    use super::*;
+
+    fn packed(score: f64) -> usize {
+        let packed = PackedScore::new(score);
+        let back = unpack_score(packed.as_bytes());
+        assert_eq!(back.to_bits(), score.to_bits(), "{score}");
+        packed.len
+    }
+
+    #[test]
+    fn a_score_is_given_back_as_it_was() {
+        let big = (1_u64 << 47) as f64;
+        let cases = [
+            (0.0, 1),
+            (-128.0, 1),
+            (128.0, 2),
+            (32768.0, 4),
+            (-2_147_483_648.0, 4),
+            (2_147_483_648.0, 6),
+            (1_800_000_000_000.0, 6),
+            (-big, 6),
+            (big - 1.0, 6),
+            (big, 8),
+            (0.5, 3),
+            (-19.99, 3),
+            (0.0001, 3),
+            (1234.5678, 5),
+            (0.00001, 8),
+            (0.1 + 0.2, 8),
+            (f64::MAX, 8),
+            (f64::MIN_POSITIVE, 8),
+            (f64::INFINITY, 8),
+            (f64::NEG_INFINITY, 8),
+        ];
+
+        for (score, len) in cases {
+            assert_eq!(packed(score), len, "{score}");
+        }
+
+        for digits in -100_000..100_000 {
+            let digits = f64::from(digits);
+
+            for scale in [1.0].iter().chain(&SCALES) {
+                assert!(packed(digits / scale) <= 5);
+            }
+        }
     }
 }
