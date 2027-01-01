@@ -27,3 +27,8 @@ test-playground: install-playground
 # Tests what the playground runs, natively.
 test-wasm:
     cargo test --manifest-path wasm/Cargo.toml
+
+# Fuzz one of resp, rdb, aof or commands for some seconds. Needs nightly and cargo-fuzz.
+fuzz target seconds="60":
+    mkdir -p fuzz/corpus/{{target}} fuzz/seeds/{{target}}
+    cargo +nightly fuzz run {{target}} fuzz/corpus/{{target}} fuzz/seeds/{{target}} -- -max_total_time={{seconds}} -rss_limit_mb=1024 -timeout=10 {{ if target == "commands" { "-dict=" + justfile_directory() / "fuzz/commands.dict" } else { "" } }}

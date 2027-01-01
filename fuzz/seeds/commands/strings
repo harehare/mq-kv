@@ -1,0 +1,6 @@
+SET s v EX 10
+APPEND s x
+SETRANGE s 100 z
+INCR n
+SETBIT b 7 1
+PFADD p a b

@@ -1,0 +1,43 @@
+[package]
+name = "mq-kv-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mq-kv = { path = "..", default-features = false }
+
+[[bin]]
+name = "resp"
+path = "fuzz_targets/resp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdb"
+path = "fuzz_targets/rdb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aof"
+path = "fuzz_targets/aof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "commands"
+path = "fuzz_targets/commands.rs"
+test = false
+doc = false
+bench = false
+
+# Not part of a workspace with the server, which is built another way.
+[workspace]

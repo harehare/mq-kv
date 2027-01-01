@@ -1,0 +1,12 @@
+HSET h a 1 b 2
+HEXPIRE h 10 FIELDS 1 a
+RPUSH l a b c
+LINSERT l BEFORE b x
+SADD t 1 2 3
+SADD t x
+ZADD z 1 a 2.5 b -inf c
+ZINCRBY z 5 a
+GEOADD g 13 38 p
+PHSET ph p FIELDS 1 f v
+RENAME h h2
+COPY z z2
