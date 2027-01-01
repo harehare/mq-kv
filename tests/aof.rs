@@ -171,15 +171,16 @@ fn acknowledged_writes_survive_a_kill() {
     let (server, mut c) = start(&path);
     expect(
         &mut c,
-        "SET k v EX 1000\r\nRPUSH l a b\r\nINCR n\r\n",
+        "SET k v EXAT 4000000000\r\nRPUSH l a b\r\nINCR n\r\n",
         "+OK\r\n:2\r\n:1\r\n",
     );
     drop(server);
     let (_server, mut c) = start(&path);
     expect(
         &mut c,
-        "GET k\r\nTTL k\r\nLRANGE l 0 -1\r\nGET n\r\n",
-        "$1\r\nv\r\n:1000\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\n1\r\n",
+        // Not `TTL`, which depends on how long the restart took.
+        "GET k\r\nEXPIRETIME k\r\nLRANGE l 0 -1\r\nGET n\r\n",
+        "$1\r\nv\r\n:4000000000\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\n1\r\n",
     );
     std::fs::remove_file(path).unwrap();
 }
