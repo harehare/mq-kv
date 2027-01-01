@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Parser};
 use mq_kv::config_file;
-use mq_kv::transport::tls_client_config;
+use mq_kv::transport::{tls_client_config, tls_client_config_of_system};
 
 use client::{Client, Server, Value, address};
 use local::Local;
@@ -55,9 +55,10 @@ pub struct Options {
     #[arg(short = '3')]
     resp3: bool,
     /// Connects over TLS
-    #[arg(long, requires = "cacert")]
+    #[arg(long)]
     tls: bool,
-    /// The certificate that signed the server's, in PEM
+    /// The certificate that signed the server's, in PEM; those of the system
+    /// are trusted without one
     #[arg(long, value_name = "FILE", requires = "tls")]
     cacert: Option<PathBuf>,
     /// A certificate to show the server, with --key
@@ -116,13 +117,15 @@ fn server(options: &Options, local: Option<&Local>) -> io::Result<Server> {
         });
     }
 
-    let tls = match &options.cacert {
-        Some(ca) => {
-            let identity: Option<(&Path, &Path)> =
-                options.cert.as_deref().zip(options.key.as_deref());
-            Some((tls_client_config(ca, identity)?, options.sni.clone()))
-        }
-        None => None,
+    let tls = if options.tls {
+        let identity: Option<(&Path, &Path)> = options.cert.as_deref().zip(options.key.as_deref());
+        let config = match &options.cacert {
+            Some(ca) => tls_client_config(ca, identity)?,
+            None => tls_client_config_of_system(identity)?,
+        };
+        Some((config, options.sni.clone()))
+    } else {
+        None
     };
     let login = options.pass.clone();
     Ok(Server {

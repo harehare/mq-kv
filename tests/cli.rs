@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use common::{program, serve, temp};
 use mq_kv::server::{Config, Store};
 use mq_kv::slot::Slot;
+use mq_kv::transport::tls_config;
 
 #[test]
 fn a_cluster_is_followed_with_c() {
@@ -130,4 +131,49 @@ fn values_need_not_be_text() {
     // Escapes in what is piped in.
     assert_eq!(cli(&[], br#"SET b "\xff\x00""#), b"OK\n");
     assert_eq!(cli(&["GET", "b"], b""), b"\xff\x00\n");
+}
+
+#[test]
+fn tls_trusts_the_system_without_a_cacert() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    let dir = temp("cli-system-roots");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(params, ca_key);
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    std::fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
+    std::fs::write(dir.join("cert.pem"), cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+    let tls = tls_config(&dir.join("cert.pem"), &dir.join("key.pem"), None).unwrap();
+    let port = serve(move || {
+        Store::new(Config {
+            tls: Some(tls),
+            ..Config::default()
+        })
+    });
+    let port = port.port().to_string();
+    let cli = |roots: Option<&std::path::Path>| {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_mq-kv"));
+        cli.args(["cli", "--tls", "-p", &port, "PING"]);
+
+        if let Some(roots) = roots {
+            cli.env("SSL_CERT_FILE", roots);
+        }
+
+        cli.output().unwrap()
+    };
+    // Where the system keeps its authorities is told by this.
+    let out = cli(Some(&dir.join("ca.pem")));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "PONG\n");
+    // Nobody that the system trusts signed it.
+    assert!(!cli(None).status.success());
+    std::fs::remove_dir_all(dir).unwrap();
 }

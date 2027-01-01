@@ -74,6 +74,44 @@ pub fn tls_client_config(
         roots.add(certificate).map_err(|e| fail(ca, &e))?;
     }
 
+    trusting(roots, identity)
+}
+
+/// As `tls_client_config`, trusting the authorities that the system does, or
+/// those of `SSL_CERT_FILE` or `SSL_CERT_DIR` if one is set.
+#[cfg(feature = "cli")]
+pub fn tls_client_config_of_system(
+    identity: Option<(&Path, &Path)>,
+) -> io::Result<Arc<ClientConfig>> {
+    let found = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    // One that cannot be read is no reason to refuse the rest.
+    roots.add_parsable_certificates(found.certs);
+
+    if roots.is_empty() {
+        let why = found.errors.first().map(ToString::to_string);
+        let why = why.unwrap_or_else(|| "there are none".to_string());
+        return Err(io::Error::other(format!(
+            "no certificate authority of the system: {why}"
+        )));
+    }
+
+    trusting(roots, identity)
+}
+
+fn trusting(
+    roots: RootCertStore,
+    identity: Option<(&Path, &Path)>,
+) -> io::Result<Arc<ClientConfig>> {
+    let fail = |what: &Path, e: &dyn std::fmt::Display| {
+        io::Error::other(format!("{}: {e}", what.display()))
+    };
+    let certificates = |path: &Path| {
+        CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|e| fail(path, &e))
+    };
+
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

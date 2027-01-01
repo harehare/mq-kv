@@ -19,8 +19,8 @@ MQKV_PASSWORD=secret mq-kv cli     # the password is not in the list of processe
 | `-n`, `--db` | The database |
 | `-c`, `--cluster` | Follow the redirections of a cluster |
 | `-3` | Speak RESP3, as `HELLO 3` does |
-| `--tls` | Connect over TLS, with `--cacert` |
-| `--cacert FILE` | The certificate that signed the server's |
+| `--tls` | Connect over TLS |
+| `--cacert FILE` | The certificate that signed the server's, if not one the system trusts |
 | `--cert FILE`, `--key FILE` | A certificate to show the server, and its key |
 | `--sni NAME` | The name the server's certificate is for, if not the host |
 | `-x` | Read the last argument from standard input |
@@ -52,7 +52,8 @@ A command given on the command line or piped in that gets an error makes `mq-kv 
 ## TLS
 
 ```bash
-mq-kv cli --tls --cacert ca.pem -h db.example.com -p 6380
+mq-kv cli --tls -h db.example.com -p 6380        # a certificate the system trusts
+mq-kv cli --tls --cacert ca.pem -h db.internal   # one it does not
 mq-kv cli --tls --cacert ca.pem --cert client.pem --key client.key
 ```
 
@@ -71,7 +72,7 @@ mq-kv cli --local --aof data.aof   # the data is kept in this log
 
 ## Limits
 
-The certificates of the system are not looked at: `--tls` takes the one that signed the server's in `--cacert`. After `SUBSCRIBE` or `MONITOR`, `Ctrl+C` ends the client.
+Without `--cacert`, the certificate authorities of the system are trusted, or those of `SSL_CERT_FILE` or `SSL_CERT_DIR` if one is set. After `SUBSCRIBE` or `MONITOR`, `Ctrl+C` ends the client.
 
 The client is the `cli` cargo feature, which is on by default:
 
