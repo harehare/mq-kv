@@ -1,0 +1,29 @@
+<!doctype html>
+<!-- The social preview image, 1280x640. Run from the repository root:
+  chrome --headless --hide-scrollbars --window-size=1280,640 \
+    --screenshot=docs/assets/ogp.png "file://$PWD/assets/ogp.html"
+-->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      * { box-sizing: border-box; margin: 0; }
+      body { width: 1280px; height: 640px; overflow: hidden; background: #14110a; color: #f5f2ea; font-family: system-ui, sans-serif; border-bottom: 12px solid #f8c200; }
+      main { height: 100%; padding: 0 80px; display: flex; flex-direction: column; justify-content: center; }
+      .brand { display: flex; align-items: center; gap: 36px; color: #f8c200; font-size: 128px; font-weight: 700; letter-spacing: -0.03em; line-height: 1; }
+      .brand img { width: 136px; height: 136px; }
+      h1 { margin-top: 44px; font-size: 50px; line-height: 1.25; letter-spacing: -0.02em; font-weight: 600; }
+      pre { margin-top: 44px; padding: 24px 30px; background: #1d1910; border: 1px solid #3a3322; font: 27px/1.6 ui-monospace, Menlo, Consolas, monospace; }
+      b { color: #f8c200; font-weight: 400; }
+      i { color: #9fd6a8; font-style: normal; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand"><img src="logo.svg" alt="" />mq-kv</div>
+      <h1>An in-memory key-value store<br />for Markdown and agent memory</h1>
+<pre><b>MD.SECTION</b> docs:readme Usage
+<b>MEM.SEARCH</b> agent:notes <i>"release"</i> <b>BUDGET</b> 500</pre>
+    </main>
+  </body>
+</html>

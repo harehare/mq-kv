@@ -4,7 +4,14 @@
   <h1>mq-kv</h1>
 
   <p>An in-memory key-value store for Markdown and agent memory.</p>
+
+[![ci](https://img.shields.io/github/actions/workflow/status/harehare/mq-kv/ci.yml?style=flat-square&labelColor=14110a&logo=github-actions&label=ci&color=F8C200)](https://github.com/harehare/mq-kv/actions/workflows/ci.yml)
+[![audit](https://img.shields.io/github/actions/workflow/status/harehare/mq-kv/audit.yml?style=flat-square&labelColor=14110a&logo=github-actions&label=audit&color=F8C200)](https://github.com/harehare/mq-kv/actions/workflows/audit.yml)
+[![license](https://img.shields.io/badge/license-MIT-F8C200.svg?style=flat-square&labelColor=14110a)](LICENSE)
+
 </div>
+
+![mq-kv demo](assets/demo.gif)
 
 `mq-kv` speaks the Redis protocol (RESP2 and RESP3), so existing clients work. On top of the usual
 types it stores **Markdown** documents, queryable with [mq](https://github.com/harehare/mq),
@@ -79,8 +86,6 @@ mq-kv cli                       # a prompt, on 127.0.0.1:6380
 mq-kv cli GET user:1            # one command
 mq-kv cli --local --aof a.aof   # no server needed: starts one of its own
 ```
-
-![mq-kv cli](assets/demo.gif)
 
 ## Playground
 
