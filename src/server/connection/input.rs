@@ -77,8 +77,11 @@ impl Input {
                 let bytes = *result.as_ref().unwrap_or(&0);
                 self.buffer.extend_from_slice(&chunk[..bytes]);
                 // A short read emptied the socket. What comes later, the end of
-                // the stream too, is a new event.
-                let full = result.is_ok().then_some(bytes == chunk.len());
+                // the stream too, is a new event. Not so on Windows, where mio
+                // tells of nothing more until a read has found nothing there.
+                let full = result
+                    .is_ok()
+                    .then_some(cfg!(windows) || bytes == chunk.len());
 
                 Got {
                     bytes,
