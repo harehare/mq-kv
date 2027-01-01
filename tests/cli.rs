@@ -64,6 +64,44 @@ fn a_cluster_is_followed_with_c() {
     assert_eq!(cli(&["-c", "SET", "foo", "1"]), (true, "OK\n".into()));
     assert_eq!(cli(&["-c", "GET", "foo"]), (true, "1\n".into()));
 
+    // A slot of the first node on its way to the second: `ASK`, for the keys
+    // that are not at the first any more.
+    let slot = Slot::of(b"bar").get();
+    assert!(slot <= 8191);
+    assert_eq!(
+        cli(&["-c", "SET", "{bar}moved", "1"]),
+        (true, "OK\n".into())
+    );
+    let ids: Vec<String> = nodes
+        .iter_mut()
+        .map(|(_, client)| client.run("CLUSTER MYID"))
+        .collect();
+    let importing = format!("CLUSTER SETSLOT {slot} IMPORTING {}", ids[0]);
+    assert_eq!(nodes[1].1.run(&importing), "+OK");
+    let migrating = format!("CLUSTER SETSLOT {slot} MIGRATING {}", ids[1]);
+    assert_eq!(nodes[0].1.run(&migrating), "+OK");
+    let migrate = format!("MIGRATE 127.0.0.1 {} {{bar}}moved 0 5000", ports[1]);
+    assert_eq!(nodes[0].1.run(&migrate), "+OK");
+
+    let (ok, told) = cli(&["GET", "{bar}moved"]);
+    assert!(!ok && told.starts_with("ASK"), "{told}");
+    assert_eq!(cli(&["-c", "GET", "{bar}moved"]), (true, "1\n".into()));
+    assert_eq!(cli(&["-c", "SET", "{bar}new", "2"]), (true, "OK\n".into()));
+
+    // Asked for once: the command after it goes to the first node again.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+        .args(["cli", "-c", "-p", &ports[0]])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = b"GET {bar}new\nCLUSTER MYID\n";
+    child.stdin.take().unwrap().write_all(lines).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let told = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(told, format!("2\n{}\n", ids[0]));
+
     for (mut server, _) in nodes {
         server.kill().unwrap();
         server.wait().unwrap();
