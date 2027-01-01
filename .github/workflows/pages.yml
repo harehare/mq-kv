@@ -33,7 +33,7 @@ jobs:
           target: wasm32-unknown-unknown
           cache: false
       - name: Install tools
-        uses: taiki-e/install-action@v2.91.7
+        uses: taiki-e/install-action@v2.91.8
         with:
           tool: just,mdbook,wasm-pack
       - name: Set up pnpm
