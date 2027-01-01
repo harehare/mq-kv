@@ -184,6 +184,8 @@ fn acknowledged_writes_survive_a_kill() {
 
 /// Replies to many clients are sent after one write to the log, which has to come
 /// first. Here one such write fails, and nobody may be told of what was in it.
+// Limits the size of a file with the shell.
+#[cfg(unix)]
 #[test]
 fn clients_are_only_told_what_is_in_the_log() {
     use std::io::Read;

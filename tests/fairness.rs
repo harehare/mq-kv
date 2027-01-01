@@ -2,24 +2,14 @@
 
 mod common;
 
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
-use common::{Client, free_addr, start, starting};
+use common::{Client, start};
 use mq_kv::resp::encode_command;
 use mq_kv::server::Config;
-
-/// Stopped when a test ends.
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// `count` times a search through all of the list `long`, and a count of them.
 fn searches(count: usize) -> Vec<u8> {
@@ -92,55 +82,76 @@ fn what_piled_up_behind_a_wait_leaves_others_their_turn() {
     }
 }
 
-#[test]
-fn connections_wait_for_file_descriptors() {
-    let addr = free_addr();
-    let alone = starting();
-    let child = Command::new("sh")
-        .args(["-c", "ulimit -n 20; exec \"$0\" \"$@\""])
-        .arg(env!("CARGO_BIN_EXE_mq-kv"))
-        .arg(addr.to_string())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    drop(alone);
-    let _server = Server(child);
-    let started = Instant::now();
+// Limits the descriptors with the shell.
+#[cfg(unix)]
+mod descriptors {
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
-    let first = loop {
-        match TcpStream::connect(addr) {
-            Ok(stream) => break stream,
-            Err(e) => assert!(started.elapsed() < Duration::from_secs(10), "{e}"),
-        }
+    use super::common::{free_addr, starting};
+    use super::*;
 
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    /// Stopped when a test ends.
+    struct Server(Child);
 
-    // More than the server can have at once.
-    let mut early: Vec<TcpStream> = (0..30).map(|_| TcpStream::connect(addr).unwrap()).collect();
-    early.push(first);
-    let late = TcpStream::connect(addr).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-
-    // Nobody connects after this, so nothing else tells of `late`.
-    drop(early);
-
-    // Others close a connection that there is no descriptor for.
-    if cfg!(target_os = "linux") {
-        assert_eq!(Client::from(late).run("PING"), "+PONG");
-    }
-
-    let started = Instant::now();
-
-    while started.elapsed() < Duration::from_secs(10) {
-        let mut stream = TcpStream::connect(addr).unwrap();
-        let _ = stream.write_all(b"PING\r\n");
-        let mut reply = [0; 7];
-
-        if stream.read_exact(&mut reply).is_ok() {
-            return assert_eq!(&reply, b"+PONG\r\n");
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 
-    panic!("accepts nobody");
+    #[test]
+    fn connections_wait_for_file_descriptors() {
+        let addr = free_addr();
+        let alone = starting();
+        let child = Command::new("sh")
+            .args(["-c", "ulimit -n 20; exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_mq-kv"))
+            .arg(addr.to_string())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(alone);
+        let _server = Server(child);
+        let started = Instant::now();
+
+        let first = loop {
+            match TcpStream::connect(addr) {
+                Ok(stream) => break stream,
+                Err(e) => assert!(started.elapsed() < Duration::from_secs(10), "{e}"),
+            }
+
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        // More than the server can have at once.
+        let mut early: Vec<TcpStream> =
+            (0..30).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        early.push(first);
+        let late = TcpStream::connect(addr).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Nobody connects after this, so nothing else tells of `late`.
+        drop(early);
+
+        // Others close a connection that there is no descriptor for.
+        if cfg!(target_os = "linux") {
+            assert_eq!(Client::from(late).run("PING"), "+PONG");
+        }
+
+        let started = Instant::now();
+
+        while started.elapsed() < Duration::from_secs(10) {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let _ = stream.write_all(b"PING\r\n");
+            let mut reply = [0; 7];
+
+            if stream.read_exact(&mut reply).is_ok() {
+                return assert_eq!(&reply, b"+PONG\r\n");
+            }
+        }
+
+        panic!("accepts nobody");
+    }
 }

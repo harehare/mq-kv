@@ -18,10 +18,15 @@ main() {
     local repo="harehare/mq-kv"
     local bin_dir="${MQKV_BIN_DIR:-$HOME/.local/bin}"
     local os arch name base tmp expected actual
+    local ext=""
 
     case "$(uname -s)" in
         Linux) os="unknown-linux-gnu" ;;
         Darwin) os="apple-darwin" ;;
+        CYGWIN* | MINGW* | MSYS*)
+            os="pc-windows-msvc"
+            ext=".exe"
+            ;;
         *) fail "no binary for $(uname -s): build it with cargo" ;;
     esac
 
@@ -36,9 +41,13 @@ main() {
         os="unknown-linux-musl"
     fi
 
-    [[ "$os $arch" != "apple-darwin x86_64" ]] || fail "no binary for Intel Macs: build it with cargo"
+    case "$os $arch" in
+        "apple-darwin x86_64" | "pc-windows-msvc aarch64")
+            fail "no binary for $arch-$os: build it with cargo"
+            ;;
+    esac
 
-    name="mq-kv-$arch-$os"
+    name="mq-kv-$arch-$os$ext"
 
     if [[ -n "${MQKV_BASE_URL:-}" ]]; then
         base="$MQKV_BASE_URL"
@@ -55,7 +64,7 @@ main() {
     curl -fsSL "$base/$name" -o "$tmp/$name" || fail "could not download $name"
     curl -fsSL "$base/checksums.txt" -o "$tmp/checksums.txt" || fail "could not download the checksums"
 
-    expected="$(awk -v name="$name" '$2 == name { print $1 }' "$tmp/checksums.txt")"
+    expected="$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1 }' "$tmp/checksums.txt")"
     [[ -n "$expected" ]] || fail "no checksum of $name"
 
     if command -v sha256sum >/dev/null; then
@@ -68,8 +77,8 @@ main() {
 
     mkdir -p "$bin_dir"
     chmod 755 "$tmp/$name"
-    mv "$tmp/$name" "$bin_dir/mq-kv"
-    echo "Installed $bin_dir/mq-kv" >&2
+    mv "$tmp/$name" "$bin_dir/mq-kv$ext"
+    echo "Installed $bin_dir/mq-kv$ext" >&2
 
     case ":$PATH:" in
         *":$bin_dir:"*) ;;

@@ -29,6 +29,9 @@ jobs:
             target: aarch64-unknown-linux-musl
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -41,16 +44,18 @@ jobs:
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
         run: |
           cargo build --release --locked --target "$TARGET"
-          mv "target/$TARGET/release/mq-kv" "mq-kv-$TARGET"
+          mv "target/$TARGET/release/mq-kv$EXT" "mq-kv-$TARGET$EXT"
       - name: Upload artifact
         uses: actions/upload-artifact@v7.0.2
         with:
           name: mq-kv-${{ matrix.target }}
-          path: mq-kv-${{ matrix.target }}
+          path: mq-kv-${{ matrix.target }}${{ matrix.ext }}
           if-no-files-found: error
           retention-days: 1
 

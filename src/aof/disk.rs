@@ -29,6 +29,7 @@ pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Makes a creation or rename in `path`'s directory durable.
+#[cfg_attr(not(unix), allow(unused_variables))]
 pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {

@@ -1,6 +1,9 @@
 //! Real servers, killed while in use. `scripts/faults.py` does the same at
 //! random; what it finds is kept here as fixed steps.
 
+// Servers are made to stand still with signals.
+#![cfg(unix)]
+
 mod common;
 
 use std::fs::File;
