@@ -11,11 +11,11 @@ use super::connection::{Connection, OutputLimit, Ready, TURN};
 use super::io_threads::IoThreads;
 use super::keepalive::keep_alive;
 use mio::net::TcpListener;
-use mio::{Events, Interest, Poll, Token, Waker};
+use mio::{Events, Poll, Token, Waker};
 
 use super::copy::COPY_AHEAD;
 use super::{ClientId, Session, Store};
-use crate::transport::Transport;
+use crate::transport::{Listener, Socket, Transport};
 
 const LISTENER: Token = Token(0);
 const WAKER: Token = Token(1);
@@ -45,15 +45,15 @@ struct Server {
 }
 
 impl Server {
-    fn accept_all(&mut self, listeners: &[TcpListener]) -> io::Result<()> {
+    fn accept_all(&mut self, listeners: &[Listener]) -> io::Result<()> {
         listeners
             .iter()
             .try_for_each(|listener| self.accept(listener))
     }
 
-    fn accept(&mut self, listener: &TcpListener) -> io::Result<()> {
+    fn accept(&mut self, listener: &Listener) -> io::Result<()> {
         loop {
-            let (mut socket, addr) = match listener.accept() {
+            let (socket, from) = match listener.accept() {
                 Ok(accepted) => accepted,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
                 // Only that one is gone.
@@ -79,7 +79,7 @@ impl Server {
                 store.stats.rejected += 1;
 
                 if store.config.tls.is_none() {
-                    let _ = socket.write(b"-ERR max number of clients reached\r\n");
+                    let _ = (&socket).write(b"-ERR max number of clients reached\r\n");
                 }
 
                 continue;
@@ -87,19 +87,20 @@ impl Server {
 
             // Without it the client is served all the same.
             if let Some(idle) = store.config.tcp_keepalive
-                && let Err(e) = keep_alive(&socket, idle)
+                && let Socket::Tcp(stream) = &socket
+                && let Err(e) = keep_alive(stream, idle)
             {
                 eprintln!("mq-kv: cannot keep a connection alive: {e}");
             }
 
             if store.config.protected_mode
                 && store.acl.anonymous().is_some()
-                && is_remote(addr.ip())
+                && from.is_some_and(|from| is_remote(from.ip()))
             {
                 store.stats.rejected += 1;
 
                 if store.config.tls.is_none() {
-                    let _ = socket.write(PROTECTED);
+                    let _ = (&socket).write(PROTECTED);
                 }
 
                 continue;
@@ -108,14 +109,27 @@ impl Server {
             self.next_token += 1;
             let token = Token(self.next_token);
             let id = ClientId::from(token);
-            let local = socket.local_addr().map_or(String::new(), |a| a.to_string());
-            let mut stream = Transport::new(socket, store.config.tls.as_ref())?;
+            // As Valkey names those who come through a file, which it serves
+            // without TLS.
+            let (addr, local, tls) = match (&socket, listener) {
+                #[cfg(unix)]
+                (_, Listener::Unix(_, path)) => {
+                    let name = format!("{}:0", path.display());
+                    (name.clone(), name, None)
+                }
+                (Socket::Tcp(stream), _) => (
+                    from.map_or(String::new(), |a| a.to_string()),
+                    stream.local_addr().map_or(String::new(), |a| a.to_string()),
+                    store.config.tls.as_ref(),
+                ),
+                #[cfg(unix)]
+                (Socket::Unix(_), Listener::Tcp(_)) => unreachable!("it came over TCP"),
+            };
+            let mut stream = Transport::new(socket, tls)?;
             stream.register(self.poll.registry(), token)?;
             self.connections.insert(token, Connection::new(id, stream));
             let user = store.acl.anonymous().map(String::from);
-            store
-                .sessions
-                .insert(id, Session::new(addr.to_string(), local, user));
+            store.sessions.insert(id, Session::new(addr, local, user));
         }
     }
 
@@ -407,22 +421,26 @@ fn is_remote(ip: IpAddr) -> bool {
 
 /// Serves clients on `listener` until a fatal error.
 pub fn run(listener: TcpListener, store: Store) -> io::Result<()> {
-    run_all(vec![listener], store)
+    run_all(vec![listener.into()], store)
 }
 
-/// Like `run`, on several addresses. The port of the first is the one told of.
-pub fn run_all(mut listeners: Vec<TcpListener>, mut store: Store) -> io::Result<()> {
+/// Like `run`, on several addresses and files. The port of the first address is
+/// the one told of.
+pub fn run_all(mut listeners: Vec<Listener>, mut store: Store) -> io::Result<()> {
     let poll = Poll::new()?;
     let mut events = Events::with_capacity(1024);
     // Under one token: whichever has someone waiting, all are asked.
     for listener in &mut listeners {
-        poll.registry()
-            .register(listener, LISTENER, Interest::READABLE)?;
+        listener.register(poll.registry(), LISTENER)?;
     }
 
     store.port = listeners
-        .first()
-        .and_then(|listener| listener.local_addr().ok())
+        .iter()
+        .find_map(|listener| match listener {
+            Listener::Tcp(listener) => listener.local_addr().ok(),
+            #[cfg(unix)]
+            Listener::Unix(..) => None,
+        })
         .map(|addr| addr.port());
     store.set_waker(Waker::new(poll.registry(), WAKER)?);
     let threads = store.config.io_threads;

@@ -10,12 +10,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use mio::net::TcpStream;
 use mio::{Token, Waker};
+
+use crate::transport::Socket;
 
 struct Job {
     token: Token,
-    stream: Arc<TcpStream>,
+    stream: Arc<Socket>,
     bytes: Vec<u8>,
 }
 
@@ -100,7 +101,7 @@ impl IoThreads {
         }))
     }
 
-    pub(super) fn write(&self, token: Token, stream: Arc<TcpStream>, bytes: Vec<u8>) {
+    pub(super) fn write(&self, token: Token, stream: Arc<Socket>, bytes: Vec<u8>) {
         let job = Job {
             token,
             stream,

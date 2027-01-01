@@ -15,7 +15,7 @@ pub enum Verdict {
 }
 
 /// Taken only with a value that means what mq-kv does.
-const AS_HERE: [(&str, &[&str]); 58] = [
+const AS_HERE: [(&str, &[&str]); 56] = [
     ("aof-load-truncated", &["yes"]),
     ("availability-zone", &[""]),
     ("bind-source-addr", &[""]),
@@ -71,9 +71,7 @@ const AS_HERE: [(&str, &[&str]); 58] = [
     ("tls-cluster", &["no"]),
     ("tls-port", &["0"]),
     ("tls-replication", &["no"]),
-    ("unixsocket", &[""]),
     ("unixsocketgroup", &[""]),
-    ("unixsocketperm", &["0"]),
 ];
 
 /// Ignored whatever the value: none changes what is kept or what is replied.

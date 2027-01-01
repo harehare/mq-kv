@@ -2,6 +2,9 @@
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,8 +38,11 @@ pub enum Value {
 
 /// Where the server is, and what to tell it on connecting.
 pub struct Server {
-    /// `host:port`.
+    /// `host:port`, or the path of `socket`.
     pub addr: String,
+    /// A socket file to go through instead of the network.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub socket: Option<PathBuf>,
     /// For TLS, with the name its certificate is to be for if not the host.
     pub tls: Option<(Arc<ClientConfig>, Option<String>)>,
     /// Sent to `AUTH`.
@@ -50,10 +56,67 @@ pub struct Server {
 trait Duplex: Read + Write {}
 impl<T: Read + Write> Duplex for T {}
 
+/// A socket of either kind, as far as both are used.
+enum Socket {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl Socket {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(socket) => socket.try_clone().map(Self::Tcp),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.try_clone().map(Self::Unix),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => socket.set_write_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.set_write_timeout(timeout),
+        }
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => socket.set_nonblocking(nonblocking),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.set_nonblocking(nonblocking),
+        }
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.read(buf),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.read(buf),
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.write(buf),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Connection {
     stream: BufReader<Box<dyn Duplex>>,
     /// The socket under the stream, to ask about.
-    socket: TcpStream,
+    socket: Socket,
 }
 
 impl Connection {
@@ -126,8 +189,19 @@ impl Client {
         &self.server.addr
     }
 
+    /// To the socket file, or else over the network to `addr`.
+    fn dial(&self, addr: &str) -> io::Result<Socket> {
+        #[cfg(unix)]
+        if let Some(path) = &self.server.socket {
+            return UnixStream::connect(path).map(Socket::Unix);
+        }
+
+        TcpStream::connect(addr).map(Socket::Tcp)
+    }
+
     fn open(&self, addr: &str) -> io::Result<Connection> {
-        let socket = TcpStream::connect(addr)
+        let socket = self
+            .dial(addr)
             .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;
         socket.set_write_timeout(Some(PATIENCE))?;
         let stream: Box<dyn Duplex> = match &self.server.tls {

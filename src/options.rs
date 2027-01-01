@@ -72,6 +72,12 @@ fn set<T, U>(field: &mut U, given: Option<T>, value: impl FnOnce(T) -> U) {
     }
 }
 
+/// Permissions in octal, as `chmod` takes them.
+fn mode(given: &str) -> Result<u32, String> {
+    let mode = u32::from_str_radix(given, 8).ok().filter(|&m| m <= 0o777);
+    mode.ok_or_else(|| "must be an octal mode up to 777".into())
+}
+
 /// A number of threads for I/O, more than which would only get in the way.
 #[cfg(feature = "io-threads")]
 fn io_threads(given: &str) -> Result<NonZeroUsize, String> {
@@ -114,6 +120,12 @@ pub struct Options {
     /// The port of ADDR alone; with 0, a free one, told when listening
     #[arg(long)]
     port: Option<u16>,
+    /// Listen on this socket file too, without TLS
+    #[arg(long, value_name = "PATH")]
+    pub unixsocket: Option<String>,
+    /// The mode of the socket file, such as 700; 0 leaves it to the umask
+    #[arg(long, value_name = "MODE", value_parser = mode)]
+    pub unixsocketperm: Option<u32>,
 
     /// Where to work: other paths are from here
     #[arg(long, value_name = "DIR", help_heading = "Persistence")]

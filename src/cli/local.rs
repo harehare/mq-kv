@@ -78,6 +78,7 @@ impl Local {
     fn server(&self) -> Server {
         Server {
             addr: self.addr.clone(),
+            socket: None,
             tls: None,
             login: Some(vec![self.password.clone()]),
             resp3: false,

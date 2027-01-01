@@ -37,6 +37,7 @@ fn a_connection_over_tls_is_kept_and_made_again() {
     let tls = tls_client_config(&dir.join("ca.pem"), None).unwrap();
     let server = |name: &str| Server {
         addr: addr.clone(),
+        socket: None,
         tls: Some((tls.clone(), Some(name.to_string()))),
         login: None,
         resp3: true,

@@ -1,11 +1,14 @@
 //! A client's byte stream, plain or TLS, over a non-blocking socket.
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use mio::event::Source;
-use mio::net::TcpStream;
+use mio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use mio::net::{UnixListener, UnixStream};
 use mio::{Interest, Registry, Token};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -130,21 +133,112 @@ fn trusting(
     Ok(Arc::new(config))
 }
 
+/// The socket of a client: over TCP, or from this machine through a file.
+pub enum Socket {
+    /// Over the network.
+    Tcp(TcpStream),
+    /// Through a socket file.
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl From<TcpStream> for Socket {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+impl Read for &Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match *self {
+            Socket::Tcp(stream) => (&*stream).read(buf),
+            #[cfg(unix)]
+            Socket::Unix(stream) => (&*stream).read(buf),
+        }
+    }
+}
+
+impl Write for &Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match *self {
+            Socket::Tcp(stream) => (&*stream).write(buf),
+            #[cfg(unix)]
+            Socket::Unix(stream) => (&*stream).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Socket {
+    fn source(&mut self) -> &mut dyn Source {
+        match self {
+            Self::Tcp(stream) => stream,
+            #[cfg(unix)]
+            Self::Unix(stream) => stream,
+        }
+    }
+}
+
+/// Where a server waits for clients.
+pub enum Listener {
+    /// On an address.
+    Tcp(TcpListener),
+    /// With the path it is bound to.
+    #[cfg(unix)]
+    Unix(UnixListener, std::path::PathBuf),
+}
+
+impl From<TcpListener> for Listener {
+    fn from(listener: TcpListener) -> Self {
+        Self::Tcp(listener)
+    }
+}
+
+impl Listener {
+    /// The next client, and where it is if it came over the network.
+    pub fn accept(&self) -> io::Result<(Socket, Option<SocketAddr>)> {
+        match self {
+            Self::Tcp(listener) => {
+                let (stream, addr) = listener.accept()?;
+                Ok((Socket::Tcp(stream), Some(addr)))
+            }
+            #[cfg(unix)]
+            Self::Unix(listener, _) => {
+                let (stream, _) = listener.accept()?;
+                Ok((Socket::Unix(stream), None))
+            }
+        }
+    }
+
+    /// Starts watching for clients.
+    pub fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
+        let source: &mut dyn Source = match self {
+            Self::Tcp(listener) => listener,
+            #[cfg(unix)]
+            Self::Unix(listener, _) => listener,
+        };
+        source.register(registry, token, Interest::READABLE)
+    }
+}
+
 /// A client socket, with or without TLS.
 pub struct Transport {
     /// Shared with a thread while that writes to it.
-    stream: Arc<TcpStream>,
+    stream: Arc<Socket>,
     tls: Option<Box<ServerConnection>>,
 }
 
 impl Transport {
     /// Wraps a socket, with TLS if configured.
-    pub fn new(stream: TcpStream, tls: Option<&Arc<ServerConfig>>) -> io::Result<Self> {
+    pub fn new(stream: impl Into<Socket>, tls: Option<&Arc<ServerConfig>>) -> io::Result<Self> {
         let tls = tls
             .map(|config| ServerConnection::new(config.clone()).map(Box::new))
             .transpose()
             .map_err(io::Error::other)?;
-        let stream = Arc::new(stream);
+        let stream = Arc::new(stream.into());
         Ok(Self { stream, tls })
     }
 
@@ -154,12 +248,12 @@ impl Transport {
         // It is watched from the start, before anyone shares it.
         let stream = Arc::get_mut(&mut self.stream)
             .ok_or_else(|| io::Error::other("the socket is in use"))?;
-        stream.register(registry, token, interest)
+        stream.source().register(registry, token, interest)
     }
 
     /// The socket, for another thread to write to. Not with TLS, where what is
     /// written is made as it goes.
-    pub(crate) fn share(&self) -> Option<Arc<TcpStream>> {
+    pub(crate) fn share(&self) -> Option<Arc<Socket>> {
         self.tls.is_none().then(|| self.stream.clone())
     }
 

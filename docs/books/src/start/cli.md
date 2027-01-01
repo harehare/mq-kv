@@ -14,6 +14,7 @@ MQKV_PASSWORD=secret mq-kv cli     # the password is not in the list of processe
 | --- | --- |
 | `-h`, `--host` | The server's host, `127.0.0.1` |
 | `-p`, `--port` | Its port, `6380` |
+| `-s`, `--socket PATH` | A [socket file](options.md#socket-file) of the server, in place of host and port |
 | `-a`, `--pass` | The password, also `MQKV_PASSWORD` |
 | `--user` | The user, with a password |
 | `-n`, `--db` | The database |

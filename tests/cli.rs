@@ -177,3 +177,54 @@ fn tls_trusts_the_system_without_a_cacert() {
     assert!(!cli(None).status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_socket_file_is_served_and_taken_away_on_stopping() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Short: the path of a socket has a length limit of about 100 bytes.
+    let dir = common::temp("sock");
+    let path = dir.join("s");
+    let path_str = path.to_str().unwrap();
+    let extra = ["--unixsocket", path_str, "--unixsocketperm", "700"];
+    let (mut server, mut tcp) = common::program(&extra);
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+            .args(["cli", "-s", path_str])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    };
+    assert_eq!(cli(&["SET", "k", "v"]), "OK");
+    assert_eq!(tcp.run("GET k"), "v");
+    let info = cli(&["CLIENT", "INFO"]);
+    assert!(info.contains(&format!("addr={path_str}:0")), "{info}");
+
+    // The one that answers there keeps it.
+    let second = std::process::Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+        .args(["--port", "0", "--unixsocket", path_str])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(path.exists());
+
+    tcp.send("SHUTDOWN");
+    assert!(server.wait().unwrap().success());
+    assert!(!path.exists());
+
+    // Nor is a file of another kind written over.
+    std::fs::write(&path, "kept").unwrap();
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+        .args(["--port", "0", "--unixsocket", path_str])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+    std::fs::remove_dir_all(dir).unwrap();
+}

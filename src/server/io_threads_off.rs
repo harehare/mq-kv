@@ -5,8 +5,9 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use mio::net::TcpStream;
 use mio::{Token, Waker};
+
+use crate::transport::Socket;
 
 pub(super) enum IoThreads {}
 
@@ -23,7 +24,7 @@ impl IoThreads {
         Ok(None)
     }
 
-    pub(super) fn write(&self, _: Token, _: Arc<TcpStream>, _: Vec<u8>) {
+    pub(super) fn write(&self, _: Token, _: Arc<Socket>, _: Vec<u8>) {
         match *self {}
     }
 

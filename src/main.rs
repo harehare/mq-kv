@@ -6,6 +6,8 @@ mod valkey_conf;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -14,7 +16,7 @@ use std::time::Duration;
 use mq_kv::acl::Acl;
 use mq_kv::aof::{self, Aof, Fix};
 use mq_kv::server::{self, Store};
-use mq_kv::transport::{tls_client_config, tls_config};
+use mq_kv::transport::{Listener, tls_client_config, tls_config};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
@@ -221,6 +223,16 @@ fn run() -> io::Result<()> {
         );
     }
 
+    // Before it is said to listen, so that the file is there for who waits for
+    // that. It is removed again when the server stops.
+    #[cfg(unix)]
+    let unix = match options.unixsocket.as_deref().map(Path::new) {
+        Some(path) if !path.as_os_str().is_empty() => {
+            Some(unix_socket(path, options.unixsocketperm)?)
+        }
+        _ => None,
+    };
+
     eprintln!("mq-kv listening on {addr}");
 
     if let Some(primary) = primary {
@@ -232,8 +244,8 @@ fn run() -> io::Result<()> {
     }
 
     store.stop_when(stop_signals()?);
-    let mut listeners = vec![listener];
-    let port = listeners[0].local_addr()?.port();
+    let port = listener.local_addr()?.port();
+    let mut listeners = vec![Listener::from(listener)];
 
     for (addr, optional) in &options.also {
         let bound = addr
@@ -247,14 +259,73 @@ fn run() -> io::Result<()> {
         match bound {
             Ok(listener) => {
                 eprintln!("mq-kv also listening on {}", listener.local_addr()?);
-                listeners.push(listener);
+                listeners.push(listener.into());
             }
             Err(e) if *optional => eprintln!("mq-kv: warning: not listening on {addr}: {e}"),
             Err(e) => return Err(io::Error::other(format!("cannot listen on {addr}: {e}"))),
         }
     }
 
+    #[cfg(not(unix))]
+    if options
+        .unixsocket
+        .as_ref()
+        .is_some_and(|path| !path.is_empty())
+    {
+        return Err(io::Error::other("--unixsocket is not supported here"));
+    }
+
+    #[cfg(unix)]
+    let _socket = unix.map(|(listener, file)| {
+        eprintln!("mq-kv also listening on {}", file.0.display());
+        listeners.push(listener);
+        file
+    });
+
     server::run_all(listeners, store)
+}
+
+/// A socket file, which goes when this does.
+#[cfg(unix)]
+struct SocketFile(PathBuf);
+
+#[cfg(unix)]
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Listens on `path`, in place of a socket that nothing answers on any more.
+#[cfg(unix)]
+fn unix_socket(path: &Path, mode: Option<u32>) -> io::Result<(Listener, SocketFile)> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let fail = |e: &dyn std::fmt::Display| {
+        io::Error::other(format!("cannot listen on {}: {e}", path.display()))
+    };
+
+    if let Ok(found) = std::fs::symlink_metadata(path) {
+        if !found.file_type().is_socket() {
+            return Err(fail(&"a file that is not a socket is there"));
+        }
+
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            return Err(fail(&"a server is listening on it"));
+        }
+
+        std::fs::remove_file(path).map_err(|e| fail(&e))?;
+    }
+
+    let listener = mio::net::UnixListener::bind(path).map_err(|e| fail(&e))?;
+    let file = SocketFile(path.to_path_buf());
+
+    if let Some(mode) = mode.filter(|&mode| mode != 0) {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(path, permissions).map_err(|e| fail(&e))?;
+    }
+
+    Ok((Listener::Unix(listener, path.to_path_buf()), file))
 }
 
 /// A flag that `SIGTERM` and `SIGINT` set. A second signal ends the process at

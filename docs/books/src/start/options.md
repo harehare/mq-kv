@@ -27,6 +27,8 @@ to mean no TCP at all.)
 | `--maxmemory-policy NAME` | What to evict at the limit | `noeviction` |
 | `--maxmemory-samples N` | Keys looked at for each one evicted, up to 64 | 5 |
 | `--activedefrag yes\|no` | Pack data together when much memory lies free between it | `no` |
+| `--unixsocket PATH` | [Listen on a socket file too](#socket-file) | off |
+| `--unixsocketperm MODE` | The mode of that file, in octal; 0 leaves it to the umask | 0 |
 | `--maxclients N` | Connections at once | 10000 |
 | `--repl-timeout SECONDS` | A replica that says nothing for this long is dropped; 2 or more | 60 |
 | `--maxmemory-clients SIZE\|N%` | What the buffers and queued transactions of all clients may take together, or that share of `--maxmemory`; the largest are closed past it, but for replicas and after `CLIENT NO-EVICT ON`. | 0, no limit |
@@ -122,3 +124,17 @@ log that is still being started is given up, leaving what was at its path.
 `mq-kv` saves no snapshots, which `valkey-server` does unless told `save ""`. A file that
 neither turns on the log or backups nor says `save ""` starts with a warning that a restart
 loses all data.
+
+## Socket file
+
+Clients on the same machine can go through a file in place of the network, which costs less:
+
+```sh
+mq-kv --unixsocket /run/mq-kv/mq-kv.sock --unixsocketperm 770
+mq-kv cli -s /run/mq-kv/mq-kv.sock     # or redis-cli -s, valkey-cli -s
+```
+
+It is served without TLS, also on a server with TLS, and protected mode lets it through. Passwords
+and ACL rules hold as over the network. Who may connect is decided by the mode of the file and of
+its directory. A socket that nothing answers on, as a killed server leaves, is replaced at the
+start; any other file there stops the start. Not on Windows.

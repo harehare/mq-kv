@@ -33,6 +33,9 @@ pub struct Options {
     /// The server's port
     #[arg(short, long, default_value_t = 6380)]
     port: u16,
+    /// A socket file of the server, in place of the host and port
+    #[arg(short, long, value_name = "PATH", conflicts_with_all = ["host", "port", "tls", "cluster"])]
+    socket: Option<PathBuf>,
     /// The password
     #[arg(
         short = 'a',
@@ -74,7 +77,7 @@ pub struct Options {
     #[arg(long)]
     raw: bool,
     /// Starts a server of its own, which stops on leaving
-    #[arg(long, conflicts_with_all = ["host", "port", "user", "tls"])]
+    #[arg(long, conflicts_with_all = ["host", "port", "user", "tls", "socket"])]
     local: bool,
     /// The log that the server of --local keeps its data in
     #[arg(long, value_name = "PATH", requires = "local")]
@@ -110,6 +113,7 @@ fn server(options: &Options, local: Option<&Local>) -> io::Result<Server> {
     if let Some(local) = local {
         return Ok(Server {
             addr: local.addr.clone(),
+            socket: None,
             tls: None,
             login: Some(vec![local.password.clone()]),
             resp3: options.resp3,
@@ -128,8 +132,13 @@ fn server(options: &Options, local: Option<&Local>) -> io::Result<Server> {
         None
     };
     let login = options.pass.clone();
+    let addr = match &options.socket {
+        Some(path) => path.display().to_string(),
+        None => address(&options.host, &options.port.to_string()),
+    };
     Ok(Server {
-        addr: address(&options.host, &options.port.to_string()),
+        addr,
+        socket: options.socket.clone(),
         tls,
         login: login.map(|pass| options.user.clone().into_iter().chain([pass]).collect()),
         resp3: options.resp3,

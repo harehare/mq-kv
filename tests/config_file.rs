@@ -591,7 +591,7 @@ fn what_is_often_set_for_valkey_or_redis_does_not_stop_the_start() {
     // What would be wanted and is not there still stops it.
     for line in [
         "tls-port 6390",
-        "unixsocket /tmp/s",
+        "unixsocketgroup wheel",
         "maxmemory-clients 200%",
         "cluster-require-full-coverage no",
     ] {
