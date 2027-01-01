@@ -74,14 +74,14 @@ impl Shell {
             Err(why) => return Outcome::error(why),
         };
 
-        let Some(name) = args.first() else {
+        if args.is_empty() {
             return Outcome {
                 text: String::new(),
                 failed: false,
             };
         };
         let Some(spec) = table::classify(&args) else {
-            return Outcome::of(&unknown(name));
+            return Outcome::of(&unknown(&args));
         };
 
         if !spec.accepts(args.len()) {
