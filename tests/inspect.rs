@@ -54,8 +54,9 @@ fn usage_is_near_what_was_allocated_and_asking_is_not_a_use() {
         println!("{name}: allocated {allocated}, told {told}, from samples {sampled}");
 
         // The trees of a stream and the empty slots of a key table are not
-        // counted exactly.
-        let near = |n: usize| n * 10 >= allocated * 9 && n * 10 <= allocated * 11;
+        // counted exactly, and each allocator rounds up in its own way, which
+        // tells most on what is small.
+        let near = |n: usize| n.abs_diff(allocated) <= (allocated / 10).max(128);
         assert!(near(told), "{name}: {told} for {allocated}");
         assert!(
             near(sampled),
