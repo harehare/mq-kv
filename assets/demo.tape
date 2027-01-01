@@ -6,9 +6,10 @@ Output "assets/demo.gif"
 Require redis-cli
 
 Set Shell "zsh"
-Set FontSize 16
-Set Width 1200
-Set Height 700
+# Narrow and large, so that it can be read where it is shown small.
+Set FontSize 20
+Set Width 800
+Set Height 720
 Set TypingSpeed 50ms
 Set FontFamily "JetBrainsMonoNL Nerd Font Mono"
 Set Padding 16
