@@ -159,7 +159,9 @@ fn expect(stream: &mut TcpStream, send: &str, want: &str) {
     use std::io::Read;
     stream.write_all(send.as_bytes()).unwrap();
     let mut got = vec![0; want.len()];
-    stream.read_exact(&mut got).unwrap();
+    stream
+        .read_exact(&mut got)
+        .unwrap_or_else(|e| panic!("{send:?}: {e}"));
     assert_eq!(String::from_utf8_lossy(&got), want);
 }
 

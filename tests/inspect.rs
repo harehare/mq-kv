@@ -56,10 +56,11 @@ fn usage_is_near_what_was_allocated_and_asking_is_not_a_use() {
         // The trees of a stream and the empty slots of a key table are not
         // counted exactly, and each allocator rounds up in its own way, which
         // tells most on what is small.
-        let near = |n: usize| n.abs_diff(allocated) <= (allocated / 10).max(128);
-        assert!(near(told), "{name}: {told} for {allocated}");
+        let near = |n: usize, part: usize| n.abs_diff(allocated) <= (allocated / part).max(128);
+        assert!(near(told, 10), "{name}: {told} for {allocated}");
+        // A few stand for all, and which ones differs from run to run.
         assert!(
-            near(sampled),
+            near(sampled, 5),
             "{name}: {sampled} from samples for {allocated}"
         );
     }
