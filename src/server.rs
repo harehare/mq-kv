@@ -19,12 +19,12 @@ mod election;
 mod event_loop;
 mod failover;
 pub mod hotkeys;
-#[cfg_attr(not(feature = "io-threads"), path = "server/io_threads_off.rs")]
 mod io_threads;
 mod keepalive;
 mod notify;
 mod pause;
 mod pubsub;
+mod queries;
 mod quorum;
 mod replica;
 mod resp3;
@@ -306,6 +306,7 @@ pub struct Store {
     expired_at: Instant,
     pubsub: PubSub,
     blocking: Blocking,
+    queries: queries::Queries,
     watchers: HashMap<Vec<u8>, Vec<ClientId>>,
     replicas: HashMap<ClientId, Replica>,
     /// Numbers the bytes sent to replicas.
@@ -395,6 +396,7 @@ impl Store {
             expired_at: Instant::now(),
             pubsub: PubSub::default(),
             blocking: Blocking::default(),
+            queries: queries::Queries::default(),
             watchers: HashMap::new(),
             replicas: HashMap::new(),
             offset: wait::first_offset(),

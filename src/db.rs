@@ -1,6 +1,7 @@
 //! The keyspace: values, expiry times and lazy and active expiration.
 
 use crate::cluster::Slots;
+use crate::command::markdown::Deferral;
 use crate::expiry::{Expiries, Place};
 use crate::resp::BulkLimit;
 use crate::slot::Slot;
@@ -140,6 +141,8 @@ pub struct Db {
     pub heard: Heard,
     /// Whether what runs now does not count as a use of the keys.
     pub unseen: bool,
+    /// Whether what runs now may leave its query for later.
+    pub deferral: Deferral,
     /// How long what runs now may make a string.
     pub max_bulk: BulkLimit,
     /// Slots whose keys are still arriving from another server of a cluster.

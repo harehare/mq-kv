@@ -1,6 +1,7 @@
 //! The loop over the sockets: who is served when, and what goes to whom.
 
 use crate::aof::Fsync;
+use crate::hash::Trusted;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Write};
@@ -8,7 +9,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use super::connection::{Connection, OutputLimit, Ready, TURN};
-use super::io_threads::IoThreads;
+use super::io_threads::{IoThreads, Work};
 use super::keepalive::keep_alive;
 use mio::net::TcpListener;
 use mio::{Events, Poll, Token, Waker};
@@ -28,7 +29,7 @@ struct Server {
     /// What was just read, for any connection.
     chunk: Box<[u8]>,
     store: Store,
-    connections: HashMap<Token, Connection>,
+    connections: HashMap<Token, Box<Connection>, Trusted>,
     next_token: usize,
     /// Connections that may have replies held back.
     held: HashSet<Token>,
@@ -40,7 +41,8 @@ struct Server {
     answered_at: Instant,
     /// Connections may be waiting that could not be accepted.
     refused: bool,
-    /// Threads that send, if there is to be more than the one that does the rest.
+    /// Threads that read and write, if there is to be more than the one that does
+    /// the rest.
     io: Option<IoThreads>,
 }
 
@@ -127,7 +129,8 @@ impl Server {
             };
             let mut stream = Transport::new(socket, tls)?;
             stream.register(self.poll.registry(), token)?;
-            self.connections.insert(token, Connection::new(id, stream));
+            self.connections
+                .insert(token, Box::new(Connection::new(id, stream)));
             let user = store.acl.anonymous().map(String::from);
             store.sessions.insert(id, Session::new(addr, local, user));
         }
@@ -156,6 +159,105 @@ impl Server {
         }
     }
 
+    /// Serves connections that sent something, with `io` reading and writing.
+    /// Those of `events` that are left to be served as ever are returned.
+    fn serve_with(
+        &mut self,
+        io: &mut IoThreads,
+        events: Vec<(Token, Ready)>,
+    ) -> io::Result<Vec<(Token, Ready)>> {
+        let mut ready: HashMap<Token, Ready, Trusted> = HashMap::default();
+        let mut others = Vec::new();
+
+        for (token, what) in events {
+            let connection = self.connections.get(&token);
+
+            if what == Ready::Write || !connection.is_some_and(|c| c.may_read_ahead()) {
+                others.push((token, what));
+            } else if what == Ready::Closed || !ready.contains_key(&token) {
+                // The end of the stream may come as an event of its own.
+                ready.insert(token, what);
+            }
+        }
+
+        if !IoThreads::is_worth(ready.len()) {
+            others.extend(ready);
+            return Ok(others);
+        }
+
+        let out = ready.keys().filter_map(|t| self.connections.remove(t));
+        io.lay_out(Work::Read(self.store.config.max_bulk), out.collect());
+
+        loop {
+            while let Some(batch) = io.next(&mut self.chunk) {
+                for mut connection in batch.connections {
+                    let (id, token) = (connection.id, connection.id.token());
+                    let keep = match batch.work {
+                        Work::Read(_) => {
+                            connection.drive(&mut self.store, &mut self.chunk, ready[&token])?
+                        }
+                        Work::Write => true,
+                    };
+                    self.connections.insert(token, connection);
+
+                    if !keep {
+                        self.close(id);
+                    } else if batch.work == Work::Write {
+                        self.sent(token);
+                    } else {
+                        self.note_answered(token);
+                    }
+                }
+
+                if IoThreads::is_worth(self.answered.len() + 1) && self.may_answer() {
+                    self.answer_with(io)?;
+                }
+            }
+
+            if self.answered.is_empty() {
+                return Ok(others);
+            }
+
+            self.answer_with(io)?;
+        }
+    }
+
+    /// Like `answer`, with `io` writing.
+    fn answer_with(&mut self, io: &mut IoThreads) -> io::Result<()> {
+        self.store.commit()?;
+        let mut out = Vec::new();
+
+        for token in std::mem::take(&mut self.answered) {
+            let unsent = self.connections.get(&token).map(|c| c.output.unsent());
+
+            if unsent.is_some_and(|n| n > 0) {
+                out.extend(self.connections.remove(&token));
+            } else {
+                self.sent(token);
+            }
+        }
+
+        io.lay_out(Work::Write, out);
+        Ok(())
+    }
+
+    fn note_answered(&mut self, token: Token) {
+        if self.answered.is_empty() {
+            self.answered_at = Instant::now();
+        }
+
+        self.answered.push(token);
+    }
+
+    /// Whether those that have replies should not wait for more to be logged with
+    /// them.
+    fn may_answer(&self) -> bool {
+        match &self.store.aof {
+            None => true,
+            Some(aof) => aof.policy() != Fsync::Always && self.answered_at.elapsed() >= TURN,
+        }
+    }
+
     /// Has the replies of a connection sent, once what they tell of is logged.
     ///
     /// That is done for many at once, as each write to the log takes a system
@@ -164,18 +266,9 @@ impl Server {
     /// With `always` each takes a wait for the disk too, far longer than a turn,
     /// so all that has arrived is run first and waits for one.
     fn answer_soon(&mut self, token: Token) -> io::Result<()> {
-        if self.answered.is_empty() {
-            self.answered_at = Instant::now();
-        }
+        self.note_answered(token);
 
-        self.answered.push(token);
-
-        let at_once = match &self.store.aof {
-            None => true,
-            Some(aof) => aof.policy() != Fsync::Always && self.answered_at.elapsed() >= TURN,
-        };
-
-        if at_once {
+        if self.may_answer() {
             self.answer()?;
         }
 
@@ -187,62 +280,37 @@ impl Server {
         self.store.commit()?;
 
         for token in std::mem::take(&mut self.answered) {
-            let Some(connection) = self.connections.get_mut(&token) else {
-                continue;
-            };
-
-            let threads = self.io.as_ref().map(|io| (io, token));
-            let keep = connection.send(self.store.config.max_bulk, threads);
-            connection.account(&mut self.store);
-
-            if !keep {
-                if connection.output.is_over(self.store.config.max_bulk) {
-                    self.store.stats.output_overflows += 1;
-                }
-
-                let id = connection.id;
-                self.close(id);
-                continue;
-            }
-
-            if connection.output.is_held() {
-                self.held.insert(token);
-            }
-
-            if connection.unfinished {
-                self.unfinished.insert(token);
-            }
+            self.sent(token);
         }
 
         Ok(())
     }
 
-    /// Sees to the connections whose writes on other threads have ended.
-    fn take_back(&mut self) {
-        let Some(io) = &self.io else {
+    /// Sends the replies of a connection, unless a thread has, and sees to what
+    /// that leaves to do.
+    fn sent(&mut self, token: Token) {
+        let Some(connection) = self.connections.get_mut(&token) else {
             return;
         };
+        let keep = connection.send(self.store.config.max_bulk);
+        connection.account(&mut self.store);
 
-        for done in io.done() {
-            let Some(connection) = self.connections.get_mut(&done.token) else {
-                continue;
-            };
-
-            if done.failed {
-                let id = connection.id;
-                self.close(id);
-                continue;
+        if !keep {
+            if connection.output.is_over(self.store.config.max_bulk) {
+                self.store.stats.output_overflows += 1;
             }
 
-            connection.output.take_back(done.bytes, done.written);
+            let id = connection.id;
+            self.close(id);
+            return;
+        }
 
-            // Sends what was added meanwhile, and asks the socket again: what it
-            // said of having room may have come while there was nothing to give.
-            if self.answered.is_empty() {
-                self.answered_at = Instant::now();
-            }
+        if connection.output.is_held() {
+            self.held.insert(token);
+        }
 
-            self.answered.push(done.token);
+        if connection.unfinished {
+            self.unfinished.insert(token);
         }
     }
 
@@ -289,8 +357,8 @@ impl Server {
                 };
 
                 connection.reply(&mut self.store, &reply, hold);
-
                 connection.process(&mut self.store, Instant::now() + TURN)?;
+                connection.end_if_answered(&self.store);
                 self.answer_soon(id.token())?;
             }
         }
@@ -444,15 +512,12 @@ pub fn run_all(mut listeners: Vec<Listener>, mut store: Store) -> io::Result<()>
         .map(|addr| addr.port());
     store.set_waker(Waker::new(poll.registry(), WAKER)?);
     let threads = store.config.io_threads;
-    let io = match &store.waker {
-        Some(waker) => IoThreads::start(threads, waker)?,
-        None => None,
-    };
+    let io = IoThreads::start(threads, CHUNK)?;
     let mut server = Server {
         poll,
         chunk: vec![0; CHUNK].into(),
         store,
-        connections: HashMap::new(),
+        connections: HashMap::default(),
         next_token: WAKER.0,
         held: HashSet::new(),
         unfinished: HashSet::new(),
@@ -484,6 +549,8 @@ pub fn run_all(mut listeners: Vec<Listener>, mut store: Store) -> io::Result<()>
 
         let unfinished = std::mem::take(&mut server.unfinished);
 
+        let mut ready: Vec<(Token, Ready)> = Vec::new();
+
         for event in &events {
             match event.token() {
                 LISTENER => server.accept_all(&listeners)?,
@@ -493,11 +560,19 @@ pub fn run_all(mut listeners: Vec<Listener>, mut store: Store) -> io::Result<()>
                     server.store.acknowledge();
                     server.store.count_votes();
                 }
+                token if server.io.is_some() => ready.push((token, event.into())),
                 token => server.ready(token, event.into())?,
             }
         }
 
-        server.take_back();
+        if let Some(mut io) = server.io.take() {
+            let left = server.serve_with(&mut io, ready)?;
+            server.io = Some(io);
+
+            for (token, what) in left {
+                server.ready(token, what)?;
+            }
+        }
 
         for token in unfinished {
             server.ready(token, Ready::Read)?;
@@ -520,6 +595,7 @@ pub fn run_all(mut listeners: Vec<Listener>, mut store: Store) -> io::Result<()>
         // A pop made for a waiter is logged before it can see the reply.
         server.store.commit()?;
         server.store.serve_waiting();
+        server.store.finish_queries();
         server.resume()?;
         server.release();
         // After it, so that the replies to what the replica has are sent.

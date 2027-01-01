@@ -11,7 +11,8 @@ mod inspect;
 mod keys;
 mod list;
 mod log;
-mod markdown;
+/// `MD.*`, and the queries among them that run elsewhere.
+pub mod markdown;
 mod pathhash;
 mod recall;
 pub mod script;

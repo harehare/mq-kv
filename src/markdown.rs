@@ -1,8 +1,11 @@
 //! A Markdown value: the source, plus where its headings are.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use mq_markdown::{Markdown, Node};
+
+use crate::memory;
 
 /// Parsing runs on the event loop, so documents are kept small.
 pub const MAX_DOCUMENT: usize = 4 * 1024 * 1024;
@@ -22,7 +25,8 @@ pub struct Heading {
 /// A Markdown document with its headings indexed.
 #[derive(Clone)]
 pub struct Document {
-    source: String,
+    /// Shared with the queries that read it.
+    source: Arc<String>,
     headings: Vec<Heading>,
 }
 
@@ -79,12 +83,25 @@ impl Document {
                 })
             })
             .collect();
-        Ok(Self { source, headings })
+        Ok(Self {
+            source: Arc::new(source),
+            headings,
+        })
     }
 
     /// The text as stored.
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// The text, to be read on another thread.
+    pub fn share(&self) -> Arc<String> {
+        self.source.clone()
+    }
+
+    /// Bytes the text takes on the heap, which a copy of this shares.
+    pub fn shared_size(&self) -> usize {
+        memory::taken(self.source.capacity()) + memory::taken(size_of::<String>() + 16)
     }
 
     /// Headings in the order they appear.

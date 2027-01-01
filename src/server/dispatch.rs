@@ -98,6 +98,8 @@ impl Store {
         let mut rejected = false;
         // Counted when `EXEC` runs it, not now.
         let mut queued = false;
+        // The rest is done once its query has ended.
+        let mut deferred = false;
         let reply = match self.check(id, &spec, &mut args) {
             Err(reply) => {
                 rejected = true;
@@ -109,7 +111,7 @@ impl Store {
                 rejected = !queued;
                 Some(reply)
             }
-            Ok(()) => match self.run_noting_writes(id, &spec, &args)? {
+            Ok(()) => match self.run_deferring(id, &spec, &args, &mut deferred)? {
                 // Nothing there yet: the reply may come later.
                 Some(empty @ (Reply::Null | Reply::NullArray)) => {
                     // Already checked when the command ran.
@@ -145,7 +147,7 @@ impl Store {
 
         if rejected {
             self.stats.reject(&spec);
-        } else if !queued {
+        } else if !queued && !deferred {
             self.stats.count(&spec, micros);
 
             if matches!(reply, Some(Reply::Error(_))) {
@@ -158,7 +160,11 @@ impl Store {
         }
 
         let micros = micros.unwrap_or_default();
-        self.note_outliers(id, &spec, &args, reply.as_ref(), micros);
+
+        if !deferred {
+            self.note_outliers(id, &spec, &args, reply.as_ref(), micros);
+        }
+
         Ok(reply)
     }
 
@@ -373,6 +379,21 @@ impl Store {
         }
 
         Ok(())
+    }
+
+    /// Runs a command, leaving its query to a thread if it can be. `deferred` is
+    /// then set, and there is no reply yet.
+    fn run_deferring(
+        &mut self,
+        id: ClientId,
+        spec: &Spec,
+        args: &[Bytes],
+        deferred: &mut bool,
+    ) -> io::Result<Option<Reply>> {
+        self.offer_deferral(id, spec);
+        let reply = self.run_noting_writes(id, spec, args)?;
+        *deferred = self.start_query(id, spec, args);
+        Ok(reply.filter(|_| !*deferred))
     }
 
     /// Runs a command, remembering where its writes end for `WAIT`.
@@ -771,7 +792,7 @@ impl Store {
     }
 
     /// Logs a command that took long or moved much.
-    fn note_outliers(
+    pub(super) fn note_outliers(
         &mut self,
         id: ClientId,
         spec: &Spec,

@@ -291,6 +291,8 @@ impl Store {
             Ok(id) => id,
             Err(refused) => return refused,
         };
+        // A query is at work, not waiting for something.
+        let id = id.filter(|&id| !self.is_querying(id));
         let Some((id, blocked)) = id.and_then(|id| Some((id, self.unblock(id)?))) else {
             return Reply::Int(0);
         };

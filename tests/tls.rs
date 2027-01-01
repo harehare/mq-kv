@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +47,10 @@ fn pki(name: &str) -> Pki {
 }
 
 fn start(pki: &Pki, require_client: bool) -> SocketAddr {
+    start_with(pki, require_client, NonZeroUsize::MIN)
+}
+
+fn start_with(pki: &Pki, require_client: bool, io_threads: NonZeroUsize) -> SocketAddr {
     let ca = pki.dir.join("ca.pem");
     let tls = tls_config(
         &pki.dir.join("cert.pem"),
@@ -57,6 +62,7 @@ fn start(pki: &Pki, require_client: bool) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     let config = Config {
         tls: Some(tls),
+        io_threads,
         ..Config::default()
     };
     std::thread::spawn(move || mq_kv::server::run(listener, Store::new(config)));
@@ -125,6 +131,38 @@ fn large_values_and_pipelines_over_tls() {
     }
 
     expect(&mut c, b"+PONG\r\n");
+    std::fs::remove_dir_all(&pki.dir).unwrap();
+}
+
+#[test]
+fn many_clients_over_tls_with_threads_for_it() {
+    let pki = pki("threads");
+    let addr = start_with(&pki, false, NonZeroUsize::new(4).unwrap());
+    let mut clients: Vec<_> = (0..24).map(|_| connect(addr, &pki, false)).collect();
+    // More than one TLS record, and than is read at once.
+    let values: Vec<String> = (b'a'..b'a' + 24)
+        .map(|letter| String::from(letter as char).repeat(100_000))
+        .collect();
+
+    for round in 0..5 {
+        // All have asked before any reads, so that they are served together.
+        for (number, client) in clients.iter_mut().enumerate() {
+            let value = &values[(number + round) % values.len()];
+            let key = format!("k{number:02}");
+            write!(
+                client,
+                "*3\r\n$3\r\nSET\r\n$3\r\n{key}\r\n$100000\r\n{value}\r\nGET {key}\r\nPING\r\n"
+            )
+            .unwrap();
+        }
+
+        for (number, client) in clients.iter_mut().enumerate() {
+            let value = &values[(number + round) % values.len()];
+            let want = format!("+OK\r\n$100000\r\n{value}\r\n+PONG\r\n");
+            expect(client, want.as_bytes());
+        }
+    }
+
     std::fs::remove_dir_all(&pki.dir).unwrap();
 }
 

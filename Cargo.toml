@@ -37,8 +37,6 @@ web-time = "1"
 default = ["cli"]
 # `mq-kv cli`, a client with a prompt of its own.
 cli = ["dep:rustyline", "dep:rustls-native-certs"]
-# Replies are written on other threads, with `--io-threads`. Experimental.
-io-threads = []
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }

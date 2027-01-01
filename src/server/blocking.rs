@@ -129,6 +129,7 @@ impl Store {
             keys,
             empty,
             wait: None,
+            query: None,
             deadline,
             retry: None,
         });
