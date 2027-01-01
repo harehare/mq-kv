@@ -28,7 +28,7 @@ there is a replica or a backup, prefer that; else the file can be mended, with t
 
 | Option | What is lost |
 |---|---|
-| `--check-aof FILE --fix cut` | Everything from the damage on |
+| `--check-aof FILE --fix cut` | Everything from the damage on, or from the last checksum that holds if another one follows the damage |
 | `--check-aof FILE --fix keep` | Nothing, but the damaged value stays wrong. Only if every command can still be read |
 
 The original stays beside it as `FILE.damaged`, which is never overwritten. The check loads the

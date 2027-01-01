@@ -245,6 +245,29 @@ impl<'a, R: Read> Commands<'a, R> {
         })
     }
 
+    /// Whether a checksum comes after the last one that was passed. What is
+    /// between them has then not been found to be as written, and if something
+    /// there cannot be read, neither can it be. Reads the log up.
+    fn has_unpassed_checksum(&mut self) -> io::Result<bool> {
+        /// How the command of one begins.
+        const BEGINS: &[u8] = b"*2\r\n$8\r\nCHECKSUM\r\n";
+        let from = self.checked.saturating_sub(self.start) as usize;
+        let mut part = self.buffer[from.min(self.buffer.len())..].to_vec();
+
+        loop {
+            if memchr::memmem::find(&part, BEGINS).is_some() {
+                return Ok(true);
+            }
+
+            // One may lie across two parts.
+            part.drain(..part.len().saturating_sub(BEGINS.len() - 1));
+
+            if (&mut self.file).take(CHUNK as u64).read_to_end(&mut part)? == 0 {
+                return Ok(false);
+            }
+        }
+    }
+
     /// Reads more, unless nothing is left.
     pub(super) fn fill(&mut self) -> io::Result<bool> {
         self.sum_up_to(self.used);
@@ -281,11 +304,19 @@ pub(super) fn replay_from<R: Read>(
     let mut open: Option<Open> = None;
 
     replay_with(dbs, commands, &mut open).map_err(|mut e| {
+        let Some(damage) = e.get_mut().and_then(|e| e.downcast_mut::<Damage>()) else {
+            return e;
+        };
+
         // Without its end, a transaction goes as a whole.
-        if let Some(transaction) = open
-            && let Some(damage) = e.get_mut().and_then(|e| e.downcast_mut::<Damage>())
-        {
+        if let Some(transaction) = open {
             damage.cut = transaction.start;
+        }
+
+        match commands.has_unpassed_checksum() {
+            Ok(true) => damage.cut = damage.cut.min(commands.checked),
+            Ok(false) => {}
+            Err(e) => return e,
         }
 
         e
@@ -465,6 +496,38 @@ mod tests {
             let (good, _) = replay(&mut Databases::default(), &log[..cut]).unwrap();
             assert_eq!(good, whole as u64, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn what_no_checksum_has_passed_is_cut_with_the_damage() {
+        let set: &[&[u8]] = &[b"SET", b"key", b"value"];
+        let (mut sum, mut log) = (Checksum::default(), encoded(&[set]));
+        sum.add(&log);
+        sum.seal(&mut log);
+        let checked = log.len() as u64;
+        let mut rest = encoded(&[set, &[b"PING"], set]);
+        sum.add(&rest);
+        sum.seal(&mut rest);
+        log.extend(rest);
+
+        // The value takes the start of the next command with it, and still ends
+        // where a line does: only what comes after cannot be read.
+        let first = checked as usize;
+        let at = first + encoded(&[set]).len() - 10;
+        assert_eq!(log[at], b'5');
+        let lost = encoded(&[set]).len();
+        let mut swallows = log.clone();
+        let taken = log[first + lost..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap();
+        swallows.splice(at..=at, (5 + 2 + taken).to_string().into_bytes());
+
+        let mut dbs = Databases::default();
+        let error = replay(&mut dbs, &swallows[..]).unwrap_err();
+        let damage = error.get_ref().unwrap().downcast_ref::<Damage>().unwrap();
+        assert!(damage.at > checked, "{error}");
+        assert_eq!(damage.cut, checked, "{error}");
     }
 
     #[test]
