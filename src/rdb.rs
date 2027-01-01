@@ -12,6 +12,10 @@ use crate::resp::Reply;
 use crate::stream::StreamId;
 
 /// The newest version of Valkey known here, that of 9.2.
+mod write;
+
+pub use write::{Dumped, dump};
+
 const VALKEY_VERSION: u32 = 81;
 /// Elements per command.
 const BATCH: usize = 64;

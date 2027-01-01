@@ -32,6 +32,15 @@ use crate::position::{HistoryId, LogPos, Term};
 /// How long what is written may be without a checksum.
 const SEAL_AFTER: Duration = Duration::from_secs(1);
 
+/// The data that the log or backup at `path` comes to. Nothing is changed, and a
+/// server may be writing to it.
+pub fn read(path: &Path) -> io::Result<Databases> {
+    let mut dbs = Databases::default();
+    let file = File::open(path)?;
+    replay_from(&mut dbs, &mut Commands::new(file))?;
+    Ok(dbs)
+}
+
 /// The append-only file.
 pub struct Aof {
     path: PathBuf,

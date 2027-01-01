@@ -92,6 +92,20 @@ says why in its log, at anything it cannot apply: `FUNCTION` and module commands
 them. `master_link_status` then stays `down`: check it before step 3. The
 same data and forms come over as with a dump.
 
+## Moving back to Valkey
+
+`--export-rdb` writes what a log or backup holds as a dump that Valkey 9 loads, and exits. No
+server is started and the log is not changed.
+
+```sh
+mq-kv --aof data.aof --export-rdb dump.rdb
+valkey-server --dir . --dbfilename dump.rdb
+```
+
+Strings, hashes with their field expiries, path hashes, lists, sets, sorted sets and streams with
+their groups are written. Markdown documents and agent memory are left out, and counted in what it
+prints. The idempotent IDs of a stream are not in a dump either. Redis does not read these files.
+
 ## Backups
 
 Set `--backup-dir`, then run `BGSAVE` or use `--backup-every`. Clients are

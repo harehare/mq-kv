@@ -15,13 +15,33 @@ use std::time::Duration;
 
 use mq_kv::acl::Acl;
 use mq_kv::aof::{self, Aof, Fix};
+use mq_kv::db::now_ms;
 use mq_kv::server::{self, Store};
 use mq_kv::transport::{Listener, tls_client_config, tls_config};
+use mq_kv::{backup, rdb};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
 use options::Options;
 use valkey_conf::Verdict;
+
+/// Writes what the log holds as a dump that Valkey loads.
+fn export_rdb(options: &Options, target: &Path) -> io::Result<()> {
+    let source = options
+        .aof()
+        .ok_or_else(|| io::Error::other("--export-rdb needs --aof"))?;
+    let dbs =
+        aof::read(source).map_err(|e| io::Error::other(format!("{}: {e}", source.display())))?;
+    let (file, dumped) = rdb::dump(&dbs, now_ms());
+    backup::write_private(target, &file)?;
+    println!("wrote {} keys to {}", dumped.keys, target.display());
+
+    for (kind, count) in dumped.left_out {
+        println!("left out {count} of type {kind}, which Valkey does not have");
+    }
+
+    Ok(())
+}
 
 /// Looks over the log or backup at `path`, and mends it if asked to. Fails if it
 /// is left damaged.
@@ -66,6 +86,10 @@ fn run() -> io::Result<()> {
 
     if let Some(path) = &options.check_aof {
         return check_aof(path, options.fix);
+    }
+
+    if let Some(target) = &options.export_rdb {
+        return export_rdb(&options, target);
     }
 
     options.check_combination()?;

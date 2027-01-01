@@ -171,6 +171,14 @@ pub struct Options {
     /// Fill an empty server from a dump of Valkey or Redis
     #[arg(long, value_name = "FILE", help_heading = "Persistence")]
     pub import_rdb: Option<PathBuf>,
+    /// Write the data of --aof as a dump for Valkey, and exit
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "aof",
+        help_heading = "Persistence"
+    )]
+    pub export_rdb: Option<PathBuf>,
 
     /// Where BGSAVE and --backup-every write
     #[arg(long, value_name = "DIR", help_heading = "Backup")]
@@ -365,7 +373,10 @@ fn read_config(path: &Path) -> io::Result<Vec<(usize, Vec<String>)>> {
         } else {
             1
         };
-        let refused = matches!(name.as_str(), "help" | "version" | "check-aof" | "fix");
+        let refused = matches!(
+            name.as_str(),
+            "help" | "version" | "check-aof" | "fix" | "export-rdb"
+        );
 
         // Each line must be one option, or its words would be read as others.
         if words.len() != values || refused {

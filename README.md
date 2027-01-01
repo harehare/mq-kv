@@ -26,6 +26,7 @@ and **agent memory** that can be searched within a token budget.
 - A cluster over hash slots, made with `valkey-cli --cluster create` (replicas, failover and
   resharding)
 - Moving over from Valkey or Redis: from a dump, or by following the server
+- Moving back to Valkey with a dump
 - Passwords, ACLs, TLS and `maxmemory` eviction
 
 ## Installation

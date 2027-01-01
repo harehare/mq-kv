@@ -178,3 +178,72 @@ fn restore_takes_what_valkey_dumps() {
     server.wait().unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// What `--export-rdb` writes is read back by `--import-rdb` as it was.
+#[test]
+fn what_is_exported_is_there_again_after_an_import() {
+    let dir = common::temp("export");
+    let (log, file) = (dir.join("data.aof"), dir.join("dump.rdb"));
+    let (log, file) = (log.to_str().unwrap(), file.to_str().unwrap());
+    let reads = [
+        "GET s",
+        "EXPIRETIME s",
+        "LRANGE l 0 -1",
+        "SMEMBERS set",
+        "ZRANGE z 0 -1 WITHSCORES",
+        "HGETALL h",
+        "HEXPIRETIME h FIELDS 2 a b",
+        "PHGETALL ph p",
+        "XRANGE x - +",
+        "XPENDING x g",
+        "XINFO GROUPS x",
+        "DBSIZE",
+    ];
+
+    let (mut server, mut client) = common::program(&["--aof", log]);
+    let mut writes: Vec<String> = [
+        "SET s v EXAT 4000000000",
+        "RPUSH l a b c",
+        "SADD set one",
+        "ZADD z 1.5 a -inf b",
+        "HSET h a 1 b 2",
+        "HEXPIREAT h 4000000000 FIELDS 1 a",
+        "PHSET ph p FIELDS 1 f v",
+        "XGROUP CREATE x g 0 MKSTREAM",
+    ]
+    .map(String::from)
+    .into();
+    // More than one node of them, with a later `ms` and an earlier `seq`.
+    writes.extend((1..=250).map(|i| format!("XADD x {i}-{} field {i}", i % 2)));
+    writes.push("XREADGROUP GROUP g me COUNT 3 STREAMS x >".into());
+    writes.push("XDEL x 2-0 200-0".into());
+
+    for line in &writes {
+        let reply = client.run(line);
+        assert!(!reply.starts_with('-'), "{line}: {reply}");
+    }
+
+    client.run("MD.SET doc text");
+    let before: Vec<String> = reads.iter().map(|line| client.run(line)).collect();
+    client.send("SHUTDOWN");
+    assert!(server.wait().unwrap().success());
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mq-kv"))
+        .args(["--aof", log, "--export-rdb", file])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("left out 1 of type markdown"), "{said}");
+
+    let (mut server, mut client) = common::program(&["--import-rdb", file]);
+    let after: Vec<String> = reads.iter().map(|line| client.run(line)).collect();
+
+    // Without the Markdown.
+    let (keys, rest) = before.split_last().unwrap();
+    assert_eq!(after[..rest.len()], *rest);
+    assert_eq!((keys.as_str(), after[rest.len()].as_str()), (":8", ":7"));
+    server.kill().unwrap();
+    server.wait().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
