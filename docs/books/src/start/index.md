@@ -1,9 +1,10 @@
 # Getting Started
 
-Build and install from a checkout:
+Build and install with a [Rust toolchain](https://rustup.rs) and a C compiler:
 
 ```sh
-cargo install --path .
+cargo install --git https://github.com/harehare/mq-kv
+cargo install --path .    # or from a checkout
 ```
 
 Start a server that keeps its data in `data.aof`:
@@ -12,7 +13,8 @@ Start a server that keeps its data in `data.aof`:
 mq-kv --aof data.aof
 ```
 
-It listens on `127.0.0.1:6380`. Connect with `redis-cli`, `valkey-cli` or a client library:
+It listens on `127.0.0.1:6380`. Connect with [`mq-kv cli`](cli.md), `redis-cli`, `valkey-cli` or a
+client library:
 
 ```
 $ redis-cli -p 6380

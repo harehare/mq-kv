@@ -30,8 +30,11 @@ and **agent memory** that can be searched within a token budget.
 
 ## Installation
 
+With a [Rust toolchain](https://rustup.rs) and a C compiler:
+
 ```sh
-cargo install --path .
+cargo install --git https://github.com/harehare/mq-kv
+cargo install --path .    # or from a checkout
 ```
 
 Writing replies on more than one thread is experimental and left out unless asked for. Build with
@@ -45,7 +48,7 @@ To run it in a container or as a service, see
 
 ```sh
 mq-kv --aof data.aof          # 127.0.0.1:6380
-redis-cli -p 6380             # or valkey-cli
+mq-kv cli                     # or redis-cli -p 6380, valkey-cli -p 6380
 ```
 
 ```
