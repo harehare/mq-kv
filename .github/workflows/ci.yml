@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      os:
+        description: 'OS to run tests on'
+        required: false
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - macos-latest
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ${{ github.event.inputs.os || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
+      - uses: Swatinem/rust-cache@v2.9.3
+      # One at a time: many start servers, and some time what they do.
+      - name: Run tests
+        run: cargo test --locked --no-fail-fast -- --test-threads=1
+      - name: Run tests with I/O threads
+        run: cargo test --locked --features io-threads --test io_threads -- --test-threads=1
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Check the format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Lint without the default features
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
+  playground:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
+        with:
+          target: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: wasm
+      - name: Install tools
+        uses: taiki-e/install-action@v2.91.7
+        with:
+          tool: just,wasm-pack
+      - name: Lint and test the bindings
+        run: |
+          cargo clippy --manifest-path wasm/Cargo.toml --locked --all-targets -- -D warnings
+          just test-wasm
+      - name: Set up pnpm
+        uses: pnpm/setup@v3.2.0
+        with:
+          working-directory: playground
+          runtime: node@26
+          require-lockfile: true
+      - name: Test and build the playground
+        run: |
+          just build-wasm
+          cd playground
+          pnpm test
+          pnpm build

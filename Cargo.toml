@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 description = "An in-memory key-value store for Markdown and agent memory"
 license = "MIT"
+repository = "https://github.com/harehare/mq-kv"
+readme = "README.md"
+keywords = ["redis", "valkey", "kv", "markdown", "database"]
+categories = ["database-implementations", "command-line-utilities"]
+# Only what builds and tests the crate.
+exclude = [".github/", "assets/", "docs/", "packaging/", "playground/", "scripts/", "wasm/", "Dockerfile", ".dockerignore", "justfile"]
 
 [dependencies]
 mq-lang = { version = "0.12.0", features = ["mock-io"] }
