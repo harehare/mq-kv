@@ -444,20 +444,30 @@ fn server_rewrites_by_itself_and_survives_a_kill() {
     let path = temp("auto");
     let (server, mut c) = start_with(&path, &["--aof-rewrite-min-size", "2000"]);
 
-    for i in 1..=500 {
-        expect(&mut c, "INCR n\r\n", &format!(":{i}\r\n"));
-    }
+    let mut n = 0;
+    let mut increment = || {
+        n += 1;
+        expect(&mut c, "INCR n\r\n", &format!(":{n}\r\n"));
+        n
+    };
 
+    (0..500).for_each(|_| _ = increment());
     let started = Instant::now();
+    let mut last = 500;
 
+    // Written to all along: what came in during a rewrite is in the new file,
+    // which on a slow machine is much, and only more writes begin another.
     while std::fs::metadata(&path).unwrap().len() > 4000 {
-        assert!(started.elapsed() < Duration::from_secs(10), "not rewritten");
-        std::thread::sleep(Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_secs(30), "not rewritten");
+        last = increment();
+        std::thread::sleep(Duration::from_millis(1));
     }
 
     drop(server);
     let (_server, mut c) = start_with(&path, &[]);
-    expect(&mut c, "GET n\r\n", "$3\r\n500\r\n");
+    let value = last.to_string();
+    let told = format!("${}\r\n{value}\r\n", value.len());
+    expect(&mut c, "GET n\r\n", &told);
     std::fs::remove_file(path).unwrap();
 }
 
