@@ -5,10 +5,9 @@ use std::fs;
 use mq_kv::rdb;
 
 mod common;
+#[path = "data/valkey_dump.rs"]
+mod valkey_dump;
 use common::{Client, free_addr, program, temp};
-
-/// Written by Valkey 9.2.2: a key or two of each type, and one in database 3.
-const DUMP: &[u8] = include_bytes!("data/valkey-9.2.rdb");
 
 fn check(client: &mut Client) {
     for (command, reply) in [
@@ -47,7 +46,7 @@ fn a_dump_of_valkey_is_imported_and_kept_in_the_log() {
     let dir = temp("rdb-import");
     fs::create_dir_all(&dir).unwrap();
     let dump = dir.join("dump.rdb");
-    fs::write(&dump, DUMP).unwrap();
+    fs::write(&dump, valkey_dump::dump()).unwrap();
     let (dump, log) = (dump.to_str().unwrap(), dir.join("log.aof"));
     let log = log.to_str().unwrap();
 
@@ -76,7 +75,7 @@ fn a_dump_of_valkey_is_imported_and_kept_in_the_log() {
 fn what_cannot_be_read_is_refused() {
     let refused = |file: &[u8]| rdb::load(file, 0).err().expect("loaded");
 
-    let mut damaged = DUMP.to_vec();
+    let mut damaged = valkey_dump::dump();
     damaged[40] ^= 1;
     assert!(refused(&damaged).contains("checksum"));
 
@@ -94,11 +93,12 @@ fn what_cannot_be_read_is_refused() {
 
 #[test]
 fn a_damaged_dump_never_makes_it_panic() {
-    let end = DUMP.len() - 8;
+    let dump = valkey_dump::dump();
+    let end = dump.len() - 8;
 
     for at in 9..end {
-        for value in [0, 1, 0x7f, 0x80, 0xc3, 0xff, DUMP[at].wrapping_add(1)] {
-            let mut file = DUMP.to_vec();
+        for value in [0, 1, 0x7f, 0x80, 0xc3, 0xff, dump[at].wrapping_add(1)] {
+            let mut file = dump.clone();
             file[at] = value;
             // Or the checksum alone would catch it.
             file[end..].fill(0);

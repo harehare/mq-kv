@@ -4,9 +4,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 mod common;
+#[path = "data/valkey_dump.rs"]
+mod valkey_dump;
 use common::program;
-
-const DUMP: &[u8] = include_bytes!("data/valkey-9.2.rdb");
 
 /// The next command the replica sends.
 fn command(from: &mut BufReader<TcpStream>) -> String {
@@ -51,8 +51,9 @@ fn take_replica(listener: &TcpListener) -> (TcpStream, BufReader<TcpStream>) {
     assert_eq!(command(&mut from), "PSYNC ? -1");
     out.write_all(b"+FULLRESYNC 0123456789012345678901234567890123456789 100\r\n\n")
         .unwrap();
-    write!(out, "${}\r\n", DUMP.len()).unwrap();
-    out.write_all(DUMP).unwrap();
+    let dump = valkey_dump::dump();
+    write!(out, "${}\r\n", dump.len()).unwrap();
+    out.write_all(&dump).unwrap();
     assert_eq!(command(&mut from), "REPLCONF ACK 100");
     (out, from)
 }
