@@ -8,6 +8,7 @@ use super::Store;
 use crate::command::table::{Command, KeyCmd};
 use crate::command::{CopyArgs, Logged, Removal};
 use crate::db::Bytes;
+use crate::db::Came;
 use crate::db::DbIndex;
 use crate::resp::{Args, Reply};
 
@@ -26,6 +27,9 @@ pub(super) const EXPIRED: u16 = 1 << 8;
 pub(super) const EVICTED: u16 = 1 << 9;
 const MODULE: u16 = 1 << 10;
 const PATHHASH: u16 = 1 << 12;
+/// Neither of these is among what `A` stands for, as in Valkey.
+const NEW: u16 = 1 << 13;
+const KEYMISS: u16 = 1 << 14;
 
 /// What `A` stands for, in the order `CONFIG GET` spells them.
 const ALL: [(char, u16); 11] = [
@@ -49,6 +53,8 @@ pub(super) fn parse(text: &str) -> Option<u16> {
             'A' => ALL.iter().fold(0, |all, &(_, f)| all | f),
             'K' => KEYSPACE,
             'E' => KEYEVENT,
+            'n' => NEW,
+            'm' => KEYMISS,
             _ => ALL.iter().find(|&&(name, _)| name == c)?.1,
         };
         Some(flags | flag)
@@ -67,7 +73,7 @@ pub(super) fn describe(flags: u16) -> String {
             .collect()
     };
 
-    for (name, flag) in [('K', KEYSPACE), ('E', KEYEVENT)] {
+    for (name, flag) in [('n', NEW), ('K', KEYSPACE), ('E', KEYEVENT), ('m', KEYMISS)] {
         if flags & flag != 0 {
             out.push(name);
         }
@@ -93,6 +99,29 @@ impl Store {
         if flags & KEYEVENT != 0 {
             let channel = format!("__keyevent@{db}__:{name}");
             self.pubsub.publish(channel.as_bytes(), key);
+        }
+    }
+
+    /// Has the keys that commands make or miss recorded, if they are to be told.
+    pub(super) fn listen(&mut self) {
+        if self.config.notify & (NEW | KEYMISS) != 0 && !self.is_replica() {
+            DbIndex::all().for_each(|db| self.dbs[db].heard.listen());
+        }
+    }
+
+    fn publish_heard(&mut self) {
+        if self.config.notify & (NEW | KEYMISS) == 0 {
+            return;
+        }
+
+        for db in DbIndex::all() {
+            for (came, key) in self.dbs[db].heard.take() {
+                let (class, name) = match came {
+                    Came::Made => (NEW, "new"),
+                    Came::Missed => (KEYMISS, "keymiss"),
+                };
+                self.publish_event(db, class, name, &key);
+            }
         }
     }
 
@@ -137,6 +166,7 @@ impl Store {
             .map(|c| c.args.clone())
             .collect();
         self.publish_removals();
+        self.publish_heard();
 
         if changes.is_empty() {
             return;

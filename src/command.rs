@@ -34,7 +34,7 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use crate::collections::Cell;
-use crate::db::{Bytes, Databases, Db, Due, Freeing, Object, Value};
+use crate::db::{Bytes, Came, Databases, Db, Due, Freeing, Object, Value};
 use crate::resp::Reply;
 pub use crate::time::{TimeBase, TimeUnit, UnixMillis};
 pub use databases::run_in;
@@ -150,6 +150,11 @@ impl<'a> Context<'a> {
         self.expire_if_due(key);
         let object = self.db.dict.get_mut(key);
         self.db.lookups.note(object.is_some());
+
+        if object.is_none() && self.db.lookups.counting {
+            self.db.heard.note(Came::Missed, key);
+        }
+
         let object = object?;
 
         if !self.db.unseen {
@@ -164,6 +169,11 @@ impl<'a> Context<'a> {
         self.expire_if_due(key);
         let object = self.db.dict.peek(key);
         self.db.lookups.note(object.is_some());
+
+        if object.is_none() && self.db.lookups.counting {
+            self.db.heard.note(Came::Missed, key);
+        }
+
         object
     }
 

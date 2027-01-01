@@ -1438,3 +1438,40 @@ fn a_full_server_lets_groups_be_destroyed() {
     assert!(c.run("XSETID s 9-9").starts_with("-OOM"));
     assert_eq!(c.run("XGROUP DESTROY s g"), ":1");
 }
+
+#[test]
+fn new_and_missed_keys_are_told() {
+    let addr = start(Config::default);
+    let mut c = Client::new(addr);
+    // `A` does not stand for them.
+    assert_eq!(c.run("CONFIG SET notify-keyspace-events AEnm"), "+OK");
+    assert_eq!(
+        c.run("CONFIG GET notify-keyspace-events"),
+        "[notify-keyspace-events AnEm]"
+    );
+    let mut listener = Client::new(addr);
+    assert!(
+        listener
+            .run("PSUBSCRIBE __keyevent@0__:*")
+            .contains("psubscribe")
+    );
+    let mut next = |event: &str, key: &str| {
+        let told = listener.read();
+        assert!(
+            told.ends_with(&format!(":{event} {key}]")),
+            "{event}: {told}"
+        );
+    };
+
+    assert_eq!(c.run("GET k"), "$-1");
+    next("keymiss", "k");
+    assert_eq!(c.run("SET k v"), "+OK");
+    next("new", "k");
+    next("set", "k");
+    // Written over, it is not new.
+    assert_eq!(c.run("SET k w"), "+OK");
+    next("set", "k");
+    assert_eq!(c.run("RENAME k l"), "+OK");
+    next("new", "l");
+    next("rename_from", "k");
+}

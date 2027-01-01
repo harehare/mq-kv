@@ -61,6 +61,38 @@ impl Lookups {
     }
 }
 
+/// What a command came upon, told of with the `n` and `m` notification flags.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Came {
+    /// A key that was not there was made.
+    Made,
+    /// A key that was asked for was not there.
+    Missed,
+}
+
+/// What of `Came` is recorded, while someone is to be told.
+#[derive(Default)]
+pub struct Heard(Option<Vec<(Came, Bytes)>>);
+
+impl Heard {
+    /// Starts recording afresh.
+    pub fn listen(&mut self) {
+        self.0 = Some(Vec::new());
+    }
+
+    /// Records one, if listening.
+    pub fn note(&mut self, came: Came, key: &[u8]) {
+        if let Some(list) = &mut self.0 {
+            list.push((came, key.to_vec()));
+        }
+    }
+
+    /// What was recorded, ending it.
+    pub fn take(&mut self) -> Vec<(Came, Bytes)> {
+        self.0.take().unwrap_or_default()
+    }
+}
+
 /// What happens to a key whose time has passed when a command comes to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Due {
@@ -104,6 +136,8 @@ pub struct Db {
     pub expired: u64,
     /// Of the keys that commands asked for.
     pub lookups: Lookups,
+    /// For the notifications that are not of a command's changes.
+    pub heard: Heard,
     /// Whether what runs now does not count as a use of the keys.
     pub unseen: bool,
     /// How long what runs now may make a string.
@@ -264,18 +298,26 @@ impl Db {
 
         let access = Access::new(now);
         let rng = &mut self.rng;
+        let mut made = true;
         // How often a key is used is not forgotten when it is written again.
         self.dict
             .insert_over(key, Object { value, access }, |new, old| {
+                made = false;
                 new.access = old.access;
                 new.access.touch(now, rng);
             });
+
+        if made {
+            self.heard.note(Came::Made, key);
+        }
     }
 
     /// Deletes every key.
     pub fn clear(&mut self, freeing: Freeing) {
         let (expired, lookups, due) = (self.expired, self.lookups, self.due);
+        let heard = std::mem::take(&mut self.heard);
         let old = std::mem::take(self);
+        self.heard = heard;
 
         if freeing == Freeing::Later && !old.dict.is_empty() {
             crate::lazyfree::send(old);

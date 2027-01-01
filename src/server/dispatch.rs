@@ -520,6 +520,7 @@ impl Store {
         let db = self.db_of(id);
         let lent: Box<dyn Publisher> = Box::new(std::mem::take(&mut self.pubsub));
         let mut lent = Some(lent);
+        self.listen();
         let mut ctx = self.context(db, now);
         let reply = script::eval(&mut ctx, args, gate, &mut calls, &mut lent)
             .unwrap_or_else(|e| Reply::Error(e.message().into()));
@@ -642,6 +643,7 @@ impl Store {
             self.dbs[db].max_bulk = self.config.max_bulk;
         }
 
+        self.listen();
         self.dbs[db].lookups.counting = spec.counts_lookups(args);
         let reply = command::run_in(&mut self.dbs, db, now, &mut self.log, spec.command, args);
         // What a replica is told to run does not count.

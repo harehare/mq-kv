@@ -159,7 +159,8 @@ PSUBSCRIBE __key*
 
 `K` publishes on `__keyspace@<db>__:<key>` and `E` on `__keyevent@<db>__:<event>`. The events are
 chosen by class: `g` generic, `$` string, `l` list, `s` set, `h` hash, `z` sorted set, `x`
-expired, `e` evicted, `p` path hash and `d` the `MD.*` and `MEM.*` commands. `A` stands for all of them.
+expired, `e` evicted, `t` stream, `p` path hash and `d` the `MD.*` and `MEM.*` commands. `A` stands for all of them.
+Apart from `A`, `n` tells of a key that is made and `m` of one that was asked for and was not there.
 Replicas do not publish events.
 
 ## Blocking

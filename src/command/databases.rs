@@ -170,6 +170,11 @@ fn copy(dbs: &mut Databases, at: DbIndex, now: u64, log: &mut Log, args: &[Bytes
 
     let value = dbs[at].value(wanted.from).cloned();
     dbs[at].lookups.note(value.is_some());
+
+    if value.is_none() && dbs[at].lookups.counting {
+        dbs[at].heard.note(crate::db::Came::Missed, wanted.from);
+    }
+
     let Some(value) = value else {
         return Ok(Reply::Int(0));
     };
