@@ -281,6 +281,11 @@ impl Acl {
             return Err(Denial::new(Reason::Auth, command.as_bytes(), message));
         };
 
+        // So it is for most, and every command asks.
+        if user.grants.own.allows_all() {
+            return Ok(());
+        }
+
         self.check_rules(name, user, spec, at, args)
     }
 
@@ -341,32 +346,133 @@ mod tests {
     use crate::acl::rule::Access;
     use crate::command::docs;
     use crate::command::table;
+    use proptest::prelude::*;
+    use rstest::rstest;
+
+    /// The default user after `rules`.
+    fn with(rules: &[&str]) -> Acl {
+        let mut acl = Acl::default();
+        let rules: Vec<String> = rules.iter().map(ToString::to_string).collect();
+        acl.set_user("default", &rules).unwrap();
+        acl
+    }
+
+    #[rstest]
+    #[case::one_command(&["-get"])]
+    #[case::one_subcommand(&["-config|set"])]
+    #[case::a_category(&["-@write"])]
+    #[case::what_everyone_needs(&["-auth"])]
+    #[case::commands(&["-@all"])]
+    #[case::keys(&["resetkeys"])]
+    #[case::writing_keys(&["resetkeys", "%R~*"])]
+    #[case::other_keys(&["resetkeys", "~a*"])]
+    #[case::channels(&["resetchannels"])]
+    #[case::other_databases(&["db=0"])]
+    #[case::databases(&["resetdbs"])]
+    fn a_user_who_is_refused_something_is_not_allowed_all(#[case] rules: &[&str]) {
+        assert!(!with(rules).users["default"].grants.own.allows_all());
+    }
 
     #[test]
-    fn a_rule_cannot_turn_into_others_in_a_file() {
+    fn being_allowed_everything_does_not_let_in_who_is_turned_off() {
+        let get = table::lookup(b"GET").unwrap();
+        let args = [b"GET".to_vec(), b"k".to_vec()];
+        let check = |acl: Acl| acl.check("default", get, DbIndex::FIRST, &args);
+        assert!(check(with(&[])).is_ok());
+        assert!(check(with(&["off"])).is_err());
+    }
+
+    /// Rules that take away and give back, so that at times nothing is missing.
+    fn rules() -> impl Strategy<Value = Vec<&'static str>> {
+        let all = ["+@all", "~*", "&*", "alldbs"];
+        let some = [
+            "-@all",
+            "-get",
+            "+get",
+            "-@write",
+            "+@read",
+            "-config|set",
+            "+config",
+            "resetkeys",
+            "%R~*",
+            "%W~*",
+            "~a*",
+            "resetchannels",
+            "&news",
+            "db=0,3",
+            "resetdbs",
+            "(+set ~b*)",
+            "clearselectors",
+        ];
+        let rule = prop_oneof![
+            prop::sample::select(all.to_vec()),
+            prop::sample::select(some.to_vec())
+        ];
+        prop::collection::vec(rule, 0..12)
+    }
+
+    proptest! {
+        #[test]
+        fn whoever_is_allowed_all_is_refused_nothing(
+            rules in rules(),
+            args in prop::collection::vec("[a-c*0-3]{0,3}", 0..4),
+            at in 0_i64..16,
+        ) {
+            // Whatever was taken away before is given back.
+            let acl = with(&[&rules[..], &["+@all", "~*", "&*", "alldbs"]].concat());
+            let user = &acl.users["default"];
+            prop_assert!(user.grants.own.allows_all());
+            let at = DbIndex::new(at).unwrap();
+
+            for spec in table::COMMANDS {
+                let name = std::iter::once(spec.name.to_string());
+                let args: Vec<_> = name.chain(args.clone()).map(String::into_bytes).collect();
+                let asked = acl.check_rules("default", user, spec, at, &args);
+                prop_assert!(asked.is_ok(), "{}", spec.name);
+            }
+        }
+
+        #[test]
+        fn users_may_do_the_same_when_read_back_from_a_file(
+            rules in rules(),
+            key in "[a-c]{1,2}",
+            at in 0_i64..16,
+        ) {
+            let acl = with(&rules);
+            let again = Acl::from_file(&acl.to_file()).unwrap();
+            prop_assert_eq!(again.to_file(), acl.to_file());
+            let at = DbIndex::new(at).unwrap();
+
+            for spec in table::COMMANDS {
+                let args = [spec.name, key.as_str()].map(|a| a.as_bytes().to_vec());
+                let allowed = [&acl, &again].map(|acl| acl.check("default", spec, at, &args).is_ok());
+                prop_assert_eq!(allowed[0], allowed[1], "{}", spec.name);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case("~a +@all")]
+    #[case("%R~a\nuser y on nopass ~* +@all")]
+    #[case("&a\tb")]
+    #[case("~a\u{3000}+@all")]
+    #[case("~a\0")]
+    #[case("(~a) +get)")]
+    #[case("(&a) ~b)")]
+    fn a_rule_cannot_turn_into_others_in_a_file(#[case] rule: &str) {
         let mut acl = Acl::default();
         let before = acl.to_file();
-
-        for rule in [
-            "~a +@all",
-            "%R~a\nuser y on nopass ~* +@all",
-            "&a\tb",
-            "~a\u{3000}+@all",
-            "~a\0",
-            "(~a) +get)",
-            "(&a) ~b)",
-        ] {
-            assert!(acl.set_user("eve", &[rule.into()]).is_err(), "{rule:?}");
-            assert!(acl.set_role("r", &[rule.into()]).is_err(), "{rule:?}");
-        }
-
+        assert!(acl.set_user("eve", &[rule.into()]).is_err());
+        assert!(acl.set_role("r", &[rule.into()]).is_err());
         assert_eq!(acl.to_file(), before);
+    }
 
-        for rule in ["~a)", "~(a", "(~(a &b(c)", "&\"a\\"] {
-            acl.set_user("eve", &["reset".into(), rule.into()]).unwrap();
-            let again = Acl::from_file(&acl.to_file()).unwrap();
-            assert_eq!(again.to_file(), acl.to_file());
-        }
+    #[rstest]
+    fn an_odd_pattern_is_read_back(#[values("~a)", "~(a", "(~(a &b(c)", "&\"a\\")] rule: &str) {
+        let mut acl = Acl::default();
+        acl.set_user("eve", &["reset".into(), rule.into()]).unwrap();
+        let again = Acl::from_file(&acl.to_file()).unwrap();
+        assert_eq!(again.to_file(), acl.to_file());
     }
 
     #[test]

@@ -2,6 +2,7 @@ use mq_kv::command::{self, Context, Log};
 use mq_kv::db::{Databases, Db, DbIndex};
 use mq_kv::eviction::{Policy, Pool};
 use mq_kv::resp::Reply;
+use rstest::rstest;
 
 struct Session {
     db: Db,
@@ -690,26 +691,19 @@ fn a_reversed_range_means_nothing_to_bitcount_alone() {
     assert_eq!(s.run("BITPOS k 1 -2 -3"), Reply::Int(-1));
 }
 
-#[test]
-fn what_is_wrong_with_expire_is_told_as_valkey_tells_it() {
-    let mut s = Session::new();
-    for (command, error) in [
-        ("EXPIRE k abc BAD", "ERR Unsupported option BAD"),
-        (
-            "EXPIRE k abc NX XX",
-            "ERR NX and XX, GT or LT options at the same time are not compatible",
-        ),
-        (
-            "EXPIRE k 1 GT LT",
-            "ERR GT and LT options at the same time are not compatible",
-        ),
-        (
-            "PING a b",
-            "ERR wrong number of arguments for 'ping' command",
-        ),
-    ] {
-        assert_eq!(s.run(command), Reply::Error(error.into()), "{command}");
-    }
+#[rstest]
+#[case("EXPIRE k abc BAD", "ERR Unsupported option BAD")]
+#[case(
+    "EXPIRE k abc NX XX",
+    "ERR NX and XX, GT or LT options at the same time are not compatible"
+)]
+#[case(
+    "EXPIRE k 1 GT LT",
+    "ERR GT and LT options at the same time are not compatible"
+)]
+#[case("PING a b", "ERR wrong number of arguments for 'ping' command")]
+fn what_is_wrong_is_told_as_valkey_tells_it(#[case] command: &str, #[case] error: &str) {
+    assert_eq!(Session::new().run(command), Reply::Error(error.into()));
 }
 
 #[test]

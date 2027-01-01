@@ -15,6 +15,8 @@ use crate::sandbox::Sandbox;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(100);
 /// On a thread of its own it only holds up other queries.
 const DEFERRED_TIMEOUT: Duration = Duration::from_secs(1);
+/// Shorter documents are parsed sooner than a thread takes them up.
+const LEAST_DEFERRED: usize = 16 * 1024;
 const QUERY_DEPTH: u32 = 128;
 const MAX_PROGRAM: usize = 4 * 1024;
 const MAX_RESULT: usize = 8 * 1024 * 1024;
@@ -30,26 +32,77 @@ pub struct Query {
 
 impl Query {
     /// Runs it on a thread that serves no clients.
-    pub fn run(&self) -> Reply {
+    fn run(&self) -> Reply {
         run_query(&self.source, &self.program, DEFERRED_TIMEOUT)
+    }
+}
+
+/// What takes long of a command, to be done on another thread.
+#[derive(Debug)]
+pub enum Job {
+    /// The command is done but for this.
+    Query(Query),
+    /// The command has changed nothing yet, and is to run again with what comes
+    /// of this.
+    Parse(String),
+}
+
+/// What came of a job.
+pub enum Outcome {
+    /// What the command replies.
+    Reply(Reply),
+    /// `None` if it cannot be parsed, which the command finds out again.
+    Parsed(Option<Box<Document>>),
+}
+
+impl Job {
+    /// Does it on a thread that serves no clients.
+    pub fn run(self) -> Outcome {
+        match self {
+            Self::Query(query) => Outcome::Reply(query.run()),
+            Self::Parse(source) => Outcome::Parsed(Document::parse(source).ok().map(Box::new)),
+        }
     }
 
     /// Bytes of the document.
     pub fn size(&self) -> usize {
-        self.source.len()
+        match self {
+            Self::Query(query) => query.source.len(),
+            Self::Parse(source) => source.len(),
+        }
     }
 }
 
-/// Whether the query of the command that runs now may be left for later.
-#[derive(Debug, Default)]
+/// Whether the command that runs now may leave what takes long for later.
+#[derive(Default)]
 pub enum Deferral {
-    /// It is run at once.
+    /// It is done at once.
     #[default]
     Refused,
     /// It may be left here.
     Offered,
     /// It was left here, and what the command replied means nothing.
-    Taken(Query),
+    Taken(Job),
+    /// It was left before, and this came of it.
+    Parsed(Box<Document>),
+}
+
+/// Parses what a command is about to store, unless that was done already.
+/// `None` if it is left for later, and the command is to change nothing.
+fn parse(ctx: &mut Context, source: String) -> std::result::Result<Option<Document>, Error> {
+    match std::mem::take(&mut ctx.db.deferral) {
+        // It may be for what has changed since.
+        Deferral::Parsed(document) if *document.source() == source => {
+            return Ok(Some(*document));
+        }
+        Deferral::Offered if (LEAST_DEFERRED..=MAX_DOCUMENT).contains(&source.len()) => {
+            ctx.db.deferral = Deferral::Taken(Job::Parse(source));
+            return Ok(None);
+        }
+        _ => {}
+    }
+
+    Document::parse(source).map(Some).map_err(Error::Other)
 }
 
 fn text(arg: &[u8]) -> std::result::Result<&str, Error> {
@@ -66,7 +119,9 @@ pub(super) fn execute(ctx: &mut Context, command: MarkdownCmd, args: &[Bytes]) -
 
     match (command, args) {
         (C::Set, [_, key, source]) => {
-            let document = Document::parse(text(source)?.to_string()).map_err(Error::Other)?;
+            let Some(document) = parse(ctx, text(source)?.to_string())? else {
+                return Ok(Reply::Null);
+            };
             ctx.db
                 .set(key, Value::Markdown(Box::new(document)), ctx.now);
             ctx.record(args);
@@ -109,7 +164,9 @@ pub(super) fn execute(ctx: &mut Context, command: MarkdownCmd, args: &[Bytes]) -
                     .appended(section, addition),
             };
 
-            let document = Document::parse(source).map_err(Error::Other)?;
+            let Some(document) = parse(ctx, source)? else {
+                return Ok(Reply::Null);
+            };
             let length = document.source().len();
 
             match typed!(ctx, key, Markdown) {
@@ -137,7 +194,7 @@ pub(super) fn execute(ctx: &mut Context, command: MarkdownCmd, args: &[Bytes]) -
                     };
 
                     if matches!(ctx.db.deferral, Deferral::Offered) {
-                        ctx.db.deferral = Deferral::Taken(query);
+                        ctx.db.deferral = Deferral::Taken(Job::Query(query));
                         return Ok(Reply::Null);
                     }
 

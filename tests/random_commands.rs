@@ -325,11 +325,15 @@ fn answered(stream: &mut TcpStream, args: &[Vec<u8>]) -> bool {
     true
 }
 
+/// How long a command may take before it is given up.
+const PATIENCE: Duration = Duration::from_millis(100);
+/// How long a server may be busy with the one given up. Setting the last bit of
+/// the longest string takes seconds in a debug build.
+const BUSY: Duration = Duration::from_secs(30);
+
 fn connect(addr: SocketAddr, why: &str) -> TcpStream {
     let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{why}: {e}"));
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     stream
 }
 
@@ -359,7 +363,9 @@ fn a_server_outlives_whatever_its_clients_send() {
             stream = connect(addr, &why);
             let ping = [b"PING".to_vec()];
             // A server that stopped answers nobody.
+            stream.set_read_timeout(Some(BUSY)).unwrap();
             assert!(answered(&mut stream, &ping), "{why}");
+            stream.set_read_timeout(Some(PATIENCE)).unwrap();
         }
 
         last = args;

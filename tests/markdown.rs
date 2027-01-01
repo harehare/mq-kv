@@ -1,6 +1,9 @@
 use mq_kv::command::{self, Context, Log};
 use mq_kv::db::Db;
+use mq_kv::markdown::Document;
 use mq_kv::resp::{Args, Reply};
+use proptest::prelude::*;
+use rstest::rstest;
 
 const DOC: &str = "# Design\n\nIntro.\n\n## Storage\n\nWAL.\n\n### Pages\n\n8 KiB.\n\n## API\n\n```rust\nfn main() {}\n```\n";
 
@@ -81,42 +84,107 @@ fn queries() {
     ));
 }
 
-#[test]
-fn queries_cannot_reach_outside_the_document() {
-    let mut db = doc();
-    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-    let read = format!("read_file({manifest:?})");
+#[rstest]
+#[case::environment("$HOME")]
+#[case::variable(r#"getenv("HOME")"#)]
+#[case::file(concat!("read_file(\"", env!("CARGO_MANIFEST_DIR"), "/Cargo.toml\")"))]
+#[case::module(r#"import "Cargo""#)]
+#[case::network(r#"http("GET", "http://127.0.0.1:1/")"#)]
+fn queries_cannot_reach_outside_the_document(#[case] program: &str) {
+    let reply = run(&mut doc(), &["MD.QUERY", "d", program]);
+    assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
+}
 
-    for program in [
-        "$HOME",
-        r#"getenv("HOME")"#,
-        &read,
-        r#"import "Cargo""#,
-        r#"http("GET", "http://127.0.0.1:1/")"#,
-    ] {
-        let reply = run(&mut db, &["MD.QUERY", "d", program]);
-        let shown = format!("{reply:?}");
-        assert!(matches!(reply, Reply::Error(_)), "{program}: {shown}");
-    }
+#[rstest]
+#[case::looping("while(true): 1;")]
+#[case::calling_itself("def f(x): f(x); | f(1)")]
+#[case::waiting("until(false): 1;")]
+fn runaway_queries_are_stopped(#[case] program: &str) {
+    let started = std::time::Instant::now();
+    let reply = run(&mut doc(), &["MD.QUERY", "d", program]);
+    assert!(started.elapsed().as_secs() < 5);
+    assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
 }
 
 #[test]
-fn runaway_queries_and_documents_are_stopped() {
-    let mut db = doc();
-
-    for program in [
-        "while(true): 1;",
-        "def f(x): f(x); | f(1)",
-        "until(false): 1;",
-    ] {
-        let started = std::time::Instant::now();
-        let reply = run(&mut db, &["MD.QUERY", "d", program]);
-        assert!(started.elapsed().as_secs() < 5, "{program}");
-        assert!(matches!(reply, Reply::Error(_)), "{program}: {reply:?}");
-    }
+fn documents_nested_too_deeply_are_refused() {
     let nested = format!("{} x", ">".repeat(100_000));
-    assert!(matches!(
-        run(&mut db, &["MD.SET", "n", &nested]),
-        Reply::Error(_)
-    ));
+    let reply = run(&mut doc(), &["MD.SET", "n", &nested]);
+    assert!(matches!(reply, Reply::Error(_)));
+}
+
+/// Documents of few headings, so that names come again, and of what may be taken
+/// for one or hide one.
+fn document() -> impl Strategy<Value = String> {
+    let blocks = [
+        "# A",
+        "## B",
+        "## A",
+        "### C",
+        "A\n===",
+        "B\n---",
+        "#A",
+        "text",
+        "- item",
+        "> quote\n> # A",
+        "    # A",
+        "```\n## B\n```",
+        "",
+    ];
+    let end = prop::sample::select(vec!["\n", "\n\n"]);
+    let block = (prop::sample::select(blocks.to_vec()), end);
+    prop::collection::vec(block, 0..12)
+        .prop_map(|all| all.iter().flat_map(|(block, end)| [*block, *end]).collect())
+}
+
+/// Every section is a part of the document that begins with its heading.
+fn check_sections(source: &str) {
+    let parsed = Document::parse(source.to_string()).unwrap();
+    assert_eq!(parsed.source(), source);
+
+    for heading in parsed.headings() {
+        let name = format!("{} {}", "#".repeat(heading.level.into()), heading.title);
+        let section = parsed.section(&name).expect(&name);
+        assert!(source.contains(section), "{name}");
+        // A title of many lines is without what they are indented by.
+        let first = section.lines().next().unwrap();
+        assert!(
+            first.contains(heading.title.lines().next().unwrap()),
+            "{name}"
+        );
+    }
+}
+
+// Found at random before.
+#[rstest]
+#[case::title_of_many_lines("#A\n    # A\nA\n===\n")]
+fn sections_are_parts_of_the_document(#[case] source: &str) {
+    check_sections(source);
+}
+
+proptest! {
+    #[test]
+    fn a_document_is_kept_as_it_is_and_its_sections_are_parts_of_it(source in document()) {
+        check_sections(&source);
+    }
+
+    #[test]
+    fn what_is_appended_ends_the_section_and_nothing_else_changes(
+        source in document(),
+        name in prop::sample::select(vec!["A", "B", "## A", "### C", "Log"]),
+    ) {
+        let before = Document::parse(source).unwrap();
+        let was_there = before.section(name).is_some();
+        let after = Document::parse(before.appended(name, "- added")).unwrap();
+        let section = after.section(name);
+        prop_assert!(section.is_some_and(|s| s.ends_with("\n- added")), "{:?}", after.source());
+
+        let titles = |d: &Document| -> Vec<_> {
+            let headings = d.headings().iter();
+            headings.map(|h| (h.level, h.title.clone())).collect()
+        };
+        let (old, new) = (titles(&before), titles(&after));
+        prop_assert_eq!(new.len(), old.len() + usize::from(!was_there));
+        prop_assert!(new.starts_with(&old));
+    }
 }

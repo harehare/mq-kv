@@ -11,6 +11,7 @@ use super::session::Replies;
 use super::{ClientId, Store, resp3};
 use crate::acl::{Denial, Reason};
 use crate::command;
+use crate::command::markdown::{Deferral, Job};
 use crate::command::script::{self, Gate, Publisher, Runner};
 use crate::command::table::{
     self, Category, Command, ConnectionCmd, InspectCmd, KeyCmd, PubSubCmd, ScriptCmd, ServerCmd,
@@ -98,7 +99,7 @@ impl Store {
         let mut rejected = false;
         // Counted when `EXEC` runs it, not now.
         let mut queued = false;
-        // The rest is done once its query has ended.
+        // The rest is done once a thread has done its part.
         let mut deferred = false;
         let reply = match self.check(id, &spec, &mut args) {
             Err(reply) => {
@@ -370,7 +371,7 @@ impl Store {
     }
 
     /// Evicts if needed. A replica takes whatever its primary holds.
-    fn check_memory(&mut self, spec: &Spec) -> Result<(), Reply> {
+    pub(super) fn check_memory(&mut self, spec: &Spec) -> Result<(), Reply> {
         // A pause also ends what eviction would change.
         if !self.is_replica() && !self.is_paused() && !self.free_memory() && spec.grows {
             return Err(error(
@@ -381,7 +382,7 @@ impl Store {
         Ok(())
     }
 
-    /// Runs a command, leaving its query to a thread if it can be. `deferred` is
+    /// Runs a command, leaving what takes long to a thread if it can be. `deferred` is
     /// then set, and there is no reply yet.
     fn run_deferring(
         &mut self,
@@ -682,7 +683,10 @@ impl Store {
             }
         }
 
-        if let Some(hot) = &mut self.hot_keys {
+        // One that is to run again is counted then.
+        let again = matches!(self.dbs[db].deferral, Deferral::Taken(Job::Parse(_)));
+
+        if let Some(hot) = self.hot_keys.as_mut().filter(|_| !again) {
             hot.note(db, spec, args, &reply);
         }
 

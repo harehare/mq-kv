@@ -1,11 +1,19 @@
-//! `MD.QUERY` on threads of its own: a query reads a whole document and may loop,
-//! so the other clients are served meanwhile.
+//! What takes long of the `MD.*` commands, on threads of its own: a query reads a
+//! whole document and may loop, and one that is stored is parsed as a whole. The
+//! other clients are served meanwhile.
 //!
-//! The command runs on the loop like any other, but for the query itself, which
-//! is handed over with the document as it is then. Its client waits, and gets the
-//! reply once the loop is told of it. In a transaction or a script, which nothing
-//! may come between, the query runs where it is.
+//! The command runs on the loop like any other, up to where that begins, which
+//! is then handed over. Its client waits until the loop is told that it is done:
+//!
+//! - A query has the document as it was when the command ran. What comes of it is
+//!   the reply.
+//! - `MD.SET` and `MD.APPEND` have changed nothing yet. They run again with the
+//!   parsed document, all at once as any command does, and count as run then.
+//!
+//! In a transaction or a script, which nothing may come between, all of it is
+//! done where it is.
 
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -16,23 +24,24 @@ use mio::Waker;
 
 use super::session::{Blocked, Querying};
 use super::{ClientId, Store};
-use crate::command::markdown::{Deferral, Query};
+use crate::command::markdown::{Deferral, Job as Work, Outcome};
 use crate::command::table::{Command, MarkdownCmd, Spec};
 use crate::db::Bytes;
+use crate::position::Offset;
 use crate::resp::Reply;
 
 /// More than a few would take the cores from the loop.
 const MAX_THREADS: usize = 4;
 /// As much as the main thread has: queries may nest deeply.
 const STACK: usize = 8 * 1024 * 1024;
-/// Documents held for queries that have not ended, past which queries run on the
-/// loop again. They may have been replaced since, and are then held only here.
+/// Documents held for what has not ended, past which it is done on the loop
+/// again. They may have been replaced since, and are then held only here.
 const MAX_HELD: usize = 256 * 1024 * 1024;
 
 struct Job {
     client: ClientId,
     number: u64,
-    query: Query,
+    work: Work,
     /// Whether its client is still there.
     wanted: Weak<()>,
 }
@@ -42,7 +51,7 @@ struct Done {
     number: u64,
     /// Bytes of the document it was for.
     size: usize,
-    reply: Reply,
+    outcome: Outcome,
     micros: u64,
 }
 
@@ -62,6 +71,8 @@ pub(super) struct Queries {
     last: u64,
     /// Bytes of the documents they are for.
     held: usize,
+    /// Parsed documents, whose commands wait for the end of a pause.
+    paused: VecDeque<Done>,
 }
 
 fn start(waker: &Arc<Waker>) -> Option<Threads> {
@@ -86,12 +97,17 @@ fn start(waker: &Arc<Waker>) -> Option<Threads> {
                         };
                         let began = Instant::now();
                         let wanted = job.wanted.strong_count() > 0;
-                        let reply = if wanted { job.query.run() } else { Reply::Null };
+                        let size = job.work.size();
+                        let outcome = if wanted {
+                            job.work.run()
+                        } else {
+                            Outcome::Parsed(None)
+                        };
                         let done = Done {
                             client: job.client,
                             number: job.number,
-                            size: job.query.size(),
-                            reply,
+                            size,
+                            outcome,
                             micros: began.elapsed().as_micros() as u64,
                         };
 
@@ -111,10 +127,21 @@ fn start(waker: &Arc<Waker>) -> Option<Threads> {
 }
 
 impl Store {
-    /// Lets the command about to run leave its query to a thread, if it has one
-    /// and there is room.
+    /// Lets the command about to run leave what takes long to a thread, if it has
+    /// any and there is room.
     pub(super) fn offer_deferral(&mut self, id: ClientId, spec: &Spec) {
-        if spec.command != Command::Markdown(MarkdownCmd::Query) || self.queries.held >= MAX_HELD {
+        let Command::Markdown(command) = spec.command else {
+            return;
+        };
+        let writes = match command {
+            MarkdownCmd::Query => false,
+            MarkdownCmd::Set | MarkdownCmd::Append => true,
+            _ => return,
+        };
+        // Its key could be sent to another server before it runs again.
+        let moving = (self.cluster.as_ref()).is_some_and(|c| !c.view.moving.is_empty());
+
+        if self.queries.held >= MAX_HELD || (writes && moving) {
             return;
         }
 
@@ -128,11 +155,11 @@ impl Store {
         }
     }
 
-    /// Hands over the query that the command just run has left, and makes its
-    /// client wait. Returns `false` if it left none.
+    /// Hands over what the command just run has left, and makes its client wait.
+    /// Returns `false` if it left none.
     pub(super) fn start_query(&mut self, id: ClientId, spec: &Spec, args: &[Bytes]) -> bool {
         let db = self.db_of(id);
-        let Deferral::Taken(query) = std::mem::take(&mut self.dbs[db].deferral) else {
+        let Deferral::Taken(work) = std::mem::take(&mut self.dbs[db].deferral) else {
             return false;
         };
         let (Some(threads), Some(session)) = (&self.queries.threads, self.sessions.get_mut(&id))
@@ -141,14 +168,18 @@ impl Store {
         };
 
         self.queries.last += 1;
-        self.queries.held += query.size();
+        self.queries.held += work.size();
         let number = self.queries.last;
         let wanted = Arc::new(());
         let watched = Arc::downgrade(&wanted);
         session.blocked = Some(Blocked {
             spec: *spec,
             args: args.to_vec(),
-            keys: Vec::new(),
+            // For a cluster to tell when they are served elsewhere.
+            keys: match work {
+                Work::Query(_) => Vec::new(),
+                Work::Parse(_) => spec.keys(args).map(<[u8]>::to_vec).collect(),
+            },
             empty: Reply::Null,
             wait: None,
             query: Some(Querying {
@@ -163,7 +194,7 @@ impl Store {
         let job = Job {
             client: id,
             number,
-            query,
+            work,
             wanted: watched,
         };
         // They end only when this is dropped.
@@ -171,7 +202,7 @@ impl Store {
         true
     }
 
-    /// Whether the client waits for a query, which will end by itself.
+    /// Whether the client waits for a thread, which will end by itself.
     pub(super) fn is_querying(&self, id: ClientId) -> bool {
         self.query_of(id).is_some()
     }
@@ -181,43 +212,106 @@ impl Store {
         blocked.query.as_ref().map(|q| q.number)
     }
 
-    /// Passes on the replies of the queries that have ended.
+    /// Goes on with the commands whose work on a thread has ended.
     pub(super) fn finish_queries(&mut self) {
         let Some(threads) = &self.queries.threads else {
             return;
         };
+        let mut ended = std::mem::take(&mut self.queries.paused);
 
-        for done in threads.done.try_iter().collect::<Vec<_>>() {
+        for done in threads.done.try_iter() {
             self.queries.held -= done.size;
-            let id = done.client;
-
-            // Its client may be gone, or was told something else.
-            if self.query_of(id) != Some(done.number) {
-                continue;
-            }
-
-            let Some(blocked) = self.unblock(id) else {
-                continue;
-            };
-            let spec = blocked.spec;
-            let reply = self.shaped(id, spec.command, &blocked.args, done.reply);
-            let timed =
-                self.config.slower_than.is_some() || self.config.latency_threshold.is_some();
-            self.stats.count(&spec, timed.then_some(done.micros));
-
-            if matches!(reply, Reply::Error(_)) {
-                self.stats.fail(&spec);
-            }
-
-            self.stats.count_error(&reply);
-            let micros = if timed { done.micros } else { 0 };
-            self.note_outliers(id, &spec, &blocked.args, Some(&reply), micros);
-
-            if let Some(offset) = blocked.query.and_then(|q| q.hold) {
-                self.blocking.holds.insert(id, offset);
-            }
-
-            self.blocking.replies.push((id, reply));
+            ended.push_back(done);
         }
+
+        for done in ended {
+            // Its client may be gone, or was told something else.
+            if self.query_of(done.client) != Some(done.number) {
+                continue;
+            }
+
+            if matches!(done.outcome, Outcome::Parsed(_)) && self.is_paused() {
+                self.queries.paused.push_back(done);
+                continue;
+            }
+
+            self.finish(done);
+        }
+    }
+
+    fn finish(&mut self, done: Done) {
+        let id = done.client;
+        let Some(blocked) = self.unblock(id) else {
+            return;
+        };
+        let (spec, args) = (blocked.spec, blocked.args);
+        let began = Instant::now();
+
+        let (reply, hold) = match done.outcome {
+            Outcome::Reply(reply) => {
+                let hold = blocked.query.and_then(|q| q.hold);
+                (self.shaped(id, spec.command, &args, reply), hold)
+            }
+            Outcome::Parsed(document) => {
+                let deferral = document.map_or(Deferral::Refused, Deferral::Parsed);
+                self.run_again(id, &spec, &args, deferral)
+            }
+        };
+
+        let micros = done.micros + began.elapsed().as_micros() as u64;
+        let timed = self.config.slower_than.is_some() || self.config.latency_threshold.is_some();
+        self.stats.count(&spec, timed.then_some(micros));
+
+        if matches!(reply, Reply::Error(_)) {
+            self.stats.fail(&spec);
+        }
+
+        self.stats.count_error(&reply);
+        let micros = if timed { micros } else { 0 };
+        self.note_outliers(id, &spec, &args, Some(&reply), micros);
+
+        if let Some(offset) = hold {
+            self.blocking.holds.insert(id, offset);
+        }
+
+        self.blocking.replies.push((id, reply));
+    }
+
+    /// Runs a command that had left its document to be parsed, if it still may.
+    /// Returns the offset its reply must wait for, too.
+    fn run_again(
+        &mut self,
+        id: ClientId,
+        spec: &Spec,
+        args: &[Bytes],
+        deferral: Deferral,
+    ) -> (Reply, Option<Offset>) {
+        let db = self.db_of(id);
+        let before = self.position();
+        let noted = self.unsynced.noted;
+        self.clock.restart();
+        self.running = Some(id);
+
+        // Much may have changed since it was first asked.
+        let allowed = self
+            .check_access(id, spec, args)
+            .and_then(|()| self.route(id, spec, args))
+            .and_then(|()| self.check_memory(spec));
+        let reply = match allowed {
+            Ok(()) => {
+                self.dbs[db].deferral = deferral;
+                let reply = self.run_on_data(db, spec, args);
+                // An error may have left it there.
+                self.dbs[db].deferral = Deferral::Refused;
+                self.shaped(id, spec.command, args, reply)
+            }
+            Err(refused) => refused,
+        };
+
+        self.note_writes(id, before);
+        let hold = self.hold_for(spec, args, noted);
+        self.serve_blocked();
+        self.running = None;
+        (reply, hold)
     }
 }

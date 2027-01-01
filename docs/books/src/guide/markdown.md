@@ -25,9 +25,13 @@ reach files, the environment, the network or processes.
 
 ## Large documents
 
-`MD.QUERY` runs on a thread of its own, on the document as it was when the query came, so
-other clients are served meanwhile. In a transaction or a script it holds up everyone, and
-has 100 ms.
+What takes long runs on threads of its own, so other clients are served meanwhile:
 
-`MD.SET` and `MD.APPEND` parse the whole document while other clients wait: about 2 ms for
-100 KB and 20 ms for 1 MB on an Apple M4. Split documents that are large and written often.
+- `MD.QUERY` reads the document as it was when the query came.
+- `MD.SET` and `MD.APPEND` of 16 KB or more parse the document there, and store it all at
+  once when that is done. Until then others see what was there before. If the document
+  changed in between, `MD.APPEND` parses it again while the others wait.
+
+In a transaction or a script all of it holds up everyone, and a query has 100 ms. Parsing
+takes about 2 ms for 100 KB and 20 ms for 1 MB on an Apple M4, so split documents that are
+large and written often.

@@ -70,7 +70,7 @@ impl Transaction {
     }
 }
 
-/// A query that runs on another thread.
+/// What is done of a command on another thread.
 pub(super) struct Querying {
     /// Gone with the client, and the query is then not run.
     pub _wanted: Arc<()>,
@@ -89,7 +89,7 @@ pub(super) struct Blocked {
     pub empty: Reply,
     /// Set for `WAIT` and `WAITAOF`, which wait for no key.
     pub wait: Option<Wait>,
-    /// Set for `MD.QUERY`, which waits for a thread.
+    /// Set for `MD.*`, which wait for a thread.
     pub query: Option<Querying>,
     /// `None` waits for ever.
     pub deadline: Option<Instant>,

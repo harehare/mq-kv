@@ -141,7 +141,7 @@ pub struct Db {
     pub heard: Heard,
     /// Whether what runs now does not count as a use of the keys.
     pub unseen: bool,
-    /// Whether what runs now may leave its query for later.
+    /// Whether what runs now may leave what takes long for later.
     pub deferral: Deferral,
     /// How long what runs now may make a string.
     pub max_bulk: BulkLimit,

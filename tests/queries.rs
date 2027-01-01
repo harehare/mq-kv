@@ -1,4 +1,5 @@
-//! `MD.QUERY` runs on threads of its own, and nothing else may look different.
+//! What takes long of `MD.*` runs on threads of its own, and nothing else may look
+//! different.
 
 mod common;
 
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::Client;
 use mq_kv::server::Config;
+use proptest::prelude::*;
 
 /// Ends by the time limit of a query, a second.
 const ENDLESS: &str = "while(true): 1;";
@@ -147,4 +149,195 @@ fn a_query_is_counted_once_and_is_not_unblocked() {
     assert!(line.contains("calls=1,"), "{line}");
     assert!(line.contains("failed_calls=1"), "{line}");
     assert_eq!(other.run("SLOWLOG LEN"), ":1");
+}
+
+/// Long enough to be parsed on a thread, and to take a while.
+fn long() -> String {
+    "## A\n\nSome *text*.\n\n".repeat(20_000)
+}
+
+#[test]
+fn others_are_served_while_a_document_is_parsed() {
+    let addr = server();
+    let (mut writer, mut other) = (Client::new(addr), Client::new(addr));
+    writer.send_args(&["MD.SET", "long", &long()]);
+    other.until("INFO clients", |info| info.contains("blocked_clients:1"));
+    // Nothing is there before all of it is.
+    assert_eq!(other.run("EXISTS long"), ":0");
+    assert_eq!(writer.read(), "+OK");
+    assert_eq!(other.run("EXISTS long"), ":1");
+    let stats = other.run("INFO commandstats");
+    let line = stats.lines().find(|l| l.starts_with("cmdstat_md.set:"));
+    assert!(line.unwrap().contains("calls=2,"), "{line:?}");
+}
+
+#[test]
+fn what_follows_a_long_document_sees_it() {
+    let addr = server();
+    let mut client = Client::new(addr);
+    client.send_args(&["MD.SET", "long", &long()]);
+    client.send_args(&["MD.APPEND", "long", "Log", "- one"]);
+    client.send_args(&["MD.APPEND", "long", "Log", "- two"]);
+    client.send_args(&["MD.SECTION", "long", "Log"]);
+    client.send_args(&["SET", "long", "x", "NX"]);
+    assert_eq!(client.read(), "+OK");
+    assert!(client.read().starts_with(':'));
+    assert!(client.read().starts_with(':'));
+    assert_eq!(client.read(), "## Log\n\n- one\n- two");
+    assert_eq!(client.read(), "$-1");
+}
+
+#[test]
+fn no_addition_is_lost_when_many_come_at_once() {
+    let addr = server();
+    let mut clients: Vec<_> = (0..6).map(|_| Client::new(addr)).collect();
+    clients[0].send_args(&["MD.SET", "long", &"text\n\n".repeat(4000)]);
+    assert_eq!(clients[0].read(), "+OK");
+
+    for (number, client) in clients.iter_mut().enumerate() {
+        for turn in 0..3 {
+            client.send_args(&["MD.APPEND", "long", "Log", &format!("- {number}.{turn}")]);
+        }
+    }
+
+    for client in &mut clients {
+        for _ in 0..3 {
+            assert!(client.read().starts_with(':'));
+        }
+    }
+
+    clients[0].send_args(&["MD.SECTION", "long", "Log"]);
+    let log = clients[0].read();
+
+    for number in 0..6 {
+        for turn in 0..3 {
+            assert!(log.contains(&format!("- {number}.{turn}")), "{log}");
+        }
+    }
+}
+
+#[test]
+fn a_document_is_not_stored_during_a_pause() {
+    let addr = server();
+    let (mut writer, mut other) = (Client::new(addr), Client::new(addr));
+    writer.send_args(&["MD.SET", "long", &long()]);
+    other.until("INFO clients", |info| info.contains("blocked_clients:1"));
+    assert_eq!(other.run("CLIENT PAUSE 60000 WRITE"), "+OK");
+    let before = other.run("EXISTS long");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(other.run("EXISTS long"), before);
+    assert_eq!(other.run("CLIENT UNPAUSE"), "+OK");
+    assert_eq!(writer.read(), "+OK");
+    assert_eq!(other.run("EXISTS long"), ":1");
+}
+
+#[test]
+fn a_long_document_is_logged_and_comes_back() {
+    let dir = common::temp("long-document");
+    let log = dir.join("data.aof");
+    let args = ["--aof", log.to_str().unwrap(), "--appendfsync", "always"];
+    let (mut child, mut client) = common::program(&args);
+    client.send_args(&["MD.SET", "long", &long()]);
+    assert_eq!(client.read(), "+OK");
+    client.send_args(&["MD.APPEND", "long", "Log", "- one"]);
+    let length = client.read();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let (mut child, mut client) = common::program(&args);
+    client.send_args(&["MD.GET", "long"]);
+    assert_eq!(format!(":{}", client.read().len()), length);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_long_document_is_announced_once() {
+    let addr = server();
+    let (mut writer, mut listener) = (Client::new(addr), Client::new(addr));
+    assert_eq!(writer.run("CONFIG SET notify-keyspace-events KEA"), "+OK");
+    listener.run("SUBSCRIBE __keyspace@0__:long");
+    writer.send_args(&["MD.SET", "long", &long()]);
+    assert_eq!(writer.read(), "+OK");
+    assert_eq!(writer.run("DEL long"), ":1");
+    assert!(listener.read().contains("md.set"));
+    assert!(listener.read().contains("del"));
+}
+
+#[test]
+fn a_user_who_lost_the_right_meanwhile_stores_nothing() {
+    let addr = server();
+    let (mut writer, mut other) = (Client::new(addr), Client::new(addr));
+    assert_eq!(other.run("ACL SETUSER w on nopass +@all ~*"), "+OK");
+    assert_eq!(writer.run("AUTH w x"), "+OK");
+    writer.send_args(&["MD.SET", "long", &long()]);
+    other.until("INFO clients", |info| info.contains("blocked_clients:1"));
+    assert_eq!(other.run("CLIENT PAUSE 60000 WRITE"), "+OK");
+    assert_eq!(other.run("ACL SETUSER w resetkeys"), "+OK");
+    assert_eq!(other.run("CLIENT UNPAUSE"), "+OK");
+    assert!(writer.read().starts_with("-NOPERM"));
+    assert_eq!(other.run("EXISTS long"), ":0");
+}
+
+/// Commands on the document `key`, some of them long enough for a thread.
+fn changes() -> impl Strategy<Value = Vec<Vec<String>>> {
+    let names = || prop::sample::select(vec!["A", "B", "Log"]);
+    let text = "[a-z]{1,8}";
+    let set = (names(), text, prop::sample::select(vec![1, 3000])).prop_map(|(name, text, n)| {
+        let body = format!("{text}\n\n").repeat(n);
+        vec!["MD.SET".into(), format!("# {name}\n\n{body}## B\n")]
+    });
+    let append = (names(), text)
+        .prop_map(|(name, text)| vec!["MD.APPEND".into(), name.into(), format!("- {text}")]);
+    let query = prop::sample::select(vec![".h", ".list", "("])
+        .prop_map(|program| vec!["MD.QUERY".into(), program.into()]);
+    prop::collection::vec(prop_oneof![2 => set, 4 => append, 2 => query], 1..8)
+}
+
+#[test]
+fn on_a_thread_or_in_a_transaction_the_same_comes_of_it() {
+    let addr = server();
+    let client = std::cell::RefCell::new(Client::new(addr));
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(32)
+    };
+
+    proptest!(config, |(changes in changes())| {
+        let mut client = client.borrow_mut();
+        prop_assert!(client.run("DEL thread place").starts_with(':'));
+        let on = |change: &[String], key: &str| {
+            let (name, rest) = change.split_first().unwrap();
+            let args = [&[name.clone(), key.into()], rest].concat();
+            args.iter().map(|a| a.as_bytes().to_vec()).collect::<Vec<_>>()
+        };
+
+        // All at once, as what comes after one that waits must wait, too.
+        let mut sent = Vec::new();
+
+        for change in &changes {
+            mq_kv::resp::encode_command(&on(change, "thread"), &mut sent);
+        }
+
+        client.write(&sent);
+        let on_threads: Vec<_> = changes.iter().map(|_| client.read()).collect();
+        let mut in_place = Vec::new();
+
+        for change in &changes {
+            let mut sent = Vec::new();
+            mq_kv::resp::encode_command(&[b"MULTI".to_vec()], &mut sent);
+            mq_kv::resp::encode_command(&on(change, "place"), &mut sent);
+            mq_kv::resp::encode_command(&[b"EXEC".to_vec()], &mut sent);
+            client.write(&sent);
+            prop_assert_eq!(client.read(), "+OK");
+            prop_assert_eq!(client.read(), "+QUEUED");
+            let reply = client.read();
+            in_place.push(reply[1..reply.len() - 1].to_string());
+        }
+
+        prop_assert_eq!(on_threads, in_place);
+        prop_assert!(client.run("MD.GET thread") == client.run("MD.GET place"));
+        prop_assert_eq!(client.run("MD.TOC thread"), client.run("MD.TOC place"));
+    });
 }
