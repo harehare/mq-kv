@@ -71,7 +71,7 @@ jobs:
         with:
           workspaces: wasm
       - name: Install tools
-        uses: taiki-e/install-action@v2.91.7
+        uses: taiki-e/install-action@v2.91.8
         with:
           tool: just,wasm-pack
       - name: Lint and test the bindings
