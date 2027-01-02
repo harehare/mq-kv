@@ -423,7 +423,7 @@ impl Value {
             Self::Set(s) => s.heap_size(samples),
             Self::ZSet(z) => z.heap_size(samples),
             Self::Stream(s) => memory::taken(size_of::<Stream>()) + s.heap_size(samples),
-            Self::Markdown(d) => cloned_size(d),
+            Self::Markdown(d) => cloned_size(d) + d.shared_size(),
             Self::Memory(m) => cloned_size(m),
             Self::PathHash(p) => memory::taken(size_of::<PathHash>()) + p.heap_size(samples),
         }

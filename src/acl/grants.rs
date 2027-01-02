@@ -271,6 +271,14 @@ impl Grants {
             .map(|(key, _)| key)
     }
 
+    /// Whether there is nothing they refuse.
+    pub(super) fn allows_all(&self) -> bool {
+        self.dbs == DbSet::ALL
+            && self.rules == [CommandRule::ALL]
+            && self.keys.iter().any(KeyPattern::is_all)
+            && self.channels.iter().any(|c| c == "*")
+    }
+
     /// Whether there is a command they allow.
     pub(super) fn allows_any(&self) -> bool {
         self.rules.iter().any(|rule| rule.verdict == Verdict::Allow)

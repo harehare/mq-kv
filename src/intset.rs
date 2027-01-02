@@ -219,58 +219,69 @@ impl IntSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use rstest::rstest;
     use std::collections::BTreeSet;
 
-    #[test]
-    fn only_one_spelling_of_a_number_is_that_number() {
-        for n in [0, 7, -7, 32767, -32768, i64::MAX, i64::MIN] {
-            assert_eq!(Digits::of(n).as_bytes(), n.to_string().as_bytes());
-            assert_eq!(integer(n.to_string().as_bytes()), Some(n));
+    #[rstest]
+    #[case("")]
+    #[case("-")]
+    #[case("-0")]
+    #[case("+1")]
+    #[case("01")]
+    #[case("1.0")]
+    #[case(" 1")]
+    #[case::too_large("9223372036854775808")]
+    fn another_spelling_is_not_a_number(#[case] text: &str) {
+        assert_eq!(integer(text.as_bytes()), None);
+    }
+
+    /// Numbers of every width, near its limits, and few enough to come again.
+    fn number() -> impl Strategy<Value = i64> {
+        let edge = prop::sample::select(vec![0, 1 << 15, 1 << 31, i64::MAX]);
+        (edge, -50_i64..50, any::<bool>()).prop_map(|(edge, by, negative)| {
+            let number = edge.saturating_add(by);
+            if negative { !number } else { number }
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn a_number_is_read_as_it_is_written(n in prop_oneof![number(), any::<i64>()]) {
+            let (text, digits) = (n.to_string(), Digits::of(n));
+            prop_assert_eq!(digits.as_bytes(), text.as_bytes());
+            prop_assert_eq!(integer(text.as_bytes()), Some(n));
         }
 
-        for text in [
-            "",
-            "-",
-            "-0",
-            "+1",
-            "01",
-            "1.0",
-            " 1",
-            "9223372036854775808",
-        ] {
-            assert_eq!(integer(text.as_bytes()), None, "{text:?}");
+        #[test]
+        fn behaves_as_a_sorted_set_of_numbers_through_every_width(
+            changes in prop::collection::vec((number(), prop::bool::weighted(0.6)), 0..400),
+        ) {
+            let (mut set, mut model) = (IntSet::default(), BTreeSet::new());
+
+            for (number, adds) in changes {
+                if adds {
+                    prop_assert_eq!(set.insert(number), model.insert(number));
+                } else {
+                    prop_assert_eq!(set.remove(number), model.remove(&number));
+                }
+
+                prop_assert_eq!(set.contains(number), adds);
+                prop_assert_eq!(set.len(), model.len());
+            }
+
+            prop_assert!(set.iter().eq(model.iter().copied()));
+            let all: Vec<i64> = model.iter().copied().collect();
+            prop_assert!(IntSet::sorted(&all).iter().eq(set.iter()));
         }
     }
 
     #[test]
-    fn behaves_as_a_sorted_set_of_numbers_through_every_width() {
-        let (mut set, mut model) = (IntSet::default(), BTreeSet::new());
-        let edges = [1 << 14, 1 << 15, 1 << 30, 1 << 31, i64::MAX];
-        let mut state = 7u64;
-
-        for step in 0..3000 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            // Wider numbers come in as it goes.
-            let edge = edges[step / 600];
-            let number = (state >> 33) as i64 % 50 * if state & 1 == 0 { 1 } else { -1 };
-            let number = if state & 2 == 0 {
-                number
-            } else {
-                edge.saturating_add(number)
-            };
-
-            if state & 4 == 0 {
-                assert_eq!(set.remove(number), model.remove(&number));
-            } else {
-                assert_eq!(set.insert(number), model.insert(number));
-            }
-        }
-
-        assert!(set.iter().eq(model.iter().copied()));
-        let all: Vec<i64> = model.iter().copied().collect();
-        assert!(IntSet::sorted(&all).iter().eq(set.iter()));
+    fn it_grows_to_the_width_of_what_is_added() {
+        let mut set = IntSet::default();
+        set.insert(1);
+        set.insert(i64::MAX);
         assert_eq!(set.width(), Width::Eight);
+        assert!(set.iter().eq([1, i64::MAX]));
     }
 }

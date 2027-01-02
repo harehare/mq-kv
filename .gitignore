@@ -2,3 +2,6 @@
 /docs/book
 /docs/playground
 .DS_Store
+# Failures that proptest found. Those worth keeping are cases in the tests.
+proptest-regressions/
+*.proptest-regressions

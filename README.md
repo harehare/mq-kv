@@ -45,9 +45,9 @@ cargo install --git https://github.com/harehare/mq-kv
 cargo install --path .    # or from a checkout
 ```
 
-Writing replies on more than one thread is experimental and left out unless asked for. Build with
-`--features io-threads` and start with `--io-threads 4`. Commands still run on one thread, and TLS
-connections are not shared out. Measure before relying on it: with few cores it is slower.
+With many clients and cores to spare, `--io-threads 2` or more reads, parses, writes and does TLS on
+other threads too. Commands still run on one. It helps most with pipelines; measure with your own
+load, as it can also be slower.
 
 To run it in a container or as a service, see
 [Getting started](docs/books/src/start/index.md).

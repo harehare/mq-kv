@@ -1,7 +1,5 @@
 //! With threads for I/O, clients get the same replies in the same order.
 
-#![cfg(feature = "io-threads")]
-
 mod common;
 
 use std::num::NonZeroUsize;

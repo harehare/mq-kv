@@ -396,6 +396,8 @@ pub(crate) fn encode_argument(arg: &[u8], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use rstest::rstest;
 
     #[test]
     fn waits_for_a_whole_command() {
@@ -409,69 +411,59 @@ mod tests {
         assert_eq!(parse(input), Ok(Some((args, input.len()))));
     }
 
-    #[test]
-    fn a_command_in_parts_is_read_as_a_whole_one() {
-        let inputs: [&[u8]; 9] = [
-            b"*2\r\n$3\r\nGET\r\n$3\r\na\r\n\r\n*1\r\n$4\r\nPING\r\n",
-            b"*3\r\n$0\r\n\r\n$1\r\n*\r\n$2\r\n$1\r\n",
-            b"PING a b\r\n",
-            b"*0\r\n",
-            b"*-1\r\n",
-            b"*x\r\n",
-            b"*2\r\n$1\r\na\r\n$-1\r\n",
-            b"*2\r\n$1\r\nab\r\n",
-            b"*2\r\n$1\r\na\r\n:1\r\n",
-        ];
+    #[rstest]
+    #[case::two(b"*2\r\n$3\r\nGET\r\n$3\r\na\r\n\r\n*1\r\n$4\r\nPING\r\n")]
+    #[case::what_looks_like_lengths(b"*3\r\n$0\r\n\r\n$1\r\n*\r\n$2\r\n$1\r\n")]
+    #[case::inline(b"PING a b\r\n")]
+    #[case::of_nothing(b"*0\r\n")]
+    #[case::less_than_nothing(b"*-1\r\n")]
+    #[case::not_a_count(b"*x\r\n")]
+    #[case::null_argument(b"*2\r\n$1\r\na\r\n$-1\r\n")]
+    #[case::longer_than_it_says(b"*2\r\n$1\r\nab\r\n")]
+    #[case::not_a_string(b"*2\r\n$1\r\na\r\n:1\r\n")]
+    fn a_command_in_parts_is_read_as_a_whole_one(#[case] input: &[u8]) {
+        for step in 1..=input.len() {
+            let mut partial = Partial::default();
 
-        for input in inputs {
-            for step in 1..=input.len() {
-                let mut partial = Partial::default();
+            for end in (step..=input.len()).step_by(step) {
+                let expected = parse(&input[..end]);
+                assert_eq!(
+                    partial.parse(&input[..end], BulkLimit::MAX),
+                    expected,
+                    "{end} by {step}"
+                );
 
-                for end in (step..=input.len()).step_by(step) {
-                    let expected = parse(&input[..end]);
-                    assert_eq!(
-                        partial.parse(&input[..end], BulkLimit::MAX),
-                        expected,
-                        "{end} by {step}"
-                    );
-
-                    if expected != Ok(None) {
-                        assert!(expected.is_err() || !partial.is_open());
-                        break;
-                    }
+                if expected != Ok(None) {
+                    assert!(expected.is_err() || !partial.is_open());
+                    break;
                 }
             }
         }
     }
 
-    #[test]
-    fn numbers_are_read_as_from_a_string() {
-        let texts = [
-            "",
-            "-",
-            "+",
-            "0",
-            "-0",
-            "+7",
-            "007",
-            "12a",
-            "a12",
-            " 1",
-            "1 ",
-            "--1",
-            "1-",
-            "/",
-            ":",
-            "9223372036854775807",
-            "9223372036854775808",
-            "-9223372036854775808",
-            "-9223372036854775809",
-            "92233720368547758070",
-            "é",
-        ];
+    proptest! {
+        /// What is nearly a number, and what is at the limits of one.
+        #[test]
+        fn numbers_are_read_as_from_a_string(
+            text in prop_oneof![
+                "[-+ ]{0,2}[0-9]{0,20}[a/: é]?",
+                "-?92233720368547758[0-9]{2}0?",
+                any::<i64>().prop_map(|n| n.to_string()),
+            ],
+        ) {
+            prop_assert_eq!(number(text.as_bytes()), text.parse().ok());
+        }
 
-        for text in texts {
-            assert_eq!(number(text.as_bytes()), text.parse().ok(), "{text:?}");
+        #[test]
+        fn a_command_is_read_as_it_was_sent(
+            args in prop::collection::vec(any::<Vec<u8>>(), 1..6),
+            rest in any::<Vec<u8>>(),
+        ) {
+            let mut sent = Vec::new();
+            encode_command(&args, &mut sent);
+            let length = sent.len();
+            sent.extend(rest);
+            prop_assert_eq!(parse(&sent), Ok(Some((args, length))));
         }
     }
 
@@ -481,16 +473,13 @@ mod tests {
         assert_eq!(parse(b"SET  k v\r\nPING"), Ok(Some((args, 10))));
     }
 
-    #[test]
-    fn rejects_bad_lengths() {
-        for input in [
-            &b"*x\r\n"[..],
-            b"*1\r\n$-5\r\n",
-            b"*1\r\n$99999999999\r\n",
-            b"*1\r\n:1\r\n",
-            b"*1\r\n$1\r\nab\r\n",
-        ] {
-            assert!(parse(input).is_err(), "{input:?}");
-        }
+    #[rstest]
+    #[case(b"*x\r\n")]
+    #[case(b"*1\r\n$-5\r\n")]
+    #[case(b"*1\r\n$99999999999\r\n")]
+    #[case(b"*1\r\n:1\r\n")]
+    #[case(b"*1\r\n$1\r\nab\r\n")]
+    fn rejects_bad_lengths(#[case] input: &[u8]) {
+        assert!(parse(input).is_err());
     }
 }

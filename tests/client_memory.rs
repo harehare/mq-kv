@@ -69,9 +69,8 @@ fn a_transaction_counts_as_what_its_client_holds() {
     let mut admin = Client::new(addr);
     assert!(admin.run("INFO stats").contains("evicted_clients:0\r\n"));
 
-    for _ in 0..4 {
-        client.send_args(&["SET", "k", &value]);
-    }
+    // It may be closed before the last of them.
+    while client.try_send_args(&["SET", "k", &value]) {}
 
     admin.until("INFO stats", |v| v.contains("evicted_clients:1"));
     assert_eq!(admin.run("GET k"), "$-1");

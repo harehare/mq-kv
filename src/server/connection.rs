@@ -6,22 +6,24 @@ mod output;
 use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
-use mio::Token;
 use mio::event::Event;
 
-use super::io_threads::IoThreads;
 use super::{ClientId, Store};
 use crate::position::Offset;
 use crate::resp::{self, Args, BulkLimit, Reply};
 use crate::transport::Transport;
 
 pub(super) use input::query_limit;
-use input::{Ahead, Input};
+use input::{Ahead, Got, Input};
 pub(super) use output::{Output, OutputLimit};
 
 /// How long one client is served before the others get their turn.
 pub(super) const TURN: Duration = Duration::from_millis(1);
 const LARGE_REPLY: usize = 64 * 1024;
+/// Read on another thread at once, if it is encrypted.
+const MOST_AHEAD: usize = 256 * 1024;
+/// Commands parsed there.
+const COMMANDS_AHEAD: usize = 32;
 /// Input a client may buffer before authenticating.
 const MAX_UNAUTHENTICATED_BUFFER: usize = 64 * 1024;
 
@@ -37,7 +39,16 @@ pub(super) struct Connection {
     pub(super) unfinished: bool,
     /// The other side is done, so what it sent is to be read to the end.
     ended: bool,
+    /// The end of what it sent was read while a query of it ran, which is
+    /// answered before it is closed.
+    last_query: bool,
     pub(super) closing: bool,
+    /// What another thread has read, before this is next driven.
+    got: Option<Got>,
+    /// What it has parsed of that.
+    ahead: Ahead,
+    /// Whether another thread could write, before this next sends.
+    wrote: Option<bool>,
 }
 
 impl Connection {
@@ -50,7 +61,11 @@ impl Connection {
             output: Output::default(),
             unfinished: false,
             ended: false,
+            last_query: false,
             closing: false,
+            got: None,
+            ahead: Ahead::new(),
+            wrote: None,
         }
     }
 
@@ -73,7 +88,10 @@ impl Connection {
         }
 
         while more && !self.closing && !self.unfinished {
-            let got = self.input.read(&mut self.stream, chunk);
+            let got = match self.got.take() {
+                Some(got) => got,
+                None => self.input.read(&mut self.stream, chunk),
+            };
 
             if let Some(full) = got.full {
                 more = full || self.ended || self.stream.is_tls();
@@ -88,6 +106,10 @@ impl Connection {
             }
 
             match got.result {
+                Ok(0) if store.is_querying(self.id) => {
+                    self.last_query = true;
+                    break;
+                }
                 Ok(0) => self.closing = true,
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -99,21 +121,57 @@ impl Connection {
         Ok(true)
     }
 
-    /// Sends what it can of the output, on one of `threads` if it is much.
-    /// Returns `false` once the connection should be dropped.
-    pub(super) fn send(
-        &mut self,
-        longest: BulkLimit,
-        threads: Option<(&IoThreads, Token)>,
-    ) -> bool {
-        if let Some((threads, token)) = threads
-            && let Some(stream) = self.stream.share()
-            && let Some(bytes) = self.output.lend()
+    /// Goes on to the end of what it sent, if that was put off for a query that
+    /// has now been answered.
+    pub(super) fn end_if_answered(&mut self, store: &Store) {
+        if self.last_query && !store.is_querying(self.id) {
+            self.last_query = false;
+            self.unfinished = true;
+        }
+    }
+
+    /// Whether `drive` would read first, were it told that there is something.
+    pub(super) fn may_read_ahead(&self) -> bool {
+        !self.closing && !self.unfinished && self.got.is_none()
+    }
+
+    /// Does the first read of `drive` on another thread, and parses some of it.
+    pub(super) fn read_ahead(&mut self, chunk: &mut [u8], longest: BulkLimit) {
+        let mut got = self.input.read(&mut self.stream, chunk);
+
+        // All that TLS has, or the loop would have to look for more.
+        while self.stream.is_tls() && got.bytes < MOST_AHEAD && matches!(got.result, Ok(n) if n > 0)
         {
-            threads.write(token, stream, bytes);
+            let next = self.input.read(&mut self.stream, chunk);
+            got = Got {
+                bytes: got.bytes + next.bytes,
+                ..next
+            };
         }
 
-        if self.flush().is_err() || self.output.is_over(longest) {
+        // What is there from before is still to be run, and starts the same.
+        if got.bytes > 0 && self.ahead.is_empty() {
+            self.input
+                .parse_ahead(COMMANDS_AHEAD, longest, &mut self.ahead);
+        }
+
+        self.got = Some(got);
+    }
+
+    /// Does the writing of `send`, on another thread.
+    pub(super) fn write_ahead(&mut self) {
+        self.wrote = Some(self.flush().is_ok());
+    }
+
+    /// Sends what it can of the output. Returns `false` once the connection
+    /// should be dropped.
+    pub(super) fn send(&mut self, longest: BulkLimit) -> bool {
+        let wrote = match self.wrote.take() {
+            Some(wrote) => wrote,
+            None => self.flush().is_ok(),
+        };
+
+        if !wrote || self.output.is_over(longest) {
             return false;
         }
 
@@ -168,8 +226,13 @@ impl Connection {
         store.clock.restart();
 
         // What is left of it when this stops early is still in the input.
-        let mut ahead = Ahead::new();
+        let mut ahead = std::mem::take(&mut self.ahead);
         let batch = store.batch(self.id);
+
+        if batch > 1 {
+            store.prefetch(self.id, &ahead);
+        }
+
         let longest = store.config.max_bulk;
 
         while !self.closing && !store.is_blocked(self.id) && !store.is_postponed(self.id) {

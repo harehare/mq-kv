@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -65,9 +66,20 @@ pub fn serve(store: impl FnOnce() -> Store + Send + 'static) -> SocketAddr {
     addr
 }
 
+/// The threads that `MQKV_TEST_IO_THREADS` asks for, to run the same tests with
+/// connections dealt out to them.
+fn io_threads() -> Option<NonZeroUsize> {
+    let wanted = std::env::var("MQKV_TEST_IO_THREADS").ok()?;
+    Some(wanted.parse().expect("a number of threads"))
+}
+
 /// Serves a new store.
 pub fn start(config: impl FnOnce() -> Config + Send + 'static) -> SocketAddr {
-    serve(|| Store::new(config()))
+    serve(|| {
+        let mut config = config();
+        config.io_threads = io_threads().unwrap_or(config.io_threads);
+        Store::new(config)
+    })
 }
 
 /// An empty directory for one test.
@@ -157,6 +169,14 @@ impl Client {
         self.0.get_mut().write_all(&out).unwrap();
     }
 
+    /// As `send_args`, but tells whether the connection took it.
+    pub fn try_send_args(&mut self, args: &[&str]) -> bool {
+        let args: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
+        let mut out = Vec::new();
+        mq_kv::resp::encode_command(&args, &mut out);
+        self.0.get_mut().write_all(&out).is_ok()
+    }
+
     /// Sends `bytes` as they are.
     pub fn write(&mut self, bytes: &[u8]) {
         self.0.get_mut().write_all(bytes).unwrap();
@@ -197,6 +217,7 @@ pub fn program(args: &[&str]) -> (Child, Client) {
         let _alone = starting();
         Command::new(env!("CARGO_BIN_EXE_mq-kv"))
             .args(args)
+            .args(io_threads().map(|n| format!("--io-threads={n}")))
             .arg(addr.to_string())
             .stderr(Stdio::piped())
             .spawn()

@@ -194,7 +194,8 @@ fn search(ctx: &mut Context, key: &Bytes, query: &[u8], options: &[Bytes]) -> Re
         let mut spent = 0;
 
         for (id, entry) in memory.search(&query, now) {
-            if found.len() >= limit {
+            // Any note costs at least two.
+            if found.len() >= limit || budget - spent < 2 {
                 break;
             }
 

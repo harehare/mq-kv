@@ -213,68 +213,83 @@ fn find(part: &[u8], length: usize, text: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{matches, matches_within};
-    use crate::eviction::Rng;
+    use proptest::prelude::*;
+    use rstest::rstest;
 
-    #[test]
-    fn patterns() {
-        for (p, t) in [
-            ("*", ""),
-            ("a*c", "abbbc"),
-            ("a?c", "abc"),
-            ("*ab", "aab"),
-            (r"a\*", "a*"),
-            ("h[ae]llo", "hello"),
-            ("h[^e]llo", "hallo"),
-            ("k[0-9]*", "k42"),
-            ("k[9-0]", "k4"),
-            (r"a[\]]", "a]"),
-            ("a[b-]", "a-"),
-            ("a[bc", "ac"),
-        ] {
-            assert!(matches(p.as_bytes(), t.as_bytes()), "{p} {t}");
-        }
+    #[rstest]
+    #[case("*", "")]
+    #[case("a*c", "abbbc")]
+    #[case("a?c", "abc")]
+    #[case("*ab", "aab")]
+    #[case(r"a\*", "a*")]
+    #[case("h[ae]llo", "hello")]
+    #[case("h[^e]llo", "hallo")]
+    #[case("k[0-9]*", "k42")]
+    #[case::range_written_backwards("k[9-0]", "k4")]
+    #[case(r"a[\]]", "a]")]
+    #[case("a[b-]", "a-")]
+    #[case::class_left_open("a[bc", "ac")]
+    fn it_matches(#[case] pattern: &str, #[case] text: &str) {
+        assert!(matches(pattern.as_bytes(), text.as_bytes()));
+    }
 
-        for (p, t) in [
-            ("", "a"),
-            ("a?", "a"),
-            ("a*c", "abd"),
-            (r"a\*", "ab"),
-            ("h[ae]llo", "hillo"),
-            ("h[^e]llo", "hello"),
-            ("k[0-9]", "kx"),
-            ("a[]", "a"),
-        ] {
-            assert!(!matches(p.as_bytes(), t.as_bytes()), "{p} {t}");
+    #[rstest]
+    #[case("", "a")]
+    #[case("a?", "a")]
+    #[case("a*c", "abd")]
+    #[case(r"a\*", "ab")]
+    #[case("h[ae]llo", "hillo")]
+    #[case("h[^e]llo", "hello")]
+    #[case("k[0-9]", "kx")]
+    #[case::class_of_nothing("a[]", "a")]
+    fn it_does_not_match(#[case] pattern: &str, #[case] text: &str) {
+        assert!(!matches(pattern.as_bytes(), text.as_bytes()));
+    }
+
+    /// A few letters, so that much of it matches, and what means something.
+    fn pattern() -> impl Strategy<Value = Vec<u8>> {
+        let letters = prop::sample::select(&b"**??[]^-\\aaabbc"[..]);
+        prop::collection::vec(letters, 0..12)
+    }
+
+    fn text() -> impl Strategy<Value = Vec<u8>> {
+        let letters = prop::sample::select(&b"aaabbbc]-*"[..]);
+        prop::collection::vec(letters, 0..14)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(50_000))]
+
+        #[test]
+        fn both_ways_agree(pattern in pattern(), text in text()) {
+            prop_assert_eq!(
+                matches_within(&pattern, &text, 0),
+                matches_within(&pattern, &text, usize::MAX)
+            );
         }
     }
 
-    #[test]
-    fn both_ways_agree() {
-        let mut rng = Rng::seeded(1);
-        let mut found = 0;
-
-        for _ in 0..200_000 {
-            let mut draw = |from: &[u8], most: u64| -> Vec<u8> {
-                let length = rng.draw() % most;
-                (0..length)
-                    .map(|_| from[(rng.draw() % from.len() as u64) as usize])
-                    .collect()
-            };
-            let pattern = draw(b"**??[]^-\\aaabbc", 12);
-            let text = draw(b"aaabbbc]-*", 14);
-            let expected = matches_within(&pattern, &text, usize::MAX);
-            found += u32::from(expected);
-
-            assert_eq!(
-                matches_within(&pattern, &text, 0),
-                expected,
-                "{} {}",
-                pattern.escape_ascii(),
-                text.escape_ascii()
-            );
+    proptest! {
+        #[test]
+        fn what_is_escaped_matches_itself_alone(
+            text in any::<Vec<u8>>(),
+            other in any::<Vec<u8>>(),
+        ) {
+            let escaped: Vec<u8> = text.iter().flat_map(|&b| [b'\\', b]).collect();
+            prop_assert!(matches(&escaped, &text));
+            prop_assert_eq!(matches(&escaped, &other), text == other);
         }
 
-        assert!(found > 5_000, "only {found} matched");
+        #[test]
+        fn a_star_stands_for_anything(
+            head in "[a-z]{0,8}",
+            middle in any::<Vec<u8>>(),
+            tail in "[a-z]{0,8}",
+        ) {
+            let text = [head.as_bytes(), &middle, tail.as_bytes()].concat();
+            let pattern = format!("{head}*{tail}");
+            prop_assert!(matches(pattern.as_bytes(), &text));
+        }
     }
 
     #[test]

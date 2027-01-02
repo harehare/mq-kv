@@ -1,7 +1,8 @@
 //! A memory: short notes, searched by words and ranked by how much they matter.
 
 use crate::time::UnixMillis;
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 /// Past this, the least valuable note is forgotten.
 pub const MAX_ENTRIES: usize = 10_000;
@@ -101,6 +102,34 @@ pub fn tokens(text: &str) -> usize {
     ascii.div_ceil(4) + other
 }
 
+/// A note that was found. The best is the greatest, and of equals the newest.
+struct Ranked<'a> {
+    score: f64,
+    id: NoteId,
+    entry: &'a Entry,
+}
+
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let by_score = self.score.total_cmp(&other.score);
+        by_score.then(self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Ranked<'_> {}
+
 /// The notes under one key, with a search index.
 #[derive(Clone, Default)]
 pub struct Memory {
@@ -110,6 +139,8 @@ pub struct Memory {
     lengths: HashMap<NoteId, usize>,
     total_length: usize,
     next_id: NoteId,
+    /// No note expires before this. `None` if none does.
+    soonest: Option<UnixMillis>,
 }
 
 impl Memory {
@@ -150,6 +181,8 @@ impl Memory {
         self.total_length += terms.len();
         self.lengths.insert(id, terms.len());
 
+        self.soonest = self.soonest.into_iter().chain(entry.expires).min();
+
         for term in terms {
             *self.index.entry(term).or_default().entry(id).or_insert(0) += 1;
         }
@@ -188,6 +221,10 @@ impl Memory {
 
     /// Forgets the notes expired at `now`.
     pub fn purge(&mut self, now: u64) {
+        if self.soonest.is_none_or(|at| !at.is_due(now)) {
+            return;
+        }
+
         let dead: Vec<NoteId> = self
             .entries()
             .filter(|(_, e)| !e.is_live(now))
@@ -196,6 +233,8 @@ impl Memory {
         for id in dead {
             self.remove(id);
         }
+
+        self.soonest = self.entries.values().filter_map(|e| e.expires).min();
     }
 
     /// The note to forget first, other than `keep`.
@@ -208,14 +247,20 @@ impl Memory {
 
     /// Live notes, best first. An empty query ranks all of them by weight;
     /// otherwise a note must hold at least half of the query's terms.
-    pub fn search(&self, query: &str, now: u64) -> Vec<(NoteId, &Entry)> {
+    ///
+    /// They are put in order as they are taken: few of them are.
+    pub fn search(&self, query: &str, now: u64) -> impl Iterator<Item = (NoteId, &Entry)> {
         let mut wanted = terms(query, false);
         wanted.sort_unstable();
         wanted.dedup();
 
-        let mut ranked: Vec<(f64, NoteId, &Entry)> = if query.trim().is_empty() {
+        let mut ranked: Vec<Ranked> = if query.trim().is_empty() {
             self.entries()
-                .map(|(id, e)| (e.weight(now), id, e))
+                .map(|(id, entry)| Ranked {
+                    score: entry.weight(now),
+                    id,
+                    entry,
+                })
                 .collect()
         } else {
             let count = self.len() as f64;
@@ -245,14 +290,18 @@ impl Memory {
                 .filter(|&(_, (_, matched))| matched * 2 >= wanted.len())
                 .filter_map(|(id, (score, _))| {
                     let entry = self.entries.get(&id)?;
-                    Some((score * entry.weight(now), id, entry))
+                    Some(Ranked {
+                        score: score * entry.weight(now),
+                        id,
+                        entry,
+                    })
                 })
                 .collect()
         };
 
-        ranked.retain(|(_, _, e)| e.is_live(now));
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-        ranked.into_iter().map(|(_, id, e)| (id, e)).collect()
+        ranked.retain(|r| r.entry.is_live(now));
+        let mut ranked = BinaryHeap::from(ranked);
+        std::iter::from_fn(move || ranked.pop().map(|r| (r.id, r.entry)))
     }
 }
 

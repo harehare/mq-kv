@@ -33,7 +33,7 @@ to mean no TCP at all.)
 | `--repl-timeout SECONDS` | A replica that says nothing for this long is dropped; 2 or more | 60 |
 | `--maxmemory-clients SIZE\|N%` | What the buffers and queued transactions of all clients may take together, or that share of `--maxmemory`; the largest are closed past it, but for replicas and after `CLIENT NO-EVICT ON`. | 0, no limit |
 | `--shutdown-timeout SECONDS` | [How long a stop waits](../guide/replication.md#stopping-a-primary) for replicas that lack writes; 0 does not wait | 10 |
-| `--io-threads N` | Threads that write replies, up to 64. Experimental, and only in a build with `--features io-threads` | 1 |
+| `--io-threads N` | Threads that read, parse, write and do TLS, up to 64, the one that runs the commands among them. For many clients on a machine with cores to spare; measure, as it can also be slower | 1 |
 | `--timeout SECONDS` | Close idle connections | off |
 | `--tcp-keepalive SECONDS` | Ask a quiet connection whether its other end is still there, and close it if not; 0 never asks | 300 |
 | `--slowlog-log-slower-than MICROS` | Slow log threshold; -1 disables | 10000 |

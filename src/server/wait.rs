@@ -260,6 +260,7 @@ impl Store {
             keys: Vec::new(),
             empty: Reply::NullArray,
             wait: Some(wait),
+            query: None,
             deadline,
             retry: None,
         });
